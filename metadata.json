@@ -1,0 +1,8 @@
+{
+  "name": "Streamer",
+  "description": "Stream movies, TV shows, and live content via Stremio addons, Universal Resolvers (Debrid), Trakt sync, and multi-language subtitles with Media3 ExoPlayer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
