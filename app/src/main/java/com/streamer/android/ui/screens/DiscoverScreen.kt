@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.streamer.android.data.model.MediaItem
 import com.streamer.android.ui.components.MediaPosterCard
+import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.viewmodel.DiscoverUiState
 import com.streamer.android.ui.viewmodel.DiscoverViewModel
 
@@ -47,6 +48,7 @@ fun DiscoverScreen(
     onMediaClick: (MediaItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
     val query by viewModel.query.collectAsStateWithLifecycle()
     val selectedType by viewModel.selectedType.collectAsStateWithLifecycle()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -60,12 +62,12 @@ fun DiscoverScreen(
     ) {
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "Global Search",
+            text = strings.globalSearchTitle,
             style = MaterialTheme.typography.headlineMedium,
             color = MaterialTheme.colorScheme.onBackground
         )
         Text(
-            text = "Search across Cinemeta & all installed Stremio addons",
+            text = strings.globalSearchSubtitle,
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -78,9 +80,9 @@ fun DiscoverScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("global_search_input"),
-            placeholder = { Text("Search movies, TV shows, anime…") },
+            placeholder = { Text(strings.searchPlaceholder) },
             leadingIcon = {
-                Icon(imageVector = Icons.Filled.Search, contentDescription = "Search")
+                Icon(imageVector = Icons.Filled.Search, contentDescription = strings.globalSearchTitle)
             },
             trailingIcon = {
                 if (query.isNotEmpty()) {
@@ -88,7 +90,7 @@ fun DiscoverScreen(
                         onClick = { viewModel.onQueryChange("") },
                         modifier = Modifier.testTag("clear_search_button")
                     ) {
-                        Icon(imageVector = Icons.Filled.Clear, contentDescription = "Clear search")
+                        Icon(imageVector = Icons.Filled.Clear, contentDescription = strings.clear)
                     }
                 }
             },
@@ -104,19 +106,19 @@ fun DiscoverScreen(
             FilterChip(
                 selected = selectedType == null,
                 onClick = { viewModel.onTypeFilterSelected(null) },
-                label = { Text("All") },
+                label = { Text(strings.filterAll) },
                 modifier = Modifier.testTag("filter_all_chip")
             )
             FilterChip(
                 selected = selectedType == "movie",
                 onClick = { viewModel.onTypeFilterSelected("movie") },
-                label = { Text("Movies") },
+                label = { Text(strings.filterMovies) },
                 modifier = Modifier.testTag("filter_movies_chip")
             )
             FilterChip(
                 selected = selectedType == "series",
                 onClick = { viewModel.onTypeFilterSelected("series") },
-                label = { Text("TV Shows") },
+                label = { Text(strings.filterSeries) },
                 modifier = Modifier.testTag("filter_series_chip")
             )
         }
@@ -141,12 +143,12 @@ fun DiscoverScreen(
                             modifier = Modifier.size(56.dp)
                         )
                         Text(
-                            text = "Discover Everything",
+                            text = strings.discoverEmptyTitle,
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "Type a movie or TV series title to query your active Stremio search modules.",
+                            text = strings.discoverEmptyDesc,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -183,7 +185,7 @@ fun DiscoverScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "No results found for \"$query\"",
+                            text = strings.noResultsFor(query),
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

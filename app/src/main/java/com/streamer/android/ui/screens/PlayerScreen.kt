@@ -79,6 +79,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.streamer.android.data.model.SubtitleTrack
 import com.streamer.android.data.repository.StreamerRepository
+import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.util.ExternalPlayerHelper
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -99,6 +100,7 @@ fun PlayerScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val strings = LocalAppStrings.current
     val scope = rememberCoroutineScope()
 
     var controlsVisible by remember { mutableStateOf(true) }
@@ -264,7 +266,7 @@ fun PlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "Playback Issue",
+                        text = strings.playbackIssue,
                         style = MaterialTheme.typography.titleLarge,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -274,13 +276,13 @@ fun PlayerScreen(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        TextButton(onClick = onBack) { Text("Back") }
+                        TextButton(onClick = onBack) { Text(strings.back) }
                         TextButton(
                             onClick = {
                                 ExternalPlayerHelper.launchExternalPlayer(context, streamUrl, title)
                             }
                         ) {
-                            Text("Open in External Player")
+                            Text(strings.openInExternalPlayer)
                         }
                     }
                 }
@@ -468,7 +470,7 @@ fun PlayerScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Subtitles (${availableSubtitles.size})",
+                                text = strings.subtitlesBtn(availableSubtitles.size),
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelMedium
                             )
@@ -511,9 +513,9 @@ fun PlayerScreen(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = when (resizeMode) {
-                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "Zoom"
-                                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Fill"
-                                    else -> "Fit"
+                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> strings.aspectZoom
+                                    AspectRatioFrameLayout.RESIZE_MODE_FILL -> strings.aspectFill
+                                    else -> strings.aspectFit
                                 },
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelMedium
@@ -527,10 +529,10 @@ fun PlayerScreen(
         if (showSubtitleDialog) {
             AlertDialog(
                 onDismissRequest = { showSubtitleDialog = false },
-                title = { Text("Subtitles") },
+                title = { Text(strings.subtitlesBtn(availableSubtitles.size)) },
                 text = {
                     if (availableSubtitles.isEmpty()) {
-                        Text("No external subtitle tracks returned by subtitle addons for this title.")
+                        Text(strings.noSubtitlesReturned)
                     } else {
                         LazyColumn(modifier = Modifier.height(260.dp)) {
                             item {
@@ -545,7 +547,7 @@ fun PlayerScreen(
                                     },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("Off")
+                                    Text(strings.off)
                                 }
                             }
                             items(availableSubtitles, key = { it.id }) { sub ->
@@ -580,7 +582,7 @@ fun PlayerScreen(
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { showSubtitleDialog = false }) { Text("Close") }
+                    TextButton(onClick = { showSubtitleDialog = false }) { Text(strings.close) }
                 }
             )
         }
@@ -589,7 +591,7 @@ fun PlayerScreen(
             val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
             AlertDialog(
                 onDismissRequest = { showSpeedDialog = false },
-                title = { Text("Playback Speed") },
+                title = { Text(strings.playbackSpeed) },
                 text = {
                     Column {
                         speeds.forEach { speed ->
@@ -601,13 +603,13 @@ fun PlayerScreen(
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text(if (speed == playbackSpeed) "${speed}x (Active)" else "${speed}x")
+                                Text(if (speed == playbackSpeed) "${speed}x ${strings.activeSuffix}" else "${speed}x")
                             }
                         }
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { showSpeedDialog = false }) { Text("Close") }
+                    TextButton(onClick = { showSpeedDialog = false }) { Text(strings.close) }
                 }
             )
         }

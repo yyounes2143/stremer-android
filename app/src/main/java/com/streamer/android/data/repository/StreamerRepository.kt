@@ -352,6 +352,7 @@ class StreamerRepository(
         preferencesManager.saveResolverKey(provider, "", false, null)
     }
 
+    suspend fun setAppLanguage(langCode: String) = preferencesManager.setAppLanguage(langCode)
     suspend fun setSubtitleLanguage(langCode: String) = preferencesManager.setSubtitleLanguage(langCode)
     suspend fun setSubtitleScale(scale: Float) = preferencesManager.setSubtitleScale(scale)
     suspend fun setPreferExternalPlayer(prefer: Boolean) = preferencesManager.setPreferExternalPlayer(prefer)

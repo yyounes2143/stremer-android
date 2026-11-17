@@ -55,6 +55,7 @@ import com.streamer.android.R
 import com.streamer.android.data.local.WatchHistoryEntity
 import com.streamer.android.data.model.MediaItem
 import com.streamer.android.ui.components.MediaPosterCard
+import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.viewmodel.LibraryViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,6 +66,7 @@ fun LibraryScreen(
     onResumeHistory: (WatchHistoryEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
     val favorites by viewModel.favorites.collectAsStateWithLifecycle()
     val history by viewModel.watchHistory.collectAsStateWithLifecycle()
     val traktItems by viewModel.traktItems.collectAsStateWithLifecycle()
@@ -72,7 +74,7 @@ fun LibraryScreen(
     val isSyncing by viewModel.isSyncingTrakt.collectAsStateWithLifecycle()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val tabs = listOf("Favorites", "History", "Trakt")
+    val tabs = listOf(strings.tabFavorites, strings.tabHistory, strings.tabTrakt)
 
     Column(
         modifier = modifier
@@ -82,12 +84,12 @@ fun LibraryScreen(
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Text(
-                text = "Your Library",
+                text = strings.libraryTitle,
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Quick access to favorites, watch history & Trakt",
+                text = strings.librarySubtitle,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -102,7 +104,7 @@ fun LibraryScreen(
                     selected = selectedTab == idx,
                     onClick = { selectedTab = idx },
                     text = { Text(title) },
-                    modifier = Modifier.testTag("library_tab_${title.lowercase()}")
+                    modifier = Modifier.testTag("library_tab_$idx")
                 )
             }
         }
@@ -111,8 +113,8 @@ fun LibraryScreen(
             0 -> {
                 if (favorites.isEmpty()) {
                     EmptyLibraryState(
-                        title = "No Favorites Yet",
-                        message = "Tap the heart icon on any movie or TV show to save it here for instant access."
+                        title = strings.noFavoritesTitle,
+                        message = strings.noFavoritesDesc
                     )
                 } else {
                     LazyVerticalGrid(
@@ -145,8 +147,8 @@ fun LibraryScreen(
             1 -> {
                 if (history.isEmpty()) {
                     EmptyLibraryState(
-                        title = "Watch History Empty",
-                        message = "Movies and episodes you stream in Streamer will appear here so you can resume anytime."
+                        title = strings.emptyHistoryTitle,
+                        message = strings.emptyHistoryDesc
                     )
                 } else {
                     LazyColumn(
@@ -168,7 +170,7 @@ fun LibraryScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Clear History")
+                                    Text(strings.clearHistory)
                                 }
                             }
                         }
@@ -212,7 +214,7 @@ fun LibraryScreen(
                                         }
                                         val mins = (entry.positionMs / 60000L).coerceAtLeast(0L)
                                         Text(
-                                            text = "Resume at ${mins}m",
+                                            text = strings.resumeAtMinutes(mins),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -223,7 +225,7 @@ fun LibraryScreen(
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.PlayArrow,
-                                            contentDescription = "Resume",
+                                            contentDescription = strings.play,
                                             tint = MaterialTheme.colorScheme.primary
                                         )
                                     }
@@ -259,7 +261,7 @@ fun LibraryScreen(
                             Icon(imageVector = Icons.Filled.Sync, contentDescription = null)
                         }
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Sync Trakt Watchlist")
+                        Text(strings.syncTraktWatchlist)
                     }
 
                     traktStatus?.let { status ->

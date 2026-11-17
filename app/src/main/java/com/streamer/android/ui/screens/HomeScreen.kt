@@ -40,6 +40,7 @@ import com.streamer.android.ui.components.BadgePill
 import com.streamer.android.ui.components.ContinueWatchingCard
 import com.streamer.android.ui.components.HeroBannerSection
 import com.streamer.android.ui.components.MediaPosterCard
+import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.viewmodel.HomeCatalogUiState
 import com.streamer.android.ui.viewmodel.HomeViewModel
 
@@ -51,6 +52,7 @@ fun HomeScreen(
     onOpenAddons: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val watchHistory by viewModel.watchHistory.collectAsStateWithLifecycle()
     val installedAddons by viewModel.installedAddons.collectAsStateWithLifecycle()
@@ -89,12 +91,12 @@ fun HomeScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
-                                text = "STREAMER",
+                                text = strings.brandName,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
                             BadgePill(
-                                text = "${installedAddons.count { it.isEnabled }} Addons",
+                                text = strings.addonsCountBadge(installedAddons.count { it.isEnabled }),
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 contentColor = MaterialTheme.colorScheme.secondary
                             )
@@ -110,7 +112,7 @@ fun HomeScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Extension,
-                                contentDescription = "Manage Stremio Addons"
+                                contentDescription = strings.stremioAddonsBtn
                             )
                         }
                         FilledTonalIconButton(
@@ -127,7 +129,7 @@ fun HomeScreen(
                             } else {
                                 Icon(
                                     imageVector = Icons.Filled.Refresh,
-                                    contentDescription = "Refresh catalogs"
+                                    contentDescription = strings.retry
                                 )
                             }
                         }
@@ -139,7 +141,7 @@ fun HomeScreen(
         if (watchHistory.isNotEmpty()) {
             item {
                 Spacer(modifier = Modifier.height(20.dp))
-                SectionHeader(title = "Continue Watching", subtitle = "Pick up where you left off")
+                SectionHeader(title = strings.continueWatching, subtitle = strings.continueWatchingSub)
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -169,7 +171,7 @@ fun HomeScreen(
                         ) {
                             CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                             Text(
-                                text = "Loading Stremio catalogs…",
+                                text = strings.loadingCatalogs,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -199,7 +201,7 @@ fun HomeScreen(
                                 modifier = Modifier.size(36.dp)
                             )
                             Text(
-                                text = state.message,
+                                text = if (strings.isArabic) strings.catalogLoadError else state.message,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -208,10 +210,10 @@ fun HomeScreen(
                                     onClick = { viewModel.loadHome() },
                                     modifier = Modifier.testTag("home_retry_button")
                                 ) {
-                                    Text("Retry")
+                                    Text(strings.retry)
                                 }
                                 OutlinedButton(onClick = onOpenAddons) {
-                                    Text("Stremio Addons")
+                                    Text(strings.stremioAddonsBtn)
                                 }
                             }
                         }
@@ -222,8 +224,17 @@ fun HomeScreen(
             is HomeCatalogUiState.Success -> {
                 items(state.sections, key = { it.id }) { section ->
                     Spacer(modifier = Modifier.height(22.dp))
+                    val localizedTitle = if (strings.isArabic) {
+                        when {
+                            section.title.contains("Popular", true) && section.type == "movie" -> "أفلام شائعة"
+                            section.title.contains("Popular", true) && section.type == "series" -> "مسلسلات شائعة"
+                            section.title.contains("Featured", true) && section.type == "movie" -> "أفلام مميزة"
+                            section.title.contains("Featured", true) && section.type == "series" -> "مسلسلات مميزة"
+                            else -> section.title
+                        }
+                    } else section.title
                     SectionHeader(
-                        title = section.title,
+                        title = localizedTitle,
                         subtitle = section.addonName
                     )
                     LazyRow(

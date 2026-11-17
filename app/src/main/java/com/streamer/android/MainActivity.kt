@@ -31,11 +31,14 @@ import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSiz
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -44,7 +47,11 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
+import com.streamer.android.data.local.UserPreferences
 import com.streamer.android.data.model.MediaItem
+import com.streamer.android.ui.i18n.ArabicStrings
+import com.streamer.android.ui.i18n.EnglishStrings
+import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.navigation.DiscoverRoute
 import com.streamer.android.ui.navigation.HomeRoute
 import com.streamer.android.ui.navigation.LibraryRoute
@@ -80,11 +87,23 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val windowSizeClass = calculateWindowSizeClass(this)
-            StreamerTheme {
-                StreamerRootApp(
-                    repository = repository,
-                    useNavRail = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
-                )
+            val prefs by repository.preferencesFlow.collectAsStateWithLifecycle(
+                initialValue = UserPreferences()
+            )
+            val isArabic = prefs.appLanguage == "ar"
+            val strings = if (isArabic) ArabicStrings else EnglishStrings
+            val layoutDir = if (isArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
+
+            CompositionLocalProvider(
+                LocalAppStrings provides strings,
+                LocalLayoutDirection provides layoutDir
+            ) {
+                StreamerTheme {
+                    StreamerRootApp(
+                        repository = repository,
+                        useNavRail = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
+                    )
+                }
             }
         }
     }
@@ -103,15 +122,16 @@ private fun StreamerRootApp(
     repository: com.streamer.android.data.repository.StreamerRepository,
     useNavRail: Boolean
 ) {
+    val strings = LocalAppStrings.current
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDest = backStackEntry?.destination
 
     val topLevelItems = listOf(
-        TopLevelNavItem("Home", Icons.Filled.Home, Icons.Outlined.Home, HomeRoute, "nav_home"),
-        TopLevelNavItem("Discover", Icons.Filled.Search, Icons.Outlined.Search, DiscoverRoute, "nav_discover"),
-        TopLevelNavItem("Library", Icons.Filled.Bookmarks, Icons.Outlined.Bookmarks, LibraryRoute, "nav_library"),
-        TopLevelNavItem("Settings", Icons.Filled.Settings, Icons.Outlined.Settings, SettingsRoute, "nav_settings")
+        TopLevelNavItem(strings.navHome, Icons.Filled.Home, Icons.Outlined.Home, HomeRoute, "nav_home"),
+        TopLevelNavItem(strings.navDiscover, Icons.Filled.Search, Icons.Outlined.Search, DiscoverRoute, "nav_discover"),
+        TopLevelNavItem(strings.navLibrary, Icons.Filled.Bookmarks, Icons.Outlined.Bookmarks, LibraryRoute, "nav_library"),
+        TopLevelNavItem(strings.navSettings, Icons.Filled.Settings, Icons.Outlined.Settings, SettingsRoute, "nav_settings")
     )
 
     val showTopLevelChrome = currentDest?.let { dest ->

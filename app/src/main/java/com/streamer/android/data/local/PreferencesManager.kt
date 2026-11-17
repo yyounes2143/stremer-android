@@ -19,7 +19,8 @@ private val Context.streamerDataStore: DataStore<Preferences> by preferencesData
 
 data class UserPreferences(
     val userId: String = "",
-    val preferredSubtitleLang: String = "eng",
+    val appLanguage: String = "ar",
+    val preferredSubtitleLang: String = "ara",
     val subtitleTextScale: Float = 1.0f,
     val preferExternalPlayer: Boolean = false,
     val autoPlayNextEpisode: Boolean = true,
@@ -33,6 +34,7 @@ class PreferencesManager(private val context: Context) {
 
     private object Keys {
         val USER_ID = stringPreferencesKey("user_id")
+        val APP_LANGUAGE = stringPreferencesKey("app_language")
         val SUBTITLE_LANG = stringPreferencesKey("subtitle_lang")
         val SUBTITLE_SCALE = floatPreferencesKey("subtitle_scale")
         val PREFER_EXTERNAL_PLAYER = booleanPreferencesKey("prefer_external_player")
@@ -57,7 +59,8 @@ class PreferencesManager(private val context: Context) {
         }
         UserPreferences(
             userId = prefs[Keys.USER_ID].orEmpty(),
-            preferredSubtitleLang = prefs[Keys.SUBTITLE_LANG] ?: "eng",
+            appLanguage = prefs[Keys.APP_LANGUAGE] ?: "ar",
+            preferredSubtitleLang = prefs[Keys.SUBTITLE_LANG] ?: "ara",
             subtitleTextScale = prefs[Keys.SUBTITLE_SCALE] ?: 1.0f,
             preferExternalPlayer = prefs[Keys.PREFER_EXTERNAL_PLAYER] ?: false,
             autoPlayNextEpisode = prefs[Keys.AUTO_PLAY_NEXT] ?: true,
@@ -74,6 +77,10 @@ class PreferencesManager(private val context: Context) {
         val generated = UUID.randomUUID().toString()
         context.streamerDataStore.edit { it[Keys.USER_ID] = generated }
         return generated
+    }
+
+    suspend fun setAppLanguage(langCode: String) {
+        context.streamerDataStore.edit { it[Keys.APP_LANGUAGE] = langCode }
     }
 
     suspend fun saveResolverKey(

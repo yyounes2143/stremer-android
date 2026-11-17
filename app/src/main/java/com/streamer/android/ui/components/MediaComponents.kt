@@ -48,6 +48,7 @@ import coil.compose.AsyncImage
 import com.streamer.android.R
 import com.streamer.android.data.local.WatchHistoryEntity
 import com.streamer.android.data.model.MediaItem
+import com.streamer.android.ui.i18n.LocalAppStrings
 
 @Composable
 fun HeroBannerSection(
@@ -56,6 +57,7 @@ fun HeroBannerSection(
     onDetailsClick: (MediaItem) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -75,7 +77,7 @@ fun HeroBannerSection(
         } else {
             Image(
                 painter = painterResource(R.drawable.img_hero_cinema),
-                contentDescription = "Streamer cinema backdrop",
+                contentDescription = strings.brandName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
@@ -108,7 +110,7 @@ fun HeroBannerSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     BadgePill(
-                        text = if (featured.type == "series") "SERIES" else "MOVIE",
+                        text = if (featured.type == "series") strings.seriesBadge else strings.movieBadge,
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary
                     )
@@ -165,7 +167,7 @@ fun HeroBannerSection(
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Stream Now", style = MaterialTheme.typography.labelLarge)
+                        Text(strings.streamNow, style = MaterialTheme.typography.labelLarge)
                     }
 
                     OutlinedButton(
@@ -181,17 +183,17 @@ fun HeroBannerSection(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Details", style = MaterialTheme.typography.labelLarge)
+                        Text(strings.details, style = MaterialTheme.typography.labelLarge)
                     }
                 }
             } else {
                 Text(
-                    text = "Streamer",
+                    text = strings.brandName,
                     style = MaterialTheme.typography.displaySmall,
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "Movies, TV Shows, Stremio Addons & Universal Resolvers",
+                    text = strings.heroSubtitleFallback,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -206,6 +208,7 @@ fun MediaPosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
     Column(
         modifier = modifier
             .width(136.dp)
@@ -228,7 +231,7 @@ fun MediaPosterCard(
             if (!item.posterUrl.isNullOrBlank()) {
                 AsyncImage(
                     model = item.posterUrl,
-                    contentDescription = "${item.title} poster",
+                    contentDescription = item.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -269,7 +272,7 @@ fun MediaPosterCard(
 
         val metaSub = listOfNotNull(
             item.year?.takeIf { it.isNotBlank() },
-            if (item.type == "series") "Series" else "Movie"
+            if (item.type == "series") strings.seriesLabel else strings.movieLabel
         ).joinToString(" • ")
 
         Text(

@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">ستريمر</string>
+    <string name="nav_home">الرئيسية</string>
+    <string name="nav_discover">استكشاف</string>
+    <string name="nav_library">المكتبة</string>
+    <string name="nav_settings">الإعدادات</string>
+</resources>

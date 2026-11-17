@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.streamer.android.data.model.AddonPresets
 import com.streamer.android.ui.components.BadgePill
+import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.util.ExternalPlayerHelper
 import com.streamer.android.ui.viewmodel.SettingsViewModel
 
@@ -57,6 +58,7 @@ fun StremioAddonsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val strings = LocalAppStrings.current
     val addons by viewModel.installedAddons.collectAsStateWithLifecycle()
     val addonMessage by viewModel.addonMessage.collectAsStateWithLifecycle()
     val isInstalling by viewModel.isInstallingAddon.collectAsStateWithLifecycle()
@@ -68,7 +70,7 @@ fun StremioAddonsScreen(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Stremio Addons") },
+                title = { Text(strings.stremioAddonsTitle) },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 ),
@@ -79,7 +81,7 @@ fun StremioAddonsScreen(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
+                            contentDescription = strings.back
                         )
                     }
                 }
@@ -104,12 +106,12 @@ fun StremioAddonsScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Add Stremio Addon URL",
+                            text = strings.addAddonUrlTitle,
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Paste an HTTPS or stremio:// manifest URL from a configured addon (e.g. Torrentio, Annatar, Cyberflix).",
+                            text = strings.addAddonUrlDesc,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -146,7 +148,7 @@ fun StremioAddonsScreen(
                                     Icon(imageVector = Icons.Filled.Add, contentDescription = null)
                                 }
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Add")
+                                Text(strings.addBtn)
                             }
 
                             OutlinedButton(
@@ -164,7 +166,7 @@ fun StremioAddonsScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Browse Catalog")
+                                Text(strings.browseCatalogBtn)
                             }
                         }
 
@@ -182,7 +184,7 @@ fun StremioAddonsScreen(
             item {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Installed Addons (${addons.size})",
+                    text = strings.installedAddonsHeader(addons.size),
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onBackground
                 )
@@ -239,7 +241,7 @@ fun StremioAddonsScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Delete,
-                                    contentDescription = "Remove ${addon.name}",
+                                    contentDescription = addon.name,
                                     tint = MaterialTheme.colorScheme.error
                                 )
                             }
@@ -251,7 +253,7 @@ fun StremioAddonsScreen(
             item {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Tested Streaming Addons",
+                    text = strings.testedStreamingAddons,
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onBackground
                 )
@@ -271,7 +273,7 @@ fun StremioAddonsScreen(
             item {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Tested Catalog Addons",
+                    text = strings.testedCatalogAddons,
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onBackground
                 )
@@ -300,6 +302,7 @@ private fun PresetAddonCard(
     onInstall: () -> Unit,
     onConfigure: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = MaterialTheme.shapes.medium,
@@ -336,13 +339,13 @@ private fun PresetAddonCard(
                     enabled = !isInstalled,
                     modifier = Modifier.height(40.dp)
                 ) {
-                    Text(if (isInstalled) "Installed" else "Quick Install")
+                    Text(if (isInstalled) strings.installed else strings.quickInstall)
                 }
                 OutlinedButton(
                     onClick = onConfigure,
                     modifier = Modifier.height(40.dp)
                 ) {
-                    Text("Configure")
+                    Text(strings.configure)
                 }
             }
         }

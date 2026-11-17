@@ -69,6 +69,7 @@ import com.streamer.android.data.model.EpisodeItem
 import com.streamer.android.data.model.ResolvedStream
 import com.streamer.android.ui.components.BadgePill
 import com.streamer.android.ui.components.RatingBadge
+import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.util.ExternalPlayerHelper
 import com.streamer.android.ui.viewmodel.DetailUiState
 import com.streamer.android.ui.viewmodel.MediaDetailViewModel
@@ -91,6 +92,7 @@ fun MediaDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val strings = LocalAppStrings.current
     val detailState by viewModel.detailState.collectAsStateWithLifecycle()
     val isFavorite by viewModel.isFavorite.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
@@ -188,7 +190,7 @@ fun MediaDetailScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                        contentDescription = "Navigate back"
+                                        contentDescription = strings.back
                                     )
                                 }
 
@@ -200,7 +202,7 @@ fun MediaDetailScreen(
                                 ) {
                                     Icon(
                                         imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                                        contentDescription = if (isFavorite) "Remove from Favorites" else "Add to Favorites",
+                                        contentDescription = if (isFavorite) strings.removeFromFavoritesDesc else strings.addToFavoritesDesc,
                                         tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                     )
                                 }
@@ -215,7 +217,7 @@ fun MediaDetailScreen(
                                 if (!item.posterUrl.isNullOrBlank()) {
                                     AsyncImage(
                                         model = item.posterUrl,
-                                        contentDescription = "${item.title} poster",
+                                        contentDescription = item.title,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier
                                             .size(width = 96.dp, height = 142.dp)
@@ -227,7 +229,7 @@ fun MediaDetailScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         BadgePill(
-                                            text = if (item.type == "series") "TV SERIES" else "MOVIE",
+                                            text = if (item.type == "series") strings.seriesBadge else strings.movieBadge,
                                             containerColor = MaterialTheme.colorScheme.primary,
                                             contentColor = MaterialTheme.colorScheme.onPrimary
                                         )
@@ -279,7 +281,7 @@ fun MediaDetailScreen(
                                 ) {
                                     Icon(imageVector = Icons.Filled.PlayArrow, contentDescription = null)
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Find Streams", style = MaterialTheme.typography.labelLarge)
+                                    Text(strings.findStreams, style = MaterialTheme.typography.labelLarge)
                                 }
                             }
 
@@ -307,7 +309,7 @@ fun MediaDetailScreen(
 
                             if (detail.cast.isNotEmpty()) {
                                 Text(
-                                    text = "Cast: ${detail.cast.take(5).joinToString(", ")}",
+                                    text = strings.castPrefix(detail.cast.take(5).joinToString(", ")),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -319,7 +321,7 @@ fun MediaDetailScreen(
                         item {
                             Spacer(modifier = Modifier.height(20.dp))
                             Text(
-                                text = "Episodes",
+                                text = strings.episodes,
                                 style = MaterialTheme.typography.titleLarge,
                                 color = MaterialTheme.colorScheme.onBackground,
                                 modifier = Modifier.padding(horizontal = 20.dp)
@@ -333,7 +335,7 @@ fun MediaDetailScreen(
                                     FilterChip(
                                         selected = selectedSeason == season,
                                         onClick = { selectedSeason = season },
-                                        label = { Text("Season $season") },
+                                        label = { Text(strings.seasonLabel(season)) },
                                         modifier = Modifier.testTag("season_chip_$season")
                                     )
                                 }
@@ -482,6 +484,7 @@ private fun StreamsBottomSheetContent(
     onCastOrShare: (ResolvedStream) -> Unit,
     onOpenAddons: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -495,7 +498,7 @@ private fun StreamsBottomSheetContent(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Available Streams",
+                    text = strings.availableStreams,
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -519,7 +522,7 @@ private fun StreamsBottomSheetContent(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "$subtitleCount subs",
+                        text = strings.subtitlesCount(subtitleCount),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.secondary
                     )
@@ -542,7 +545,7 @@ private fun StreamsBottomSheetContent(
                 ) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                     Text(
-                        text = "Querying Stremio addons & Universal Resolvers…",
+                        text = strings.queryingStreams,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -566,12 +569,12 @@ private fun StreamsBottomSheetContent(
                         modifier = Modifier.size(36.dp)
                     )
                     Text(
-                        text = "No Streaming Addons Enabled",
+                        text = strings.noStreamingAddonsTitle,
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Install a Stremio streaming addon (such as Torrentio, MediaFusion, Jackettio, or Comet) and configure your Universal Resolver key in Settings.",
+                        text = strings.noStreamingAddonsDesc,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -579,7 +582,7 @@ private fun StreamsBottomSheetContent(
                         onClick = onOpenAddons,
                         modifier = Modifier.testTag("sheet_open_addons_button")
                     ) {
-                        Text("Configure Stremio Addons")
+                        Text(strings.configureStremioAddons)
                     }
                 }
             }
@@ -619,7 +622,7 @@ private fun StreamsBottomSheetContent(
                                 )
                                 if (stream.isDebridCached) {
                                     BadgePill(
-                                        text = "DEBRID+",
+                                        text = strings.debridCachedBadge,
                                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                         contentColor = MaterialTheme.colorScheme.secondary
                                     )
@@ -662,7 +665,7 @@ private fun StreamsBottomSheetContent(
                                             modifier = Modifier.size(16.dp)
                                         )
                                         Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Play", style = MaterialTheme.typography.labelMedium)
+                                        Text(strings.play, style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                                 OutlinedButton(
@@ -676,7 +679,7 @@ private fun StreamsBottomSheetContent(
                                         modifier = Modifier.size(16.dp)
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("VLC / Ext", style = MaterialTheme.typography.labelMedium)
+                                    Text(strings.externalPlayerBtn, style = MaterialTheme.typography.labelMedium)
                                 }
                                 IconButton(
                                     onClick = { onCastOrShare(stream) },
@@ -684,7 +687,7 @@ private fun StreamsBottomSheetContent(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Cast,
-                                        contentDescription = "Cast or share stream",
+                                        contentDescription = strings.openInExternalPlayer,
                                         tint = MaterialTheme.colorScheme.secondary
                                     )
                                 }

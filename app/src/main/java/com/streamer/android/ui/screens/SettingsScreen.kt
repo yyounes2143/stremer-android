@@ -23,6 +23,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Sync
@@ -51,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.streamer.android.BuildConfig
 import com.streamer.android.data.model.AddonPresets
+import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.viewmodel.SettingsViewModel
 
 @Composable
@@ -61,17 +63,19 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val strings = LocalAppStrings.current
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val installedAddons by viewModel.installedAddons.collectAsStateWithLifecycle()
     val traktMessage by viewModel.traktMessage.collectAsStateWithLifecycle()
 
     var showSubtitleLangDialog by remember { mutableStateOf(false) }
+    var showAppLangDialog by remember { mutableStateOf(false) }
     var showTraktDialog by remember { mutableStateOf(false) }
 
     val activeResolversCount = preferences.resolverStates.count { it.isVerified }
     val currentLangName = AddonPresets.subtitleLanguages
         .firstOrNull { it.first == preferences.preferredSubtitleLang }
-        ?.second ?: "English"
+        ?.second ?: "Arabic"
 
     LazyColumn(
         modifier = modifier
@@ -83,12 +87,12 @@ fun SettingsScreen(
     ) {
         item {
             Text(
-                text = "Settings",
+                text = strings.settingsTitle,
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Configure Stremio Addons, Debrid Resolvers, Subtitles & Trakt",
+                text = strings.settingsSubtitle,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -98,8 +102,8 @@ fun SettingsScreen(
         item {
             SettingsActionTile(
                 icon = Icons.Filled.Extension,
-                title = "Stremio Addons",
-                subtitle = "${installedAddons.count { it.isEnabled }} enabled of ${installedAddons.size} installed",
+                title = strings.stremioAddonsTitle,
+                subtitle = strings.addonsSummary(installedAddons.count { it.isEnabled }, installedAddons.size),
                 onClick = onOpenStremioAddons,
                 testTag = "settings_stremio_addons_row"
             )
@@ -108,8 +112,8 @@ fun SettingsScreen(
         item {
             SettingsActionTile(
                 icon = Icons.Filled.Hub,
-                title = "Universal Resolvers (Debrid)",
-                subtitle = if (activeResolversCount > 0) "$activeResolversCount verified service(s)" else "Real-Debrid, AllDebrid, Premiumize, Offcloud…",
+                title = strings.universalResolversRow,
+                subtitle = if (activeResolversCount > 0) strings.resolversActiveSummary(activeResolversCount) else strings.resolversDefaultSummary,
                 onClick = onOpenUniversalResolvers,
                 testTag = "settings_universal_resolvers_row"
             )
@@ -118,8 +122,8 @@ fun SettingsScreen(
         item {
             SettingsActionTile(
                 icon = Icons.Filled.Sync,
-                title = "Trakt Integration",
-                subtitle = if (preferences.traktUsername.isNotBlank()) "Connected as @${preferences.traktUsername}" else "Sync watchlist & watched progress",
+                title = strings.traktIntegration,
+                subtitle = if (preferences.traktUsername.isNotBlank()) strings.traktConnectedAs(preferences.traktUsername) else strings.traktDefaultSummary,
                 onClick = { showTraktDialog = true },
                 testTag = "settings_trakt_row"
             )
@@ -128,10 +132,20 @@ fun SettingsScreen(
         item {
             SettingsActionTile(
                 icon = Icons.Filled.Subtitles,
-                title = "Preferred Subtitle Language",
-                subtitle = "$currentLangName (OpenSubtitles & Stremio addons)",
+                title = strings.preferredSubtitleLang,
+                subtitle = "$currentLangName (OpenSubtitles & Stremio)",
                 onClick = { showSubtitleLangDialog = true },
                 testTag = "settings_subtitle_lang_row"
+            )
+        }
+
+        item {
+            SettingsActionTile(
+                icon = Icons.Filled.Language,
+                title = strings.appLanguageTitle,
+                subtitle = if (preferences.appLanguage == "ar") "العربية (RTL)" else "English (LTR)",
+                onClick = { showAppLangDialog = true },
+                testTag = "settings_app_language_row"
             )
         }
 
@@ -154,12 +168,12 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Prefer External Player",
+                                text = strings.preferExternalPlayerTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Launch VLC, MX Player, or MPV by default",
+                                text = strings.preferExternalPlayerDesc,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -178,12 +192,12 @@ fun SettingsScreen(
                         Spacer(modifier = Modifier.width(38.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Auto-Play Next Episode",
+                                text = strings.autoPlayNextTitle,
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Automatically queue next series episode",
+                                text = strings.autoPlayNextDesc,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -208,12 +222,12 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "Diagnostics & Version",
+                        text = strings.diagnosticsVersion,
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Streamer Android v${BuildConfig.VERSION_NAME}",
+                        text = "${strings.brandName} v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -223,12 +237,12 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "User Identifier",
+                                text = strings.userIdentifier,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.secondary
                             )
                             Text(
-                                text = preferences.userId.ifBlank { "Generating…" },
+                                text = preferences.userId.ifBlank { strings.generating },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -237,13 +251,13 @@ fun SettingsScreen(
                             onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("Streamer User ID", preferences.userId))
-                                Toast.makeText(context, "User Identifier copied", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, strings.userIdCopied, Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.ContentCopy,
-                                contentDescription = "Copy User Identifier"
+                                contentDescription = strings.userIdentifier
                             )
                         }
                     }
@@ -252,10 +266,46 @@ fun SettingsScreen(
         }
     }
 
+    if (showAppLangDialog) {
+        AlertDialog(
+            onDismissRequest = { showAppLangDialog = false },
+            title = { Text(strings.appLanguageTitle) },
+            text = {
+                Column {
+                    listOf("ar" to "العربية (Arabic)", "en" to "English").forEach { (code, label) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.setAppLanguage(code)
+                                    showAppLangDialog = false
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = preferences.appLanguage == code,
+                                onClick = {
+                                    viewModel.setAppLanguage(code)
+                                    showAppLangDialog = false
+                                }
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(label, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAppLangDialog = false }) { Text(strings.close) }
+            }
+        )
+    }
+
     if (showSubtitleLangDialog) {
         AlertDialog(
             onDismissRequest = { showSubtitleLangDialog = false },
-            title = { Text("Preferred Subtitle Language") },
+            title = { Text(strings.preferredSubtitleLang) },
             text = {
                 Column {
                     AddonPresets.subtitleLanguages.forEach { (code, name) ->
@@ -283,7 +333,7 @@ fun SettingsScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showSubtitleLangDialog = false }) { Text("Close") }
+                TextButton(onClick = { showSubtitleLangDialog = false }) { Text(strings.close) }
             }
         )
     }
@@ -295,32 +345,32 @@ fun SettingsScreen(
 
         AlertDialog(
             onDismissRequest = { showTraktDialog = false },
-            title = { Text("Trakt Integration") },
+            title = { Text(strings.traktIntegration) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Enter your Trakt username and API Client ID (from trakt.tv/oauth/applications) to sync your watchlist.",
+                        text = strings.traktDialogDesc,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
-                        label = { Text("Trakt Username") },
+                        label = { Text(strings.traktUsernameLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = clientId,
                         onValueChange = { clientId = it },
-                        label = { Text("Trakt Client ID") },
+                        label = { Text(strings.traktClientIdLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = accessToken,
                         onValueChange = { accessToken = it },
-                        label = { Text("OAuth Access Token (Optional)") },
+                        label = { Text(strings.traktTokenLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -337,11 +387,11 @@ fun SettingsScreen(
                 TextButton(
                     onClick = { viewModel.saveTrakt(username, clientId, accessToken) }
                 ) {
-                    Text("Save & Sync")
+                    Text(strings.saveAndSync)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showTraktDialog = false }) { Text("Close") }
+                TextButton(onClick = { showTraktDialog = false }) { Text(strings.close) }
             }
         )
     }

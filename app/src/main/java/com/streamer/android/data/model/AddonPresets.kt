@@ -92,15 +92,15 @@ object AddonPresets {
     )
 
     val subtitleLanguages = listOf(
-        "eng" to "English",
-        "ara" to "Arabic",
-        "spa" to "Spanish",
-        "fra" to "French",
-        "deu" to "German",
-        "por" to "Portuguese",
-        "ita" to "Italian",
-        "jpn" to "Japanese",
-        "kor" to "Korean",
-        "tur" to "Turkish"
+        "ara" to "العربية (Arabic)",
+        "eng" to "الإنجليزية (English)",
+        "spa" to "الإسبانية (Spanish)",
+        "fra" to "الفرنسية (French)",
+        "deu" to "الألمانية (German)",
+        "por" to "البرتغالية (Portuguese)",
+        "ita" to "الإيطالية (Italian)",
+        "jpn" to "اليابانية (Japanese)",
+        "kor" to "الكورية (Korean)",
+        "tur" to "التركية (Turkish)"
     )
 }

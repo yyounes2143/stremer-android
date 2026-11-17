@@ -99,6 +99,10 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
         }
     }
 
+    fun setAppLanguage(langCode: String) {
+        viewModelScope.launch { repository.setAppLanguage(langCode) }
+    }
+
     fun setSubtitleLanguage(langCode: String) {
         viewModelScope.launch { repository.setSubtitleLanguage(langCode) }
     }

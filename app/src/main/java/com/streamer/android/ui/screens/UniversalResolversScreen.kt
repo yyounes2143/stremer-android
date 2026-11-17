@@ -48,6 +48,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.streamer.android.data.model.ResolverProvider
 import com.streamer.android.data.model.ResolverState
 import com.streamer.android.ui.components.BadgePill
+import com.streamer.android.ui.i18n.LocalAppStrings
+import com.streamer.android.ui.i18n.localizedSteps
+import com.streamer.android.ui.i18n.localizedTagline
 import com.streamer.android.ui.theme.EmeraldVerified
 import com.streamer.android.ui.util.ExternalPlayerHelper
 import com.streamer.android.ui.viewmodel.SettingsViewModel
@@ -60,6 +63,7 @@ fun UniversalResolversScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val strings = LocalAppStrings.current
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val verifyingProvider by viewModel.verifyingProvider.collectAsStateWithLifecycle()
     val resolverMessage by viewModel.resolverMessage.collectAsStateWithLifecycle()
@@ -69,7 +73,7 @@ fun UniversalResolversScreen(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("Universal Resolvers") },
+                title = { Text(strings.universalResolversTitle) },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 ),
@@ -80,7 +84,7 @@ fun UniversalResolversScreen(
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
+                            contentDescription = strings.back
                         )
                     }
                 }
@@ -142,6 +146,7 @@ private fun ResolverProviderCard(
     onClear: () -> Unit,
     onOpenPortal: () -> Unit
 ) {
+    val strings = LocalAppStrings.current
     var keyInput by remember(state.apiKey) { mutableStateOf(state.apiKey) }
     var showGuide by remember { mutableStateOf(false) }
     var revealKey by remember { mutableStateOf(false) }
@@ -169,7 +174,7 @@ private fun ResolverProviderCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = state.provider.tagline,
+                        text = state.provider.localizedTagline(strings.isArabic),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -182,12 +187,12 @@ private fun ResolverProviderCard(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.CheckCircle,
-                            contentDescription = "Verified",
+                            contentDescription = strings.active,
                             tint = EmeraldVerified,
                             modifier = Modifier.size(18.dp)
                         )
                         BadgePill(
-                            text = "ACTIVE",
+                            text = strings.active,
                             containerColor = EmeraldVerified.copy(alpha = 0.18f),
                             contentColor = EmeraldVerified
                         )
@@ -206,11 +211,11 @@ private fun ResolverProviderCard(
             OutlinedTextField(
                 value = keyInput,
                 onValueChange = { keyInput = it },
-                label = { Text("${state.provider.displayName} API Key") },
+                label = { Text(strings.apiKeyLabel(state.provider.displayName)) },
                 leadingIcon = { Icon(Icons.Filled.Key, contentDescription = null) },
                 trailingIcon = {
                     TextButton(onClick = { revealKey = !revealKey }) {
-                        Text(if (revealKey) "Hide" else "Show")
+                        Text(if (revealKey) strings.hide else strings.show)
                     }
                 },
                 visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
@@ -239,7 +244,7 @@ private fun ResolverProviderCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                     }
-                    Text("Verify & Save")
+                    Text(strings.verifyAndSave)
                 }
 
                 if (state.apiKey.isNotBlank()) {
@@ -250,14 +255,14 @@ private fun ResolverProviderCard(
                         },
                         modifier = Modifier.height(44.dp)
                     ) {
-                        Text("Clear")
+                        Text(strings.clear)
                     }
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
 
                 TextButton(onClick = { showGuide = !showGuide }) {
-                    Text(if (showGuide) "Hide Guide" else "How to get key")
+                    Text(if (showGuide) strings.hideGuide else strings.howToGetKey)
                 }
             }
 
@@ -271,7 +276,7 @@ private fun ResolverProviderCard(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        state.provider.setupSteps.forEachIndexed { idx, step ->
+                        state.provider.localizedSteps(strings.isArabic).forEachIndexed { idx, step ->
                             Text(
                                 text = "${idx + 1}. $step",
                                 style = MaterialTheme.typography.bodySmall,
@@ -285,7 +290,7 @@ private fun ResolverProviderCard(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Open ${state.provider.displayName} API Page")
+                            Text(strings.openProviderPortal(state.provider.displayName))
                         }
                     }
                 }
