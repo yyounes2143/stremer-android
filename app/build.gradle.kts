@@ -83,3 +83,20 @@ dependencies {
 
     debugImplementation(libs.androidx.ui.tooling)
 }
+
+val copySignedApkToRepo by tasks.registering {
+    doLast {
+        val builtApk = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk").get().asFile
+        if (builtApk.exists()) {
+            val targetDir = rootProject.file("app-apk")
+            targetDir.mkdirs()
+            builtApk.copyTo(File(targetDir, "Streamer-v1.3.0-signed.apk"), overwrite = true)
+            builtApk.copyTo(File(targetDir, "app-debug.apk"), overwrite = true)
+        }
+    }
+}
+
+tasks.matching { it.name == "assembleDebug" || it.name == "packageDebug" }.configureEach {
+    finalizedBy(copySignedApkToRepo)
+}
+
