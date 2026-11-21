@@ -107,6 +107,7 @@ data class StremioStream(
     val externalUrl: String? = null,
     val infoHash: String? = null,
     val fileIdx: Int? = null,
+    val sources: List<String> = emptyList(),
     @SerialName("behaviorHints")
     val behaviorHints: StremioBehaviorHints? = null
 )
@@ -116,7 +117,15 @@ data class StremioBehaviorHints(
     val bingeGroup: String? = null,
     val filename: String? = null,
     val videoSize: Long? = null,
-    val notWebReady: Boolean? = null
+    val videoHash: String? = null,
+    val notWebReady: Boolean? = null,
+    val proxyHeaders: StremioProxyHeaders? = null
+)
+
+@Serializable
+data class StremioProxyHeaders(
+    val request: Map<String, String> = emptyMap(),
+    val response: Map<String, String> = emptyMap()
 )
 
 @Serializable
@@ -171,9 +180,58 @@ data class ResolvedStream(
     val url: String?,
     val externalUrl: String?,
     val infoHash: String?,
+    val fileIdx: Int? = null,
+    val magnetUrl: String? = null,
     val fileSizeLabel: String?,
     val isDebridCached: Boolean,
-    val isPlayableDirectly: Boolean
+    val isPlayableDirectly: Boolean,
+    val isWebEmbed: Boolean = false,
+    val seeders: Int = 0,
+    val sizeBytes: Long = 0L,
+    val codecTag: String? = null,
+    val dynamicRangeTag: String? = null,
+    val audioTag: String? = null,
+    val sourceTag: String? = null,
+    val filename: String? = null,
+    val sources: List<String> = emptyList(),
+    val proxyHeaders: Map<String, String> = emptyMap()
+) {
+    val primaryUri: String
+        get() = url?.takeIf { it.isNotBlank() }
+            ?: externalUrl?.takeIf { it.isNotBlank() }
+            ?: magnetUrl?.takeIf { it.isNotBlank() }
+            ?: ""
+
+    val searchableText: String
+        get() = listOfNotNull(
+            title,
+            addonName,
+            qualityBadge,
+            codecTag,
+            dynamicRangeTag,
+            audioTag,
+            sourceTag,
+            filename,
+            fileSizeLabel,
+            if (isDebridCached) "debrid cached rd+ ad+ pm+ tb+" else "p2p torrent"
+        ).joinToString(" ").lowercase()
+}
+
+data class PlaybackSession(
+    val streamUrl: String,
+    val infoHash: String? = null,
+    val fileIdx: Int? = null,
+    val magnetUrl: String? = null,
+    val sources: List<String> = emptyList(),
+    val proxyHeaders: Map<String, String> = emptyMap(),
+    val isWebEmbed: Boolean = false,
+    val title: String,
+    val mediaId: String,
+    val mediaType: String,
+    val episodeId: String = "",
+    val subtitleLabel: String = "",
+    val posterUrl: String = "",
+    val startPositionMs: Long = 0L
 )
 
 data class SubtitleTrack(
@@ -181,7 +239,9 @@ data class SubtitleTrack(
     val languageCode: String,
     val languageName: String,
     val url: String,
-    val providerName: String
+    val providerName: String,
+    val isArabic: Boolean = false,
+    val isLocalFile: Boolean = false
 )
 
 data class CatalogSection(
@@ -208,6 +268,17 @@ enum class ResolverProvider(
             "Visit real-debrid.com and sign in to your account.",
             "Open real-debrid.com/apitoken to view your private API token.",
             "Copy and paste the API token below, then tap Verify Key."
+        )
+    ),
+    TORBOX(
+        id = "torbox",
+        displayName = "TorBox",
+        tagline = "Fast cloud torrent & Usenet instant streaming",
+        portalUrl = "https://torbox.app/settings",
+        setupSteps = listOf(
+            "Sign in to torbox.app and open Settings.",
+            "Scroll to API Key and copy your TorBox API token.",
+            "Paste the token below to enable instant TorBox streams."
         )
     ),
     ALL_DEBRID(
@@ -288,10 +359,17 @@ data class AddonPreset(
     val name: String,
     val category: String,
     val description: String,
+    val descriptionAr: String,
     val manifestUrl: String,
     val configureUrl: String
 )
 
 const val CINEMETA_MANIFEST_URL = "https://v3-cinemeta.strem.io/manifest.json"
 const val CINEMETA_BASE_URL = "https://v3-cinemeta.strem.io"
+const val TMDB_MANIFEST_URL = "https://94c8cb9f702d-tmdb-addon.baby-beamup.club/manifest.json"
 const val OPENSUBTITLES_MANIFEST_URL = "https://opensubtitles-v3.strem.io/manifest.json"
+const val SUBDL_MANIFEST_URL = "https://subdl.strem.top/manifest.json"
+const val SUBSOURCE_MANIFEST_URL = "https://subsource.strem.bar/manifest.json"
+const val TORRENTIO_MANIFEST_URL = "https://torrentio.strem.fun/manifest.json"
+const val COMET_MANIFEST_URL = "https://comet.elfhosted.com/manifest.json"
+const val MEDIAFUSION_MANIFEST_URL = "https://mediafusion.elfhosted.com/manifest.json"

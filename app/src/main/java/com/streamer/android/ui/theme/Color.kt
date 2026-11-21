@@ -2,24 +2,33 @@ package com.streamer.android.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val ObsidianBg = Color(0xFF0B0D12)
-val CinemaSurface = Color(0xFF141821)
-val CinemaSurfaceVariant = Color(0xFF1C222E)
-val CinemaElevated = Color(0xFF242B3A)
-val CinemaOutline = Color(0xFF2E3648)
+// Apple TV+ x Stremio Luxury Dark Cinema Palette
+val ObsidianBg = Color(0xFF07090F)
+val CinemaSurface = Color(0xFF101420)
+val CinemaSurfaceVariant = Color(0xFF171D2D)
+val CinemaElevated = Color(0xFF20283D)
+val CinemaOutline = Color(0xFF2E3852)
+val GlassBorder = Color(0x26FFFFFF)
+val GlassOverlay = Color(0xB80D111C)
 
-val CrimsonAccent = Color(0xFFFF3B5C)
-val CrimsonContainer = Color(0xFF4A101E)
-val OnCrimson = Color(0xFFFFFFFF)
+// Primary: Luminous Stremio Cinema Indigo-Violet
+val CinemaIndigo = Color(0xFF7C5CFF)
+val CinemaIndigoContainer = Color(0xFF271D59)
+val OnCinemaIndigo = Color(0xFFFFFFFF)
 
-val CyanAccent = Color(0xFF22D3EE)
-val CyanContainer = Color(0xFF0B3A45)
-val OnCyan = Color(0xFF001F26)
+// Secondary: Ice Cyan for HEVC/SDR/Codec badges
+val CyanAccent = Color(0xFF38BDF8)
+val CyanContainer = Color(0xFF0D2E42)
+val OnCyan = Color(0xFF041C2B)
 
-val GoldRating = Color(0xFFFBBF24)
+// Accents
+val GoldRating = Color(0xFFF5C451)
 val EmeraldVerified = Color(0xFF10B981)
+val EmeraldContainer = Color(0xFF0B3527)
 val AmberWarning = Color(0xFFF59E0B)
+val CrimsonError = Color(0xFFFF4D6D)
 
-val PearlText = Color(0xFFF5F7FA)
-val SlateText = Color(0xFF9AA4B2)
-val MutedText = Color(0xFF6B7280)
+// Typography colors
+val PearlText = Color(0xFFF5F7FC)
+val SlateText = Color(0xFF9BA6BC)
+val MutedText = Color(0xFF6B768F)

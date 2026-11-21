@@ -40,6 +40,22 @@ class ResolverAndTraktClient(
                     }
                 }
 
+                ResolverProvider.TORBOX -> {
+                    val req = Request.Builder()
+                        .url("https://api.torbox.app/v1/api/user/me")
+                        .header("Authorization", "Bearer $key")
+                        .get()
+                        .build()
+                    executeJson(req) { body ->
+                        val root = json.parseToJsonElement(body).jsonObject
+                        if (root["success"]?.jsonPrimitive?.content != "true") {
+                            error("TorBox rejected API key")
+                        }
+                        val email = root["data"]?.jsonObject?.get("email")?.jsonPrimitive?.content ?: "Verified"
+                        "TorBox: $email"
+                    }
+                }
+
                 ResolverProvider.ALL_DEBRID -> {
                     val encoded = URLEncoder.encode(key, "UTF-8")
                     val req = Request.Builder()
@@ -167,6 +183,165 @@ class ResolverAndTraktClient(
                         description = "Synced from Trakt watchlist"
                     )
                 }
+            }
+        }
+    }
+
+    suspend fun resolveInfoHashWithDebrid(
+        provider: ResolverProvider,
+        apiKey: String,
+        infoHash: String,
+        fileIdx: Int?
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val key = apiKey.trim()
+            if (key.isBlank()) error("Empty key")
+            val magnet = "magnet:?xt=urn:btih:${infoHash.trim()}"
+
+            when (provider) {
+                ResolverProvider.REAL_DEBRID -> {
+                    val addBody = okhttp3.FormBody.Builder()
+                        .add("magnet", magnet)
+                        .build()
+                    val addReq = Request.Builder()
+                        .url("https://api.real-debrid.com/rest/1.0/torrents/addMagnet")
+                        .header("Authorization", "Bearer $key")
+                        .post(addBody)
+                        .build()
+                    val torrentId = executeJson(addReq) { body ->
+                        json.parseToJsonElement(body).jsonObject["id"]?.jsonPrimitive?.content
+                            ?: error("No torrent id from Real-Debrid")
+                    }
+
+                    val selectBody = okhttp3.FormBody.Builder()
+                        .add("files", fileIdx?.plus(1)?.toString() ?: "all")
+                        .build()
+                    val selectReq = Request.Builder()
+                        .url("https://api.real-debrid.com/rest/1.0/torrents/selectFiles/$torrentId")
+                        .header("Authorization", "Bearer $key")
+                        .post(selectBody)
+                        .build()
+                    okHttpClient.newCall(selectReq).execute().close()
+
+                    val infoReq = Request.Builder()
+                        .url("https://api.real-debrid.com/rest/1.0/torrents/info/$torrentId")
+                        .header("Authorization", "Bearer $key")
+                        .get()
+                        .build()
+                    val hosterLink = executeJson(infoReq) { body ->
+                        val links = json.parseToJsonElement(body).jsonObject["links"]?.jsonArray
+                        links?.firstOrNull()?.jsonPrimitive?.content
+                            ?: error("Torrent not cached on Real-Debrid")
+                    }
+
+                    val unrestrictBody = okhttp3.FormBody.Builder()
+                        .add("link", hosterLink)
+                        .build()
+                    val unrestrictReq = Request.Builder()
+                        .url("https://api.real-debrid.com/rest/1.0/unrestrict/link")
+                        .header("Authorization", "Bearer $key")
+                        .post(unrestrictBody)
+                        .build()
+                    executeJson(unrestrictReq) { body ->
+                        json.parseToJsonElement(body).jsonObject["download"]?.jsonPrimitive?.content
+                            ?: error("No download URL returned")
+                    }
+                }
+
+                ResolverProvider.TORBOX -> {
+                    val createBody = okhttp3.FormBody.Builder()
+                        .add("magnet", magnet)
+                        .build()
+                    val createReq = Request.Builder()
+                        .url("https://api.torbox.app/v1/api/torrents/createtorrent")
+                        .header("Authorization", "Bearer $key")
+                        .post(createBody)
+                        .build()
+                    val torrentId = executeJson(createReq) { body ->
+                        json.parseToJsonElement(body).jsonObject["data"]?.jsonObject
+                            ?.get("torrent_id")?.jsonPrimitive?.content
+                            ?: error("No torrent_id from TorBox")
+                    }
+
+                    val dlReq = Request.Builder()
+                        .url("https://api.torbox.app/v1/api/torrents/requestdl?token=${URLEncoder.encode(key, "UTF-8")}&torrent_id=$torrentId&file_id=${fileIdx ?: 0}")
+                        .header("Authorization", "Bearer $key")
+                        .get()
+                        .build()
+                    executeJson(dlReq) { body ->
+                        json.parseToJsonElement(body).jsonObject["data"]?.jsonPrimitive?.content
+                            ?: error("No stream link from TorBox")
+                    }
+                }
+
+                ResolverProvider.PREMIUMIZE -> {
+                    val form = okhttp3.FormBody.Builder()
+                        .add("apikey", key)
+                        .add("src", magnet)
+                        .build()
+                    val req = Request.Builder()
+                        .url("https://www.premiumize.me/api/transfer/directdl")
+                        .post(form)
+                        .build()
+                    executeJson(req) { body ->
+                        val content = json.parseToJsonElement(body).jsonObject["content"]?.jsonArray
+                        val chosen = if (fileIdx != null && content != null && fileIdx < content.size) {
+                            content[fileIdx].jsonObject
+                        } else {
+                            content?.maxByOrNull {
+                                it.jsonObject["size"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                            }?.jsonObject
+                        }
+                        chosen?.get("stream_link")?.jsonPrimitive?.content
+                            ?: chosen?.get("link")?.jsonPrimitive?.content
+                            ?: error("No direct link from Premiumize")
+                    }
+                }
+
+                ResolverProvider.ALL_DEBRID -> {
+                    val encodedKey = URLEncoder.encode(key, "UTF-8")
+                    val form = okhttp3.FormBody.Builder()
+                        .add("magnets[]", magnet)
+                        .build()
+                    val uploadReq = Request.Builder()
+                        .url("https://api.alldebrid.com/v4/magnet/upload?agent=StreamerAndroid&apikey=$encodedKey")
+                        .post(form)
+                        .build()
+                    val magnetId = executeJson(uploadReq) { body ->
+                        json.parseToJsonElement(body).jsonObject["data"]?.jsonObject
+                            ?.get("magnets")?.jsonArray?.firstOrNull()?.jsonObject
+                            ?.get("id")?.jsonPrimitive?.content
+                            ?: error("AllDebrid upload failed")
+                    }
+                    val statusReq = Request.Builder()
+                        .url("https://api.alldebrid.com/v4/magnet/status?agent=StreamerAndroid&apikey=$encodedKey&id=$magnetId")
+                        .get()
+                        .build()
+                    val lockedLink = executeJson(statusReq) { body ->
+                        val links = json.parseToJsonElement(body).jsonObject["data"]?.jsonObject
+                            ?.get("magnets")?.jsonObject?.get("links")?.jsonArray
+                        val chosen = if (fileIdx != null && links != null && fileIdx < links.size) {
+                            links[fileIdx].jsonObject
+                        } else {
+                            links?.maxByOrNull {
+                                it.jsonObject["size"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                            }?.jsonObject
+                        }
+                        chosen?.get("link")?.jsonPrimitive?.content
+                            ?: error("Torrent not cached on AllDebrid")
+                    }
+                    val unlockReq = Request.Builder()
+                        .url("https://api.alldebrid.com/v4/link/unlock?agent=StreamerAndroid&apikey=$encodedKey&link=${URLEncoder.encode(lockedLink, "UTF-8")}")
+                        .get()
+                        .build()
+                    executeJson(unlockReq) { body ->
+                        json.parseToJsonElement(body).jsonObject["data"]?.jsonObject
+                            ?.get("link")?.jsonPrimitive?.content
+                            ?: error("AllDebrid unlock failed")
+                    }
+                }
+
+                else -> error("Direct API resolution handled via addon")
             }
         }
     }

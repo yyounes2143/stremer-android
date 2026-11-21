@@ -81,6 +81,12 @@ dependencies {
     implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.common)
 
+    implementation(libs.libtorrent4j)
+    implementation(libs.libtorrent4j.android.arm64)
+    implementation(libs.libtorrent4j.android.arm)
+    implementation(libs.libtorrent4j.android.x8664)
+    implementation(libs.libtorrent4j.android.x86)
+
     debugImplementation(libs.androidx.ui.tooling)
 }
 

@@ -1,5 +1,6 @@
 package com.streamer.android.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,15 +13,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInBrowser
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +41,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -41,12 +49,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.streamer.android.data.model.AddonPresets
 import com.streamer.android.ui.components.BadgePill
 import com.streamer.android.ui.i18n.LocalAppStrings
+import com.streamer.android.ui.theme.EmeraldContainer
+import com.streamer.android.ui.theme.EmeraldVerified
+import com.streamer.android.ui.theme.GlassBorder
 import com.streamer.android.ui.util.ExternalPlayerHelper
 import com.streamer.android.ui.viewmodel.SettingsViewModel
 
@@ -59,18 +71,32 @@ fun StremioAddonsScreen(
 ) {
     val context = LocalContext.current
     val strings = LocalAppStrings.current
+    val isAr = strings.isArabic
     val addons by viewModel.installedAddons.collectAsStateWithLifecycle()
     val addonMessage by viewModel.addonMessage.collectAsStateWithLifecycle()
     val isInstalling by viewModel.isInstallingAddon.collectAsStateWithLifecycle()
 
     var manifestUrlInput by rememberSaveable { mutableStateOf("") }
+    // 0 = All, 1 = Torrents/Streams, 2 = Subtitles, 3 = Catalogs
+    var selectedCategory by rememberSaveable { mutableIntStateOf(0) }
+
+    val categories = if (isAr) {
+        listOf("الكل", "التورنت والبث", "الترجمة", "الكتالوج")
+    } else {
+        listOf("All", "Torrents", "Subtitles", "Catalogs")
+    }
 
     Scaffold(
         modifier = modifier.testTag("stremio_addons_screen"),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text(strings.stremioAddonsTitle) },
+                title = {
+                    Text(
+                        text = strings.stremioAddonsTitle,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 ),
@@ -95,31 +121,48 @@ fun StremioAddonsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // Custom Stremio URL / stremio:// Installer Card
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = MaterialTheme.shapes.large,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.dp, GlassBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Link,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = strings.addAddonUrlTitle,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                         Text(
-                            text = strings.addAddonUrlTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = strings.addAddonUrlDesc,
+                            text = if (isAr) {
+                                "الصق أي رابط إضافة Stremio مخصص من المتصفح (يدعم https://.../manifest.json وروابط stremio:// مباشرة)."
+                            } else {
+                                "Paste any configured Stremio addon link from your browser (supports https://.../manifest.json and stremio:// links)."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         OutlinedTextField(
                             value = manifestUrlInput,
                             onValueChange = { manifestUrlInput = it },
-                            placeholder = { Text("https://…/manifest.json") },
+                            placeholder = { Text("stremio://… أو https://…/manifest.json") },
                             singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("addon_url_input")
@@ -133,7 +176,8 @@ fun StremioAddonsScreen(
                                     viewModel.installAddon(manifestUrlInput)
                                     manifestUrlInput = ""
                                 },
-                                enabled = !isInstalling,
+                                enabled = !isInstalling && manifestUrlInput.isNotBlank(),
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier
                                     .height(48.dp)
                                     .testTag("install_addon_button")
@@ -155,9 +199,11 @@ fun StremioAddonsScreen(
                                 onClick = {
                                     ExternalPlayerHelper.openWebUrl(
                                         context,
-                                        "https://stremio-addons.netlify.app"
+                                        "https://stremio-addons.net"
                                     )
                                 },
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, GlassBorder),
                                 modifier = Modifier.height(48.dp)
                             ) {
                                 Icon(
@@ -181,19 +227,48 @@ fun StremioAddonsScreen(
                 }
             }
 
+            // Category Filter Bar
             item {
-                Spacer(modifier = Modifier.height(4.dp))
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(categories.indices.toList()) { idx ->
+                        FilterChip(
+                            selected = selectedCategory == idx,
+                            onClick = { selectedCategory = idx },
+                            label = { Text(categories[idx]) },
+                            modifier = Modifier.testTag("addon_category_chip_$idx")
+                        )
+                    }
+                }
+            }
+
+            // Installed Addons Section
+            val filteredInstalled = addons.filter { addon ->
+                when (selectedCategory) {
+                    1 -> addon.manifestJson.contains("stream", ignoreCase = true)
+                    2 -> addon.manifestJson.contains("subtitles", ignoreCase = true)
+                    3 -> addon.manifestJson.contains("catalog", ignoreCase = true)
+                    else -> true
+                }
+            }
+
+            item {
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = strings.installedAddonsHeader(addons.size),
-                    style = MaterialTheme.typography.titleLarge,
+                    text = strings.installedAddonsHeader(filteredInstalled.size),
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                     color = MaterialTheme.colorScheme.onBackground
                 )
             }
 
-            items(addons, key = { it.manifestUrl }) { addon ->
+            items(filteredInstalled, key = { it.manifestUrl }) { addon ->
+                val isSub = addon.manifestJson.contains("subtitles", ignoreCase = true)
+                val isStream = addon.manifestJson.contains("stream", ignoreCase = true)
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = MaterialTheme.shapes.medium,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, GlassBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -202,19 +277,35 @@ fun StremioAddonsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     text = addon.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 BadgePill(
                                     text = "v${addon.version}",
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (isSub) {
+                                    BadgePill(
+                                        text = if (isAr) "ترجمة" else "Subs",
+                                        containerColor = EmeraldContainer,
+                                        contentColor = EmeraldVerified
+                                    )
+                                } else if (isStream) {
+                                    BadgePill(
+                                        text = if (isAr) "بث" else "Stream",
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
                             }
                             if (addon.description.isNotBlank()) {
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -250,44 +341,83 @@ fun StremioAddonsScreen(
                 }
             }
 
-            item {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = strings.testedStreamingAddons,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
+            // Streaming / Torrent Addon Presets
+            if (selectedCategory == 0 || selectedCategory == 1) {
+                item {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = strings.testedStreamingAddons,
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+
+                items(AddonPresets.testedStreamingAddons, key = { it.manifestUrl }) { preset ->
+                    PresetAddonCard(
+                        name = preset.name,
+                        category = preset.category,
+                        description = if (isAr && preset.descriptionAr.isNotBlank()) preset.descriptionAr else preset.description,
+                        isInstalled = addons.any { it.manifestUrl == preset.manifestUrl || it.name.equals(preset.name, ignoreCase = true) },
+                        onInstall = { viewModel.installAddon(preset.manifestUrl) },
+                        onConfigure = { ExternalPlayerHelper.openWebUrl(context, preset.configureUrl) }
+                    )
+                }
             }
 
-            items(AddonPresets.testedStreamingAddons, key = { it.manifestUrl }) { preset ->
-                PresetAddonCard(
-                    name = preset.name,
-                    category = preset.category,
-                    description = preset.description,
-                    isInstalled = addons.any { it.manifestUrl == preset.manifestUrl },
-                    onInstall = { viewModel.installAddon(preset.manifestUrl) },
-                    onConfigure = { ExternalPlayerHelper.openWebUrl(context, preset.configureUrl) }
-                )
+            // Subtitle Addon Presets (OpenSubtitles v3, SubDL, SubSource)
+            if (selectedCategory == 0 || selectedCategory == 2) {
+                item {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Subtitles,
+                            contentDescription = null,
+                            tint = EmeraldVerified
+                        )
+                        Text(
+                            text = if (isAr) "إضافات الترجمة العربية والعالمية" else "Subtitle Addons",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                    }
+                }
+
+                items(AddonPresets.testedSubtitleAddons, key = { it.manifestUrl }) { preset ->
+                    PresetAddonCard(
+                        name = preset.name,
+                        category = if (isAr) "ترجمة" else preset.category,
+                        description = if (isAr && preset.descriptionAr.isNotBlank()) preset.descriptionAr else preset.description,
+                        isInstalled = addons.any { it.manifestUrl == preset.manifestUrl || it.name.contains(preset.name.substringBefore(" "), ignoreCase = true) },
+                        onInstall = { viewModel.installAddon(preset.manifestUrl) },
+                        onConfigure = { ExternalPlayerHelper.openWebUrl(context, preset.configureUrl) }
+                    )
+                }
             }
 
-            item {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = strings.testedCatalogAddons,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+            // Catalog Addon Presets (Cinemeta, TMDB, Anime Kitsu)
+            if (selectedCategory == 0 || selectedCategory == 3) {
+                item {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = strings.testedCatalogAddons,
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
 
-            items(AddonPresets.testedCatalogAddons, key = { it.manifestUrl }) { preset ->
-                PresetAddonCard(
-                    name = preset.name,
-                    category = preset.category,
-                    description = preset.description,
-                    isInstalled = addons.any { it.manifestUrl == preset.manifestUrl },
-                    onInstall = { viewModel.installAddon(preset.manifestUrl) },
-                    onConfigure = { ExternalPlayerHelper.openWebUrl(context, preset.configureUrl) }
-                )
+                items(AddonPresets.testedCatalogAddons, key = { it.manifestUrl }) { preset ->
+                    PresetAddonCard(
+                        name = preset.name,
+                        category = if (isAr) "كتالوج" else preset.category,
+                        description = if (isAr && preset.descriptionAr.isNotBlank()) preset.descriptionAr else preset.description,
+                        isInstalled = addons.any { it.manifestUrl == preset.manifestUrl },
+                        onInstall = { viewModel.installAddon(preset.manifestUrl) },
+                        onConfigure = { ExternalPlayerHelper.openWebUrl(context, preset.configureUrl) }
+                    )
+                }
             }
         }
     }
@@ -305,7 +435,8 @@ private fun PresetAddonCard(
     val strings = LocalAppStrings.current
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, GlassBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -319,7 +450,7 @@ private fun PresetAddonCard(
             ) {
                 Text(
                     text = name,
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 BadgePill(
@@ -337,13 +468,24 @@ private fun PresetAddonCard(
                 Button(
                     onClick = onInstall,
                     enabled = !isInstalled,
-                    modifier = Modifier.height(40.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.height(42.dp)
                 ) {
+                    if (isInstalled) {
+                        Icon(
+                            imageVector = Icons.Filled.CheckCircle,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
                     Text(if (isInstalled) strings.installed else strings.quickInstall)
                 }
                 OutlinedButton(
                     onClick = onConfigure,
-                    modifier = Modifier.height(40.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, GlassBorder),
+                    modifier = Modifier.height(42.dp)
                 ) {
                     Text(strings.configure)
                 }

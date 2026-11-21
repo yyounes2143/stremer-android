@@ -23,16 +23,7 @@ data class MediaDetailRoute(
 )
 
 @Serializable
-data class PlayerRoute(
-    val streamUrl: String,
-    val title: String,
-    val mediaId: String,
-    val mediaType: String,
-    val episodeId: String = "",
-    val subtitleLabel: String = "",
-    val posterUrl: String = "",
-    val startPositionMs: Long = 0L
-)
+object PlayerRoute
 
 @Serializable
 object StremioAddonsRoute

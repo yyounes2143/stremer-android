@@ -1,5 +1,7 @@
 package com.streamer.android.ui.screens
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,17 +14,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -31,7 +36,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.streamer.android.data.local.WatchHistoryEntity
@@ -41,6 +49,8 @@ import com.streamer.android.ui.components.ContinueWatchingCard
 import com.streamer.android.ui.components.HeroBannerSection
 import com.streamer.android.ui.components.MediaPosterCard
 import com.streamer.android.ui.i18n.LocalAppStrings
+import com.streamer.android.ui.theme.GlassBorder
+import com.streamer.android.ui.theme.GlassOverlay
 import com.streamer.android.ui.viewmodel.HomeCatalogUiState
 import com.streamer.android.ui.viewmodel.HomeViewModel
 
@@ -62,7 +72,7 @@ fun HomeScreen(
         modifier = modifier
             .fillMaxSize()
             .testTag("home_screen"),
-        contentPadding = PaddingValues(bottom = 24.dp)
+        contentPadding = PaddingValues(bottom = 28.dp)
     ) {
         item {
             val featured = (uiState as? HomeCatalogUiState.Success)?.featured
@@ -73,6 +83,7 @@ fun HomeScreen(
                     onDetailsClick = onMediaClick
                 )
 
+                // Floating frosted glass cinema top bar
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -82,55 +93,78 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
-                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.72f),
-                        shape = MaterialTheme.shapes.large
+                        color = GlassOverlay,
+                        shape = RoundedCornerShape(24.dp),
+                        border = BorderStroke(1.dp, GlassBorder)
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
                             Text(
                                 text = strings.brandName,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.primary
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                color = Color.White
                             )
                             BadgePill(
                                 text = strings.addonsCountBadge(installedAddons.count { it.isEnabled }),
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                contentColor = MaterialTheme.colorScheme.secondary
+                                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                         }
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalIconButton(
-                            onClick = onOpenAddons,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("home_addons_button")
+                        Surface(
+                            color = GlassOverlay,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, GlassBorder)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Extension,
-                                contentDescription = strings.stremioAddonsBtn
-                            )
-                        }
-                        FilledTonalIconButton(
-                            onClick = { viewModel.loadHome(isUserRefresh = true) },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("home_refresh_button")
-                        ) {
-                            if (isRefreshing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
+                            IconButton(
+                                onClick = onOpenAddons,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("home_addons_button")
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Filled.Refresh,
-                                    contentDescription = strings.retry
+                                    imageVector = Icons.Filled.Extension,
+                                    contentDescription = strings.stremioAddonsBtn,
+                                    tint = Color.White
                                 )
+                            }
+                        }
+
+                        Surface(
+                            color = GlassOverlay,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, GlassBorder)
+                        ) {
+                            IconButton(
+                                onClick = { viewModel.loadHome(isUserRefresh = true) },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("home_refresh_button")
+                            ) {
+                                if (isRefreshing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Refresh,
+                                        contentDescription = strings.retry,
+                                        tint = Color.White
+                                    )
+                                }
                             }
                         }
                     }
@@ -140,7 +174,7 @@ fun HomeScreen(
 
         if (watchHistory.isNotEmpty()) {
             item {
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(22.dp))
                 SectionHeader(title = strings.continueWatching, subtitle = strings.continueWatchingSub)
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
@@ -187,10 +221,11 @@ fun HomeScreen(
                             .fillMaxWidth()
                             .padding(20.dp),
                         color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = MaterialTheme.shapes.large
+                        shape = MaterialTheme.shapes.large,
+                        border = BorderStroke(1.dp, GlassBorder)
                     ) {
                         Column(
-                            modifier = Modifier.padding(20.dp),
+                            modifier = Modifier.padding(22.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
@@ -223,11 +258,13 @@ fun HomeScreen(
 
             is HomeCatalogUiState.Success -> {
                 items(state.sections, key = { it.id }) { section ->
-                    Spacer(modifier = Modifier.height(22.dp))
+                    Spacer(modifier = Modifier.height(24.dp))
                     val localizedTitle = if (strings.isArabic) {
                         when {
                             section.title.contains("Popular", true) && section.type == "movie" -> "أفلام شائعة"
                             section.title.contains("Popular", true) && section.type == "series" -> "مسلسلات شائعة"
+                            section.title.contains("Trending", true) && section.type == "movie" -> "أفلام رائجة الآن"
+                            section.title.contains("Trending", true) && section.type == "series" -> "مسلسلات رائجة الآن"
                             section.title.contains("Featured", true) && section.type == "movie" -> "أفلام مميزة"
                             section.title.contains("Featured", true) && section.type == "series" -> "مسلسلات مميزة"
                             else -> section.title
@@ -262,21 +299,39 @@ private fun SectionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.headlineSmall,
-            color = MaterialTheme.colorScheme.onBackground
-        )
-        if (!subtitle.isNullOrBlank()) {
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.secondary
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height(20.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(MaterialTheme.colorScheme.primary)
             )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onBackground
+            )
+        }
+        if (!subtitle.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
         }
     }
 }

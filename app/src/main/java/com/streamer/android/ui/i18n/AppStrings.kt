@@ -391,6 +391,7 @@ fun ResolverProvider.localizedTagline(isArabic: Boolean): String {
     if (!isArabic) return tagline
     return when (this) {
         ResolverProvider.REAL_DEBRID -> "فك قيود الروابط والتورنت المخزن بسرعة فائقة"
+        ResolverProvider.TORBOX -> "تورنت سحابي سريع جداً مع دعم بث فوري لعدة أجهزة"
         ResolverProvider.ALL_DEBRID -> "محلل فوري متعدد الاستضافات والتورنت المخزن"
         ResolverProvider.PREMIUMIZE -> "تورنت سحابي وUsenet وبث مدعوم بـ VPN"
         ResolverProvider.DEBRID_LINK -> "مسرّع بث Debrid وصندوق بذور سحابي"
@@ -407,6 +408,11 @@ fun ResolverProvider.localizedSteps(isArabic: Boolean): List<String> {
             "قم بزيارة real-debrid.com وسجّل الدخول إلى حسابك.",
             "افتح صفحة real-debrid.com/apitoken لعرض مفتاح API الخاص بك.",
             "انسخ المفتاح والصقه بالأسفل ثم اضغط تحقق وحفظ."
+        )
+        ResolverProvider.TORBOX -> listOf(
+            "سجّل الدخول إلى torbox.app وافتح صفحة Settings.",
+            "انزل إلى قسم API Key واضغط على Copy لنسخ المفتاح.",
+            "الصق المفتاح بالأسفل واضغط تحقق وحفظ لتسريع روابط التورنت."
         )
         ResolverProvider.ALL_DEBRID -> listOf(
             "سجّل الدخول إلى alldebrid.com وانتقل إلى صفحة alldebrid.com/apikeys/.",

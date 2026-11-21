@@ -1,11 +1,14 @@
 package com.streamer.android
 
+import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,10 +22,12 @@ import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
@@ -32,12 +37,15 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -68,14 +76,19 @@ import com.streamer.android.ui.screens.PlayerScreen
 import com.streamer.android.ui.screens.SettingsScreen
 import com.streamer.android.ui.screens.StremioAddonsScreen
 import com.streamer.android.ui.screens.UniversalResolversScreen
+import com.streamer.android.ui.theme.GlassBorder
 import com.streamer.android.ui.theme.StreamerTheme
 import com.streamer.android.ui.viewmodel.DiscoverViewModel
 import com.streamer.android.ui.viewmodel.HomeViewModel
 import com.streamer.android.ui.viewmodel.LibraryViewModel
 import com.streamer.android.ui.viewmodel.MediaDetailViewModel
 import com.streamer.android.ui.viewmodel.SettingsViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 class MainActivity : ComponentActivity() {
+    private val pendingAddonLink = MutableStateFlow<String?>(null)
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,6 +96,8 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        handleIncomingIntent(intent)
+
         val repository = (application as StreamerApp).repository
 
         setContent {
@@ -90,6 +105,7 @@ class MainActivity : ComponentActivity() {
             val prefs by repository.preferencesFlow.collectAsStateWithLifecycle(
                 initialValue = UserPreferences()
             )
+            val pendingLink by pendingAddonLink.asStateFlow().collectAsStateWithLifecycle()
             val isArabic = prefs.appLanguage == "ar"
             val strings = if (isArabic) ArabicStrings else EnglishStrings
             val layoutDir = if (isArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
@@ -101,10 +117,27 @@ class MainActivity : ComponentActivity() {
                 StreamerTheme {
                     StreamerRootApp(
                         repository = repository,
-                        useNavRail = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
+                        useNavRail = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact,
+                        pendingStremioLink = pendingLink,
+                        onConsumedStremioLink = { pendingAddonLink.value = null }
                     )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val dataString = intent?.dataString ?: return
+        if (dataString.startsWith("stremio://", ignoreCase = true) ||
+            dataString.endsWith("/manifest.json", ignoreCase = true)
+        ) {
+            pendingAddonLink.value = dataString
         }
     }
 }
@@ -120,12 +153,38 @@ private data class TopLevelNavItem(
 @Composable
 private fun StreamerRootApp(
     repository: com.streamer.android.data.repository.StreamerRepository,
-    useNavRail: Boolean
+    useNavRail: Boolean,
+    pendingStremioLink: String?,
+    onConsumedStremioLink: () -> Unit
 ) {
+    val context = LocalContext.current
     val strings = LocalAppStrings.current
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDest = backStackEntry?.destination
+
+    // Auto-install stremio:// deep links clicked from the browser
+    LaunchedEffect(pendingStremioLink) {
+        val link = pendingStremioLink ?: return@LaunchedEffect
+        onConsumedStremioLink()
+        val result = repository.installAddonByUrl(link)
+        result.onSuccess { addon ->
+            val msg = if (strings.isArabic) {
+                "تم تثبيت الإضافة بنجاح: ${addon.name}"
+            } else {
+                "Installed addon: ${addon.name}"
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            navController.navigate(StremioAddonsRoute)
+        }.onFailure { err ->
+            val msg = if (strings.isArabic) {
+                "تعذر تثبيت الإضافة: ${err.localizedMessage ?: "رابط غير صالح"}"
+            } else {
+                "Failed to install addon: ${err.localizedMessage}"
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+    }
 
     val topLevelItems = listOf(
         TopLevelNavItem(strings.navHome, Icons.Filled.Home, Icons.Outlined.Home, HomeRoute, "nav_home"),
@@ -167,30 +226,41 @@ private fun StreamerRootApp(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             if (showTopLevelChrome && !useNavRail) {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    contentColor = MaterialTheme.colorScheme.onSurface
-                ) {
-                    topLevelItems.forEach { item ->
-                        val selected = when (item.route) {
-                            HomeRoute -> currentDest?.hasRoute<HomeRoute>() == true
-                            DiscoverRoute -> currentDest?.hasRoute<DiscoverRoute>() == true
-                            LibraryRoute -> currentDest?.hasRoute<LibraryRoute>() == true
-                            SettingsRoute -> currentDest?.hasRoute<SettingsRoute>() == true
-                            else -> false
+                Column {
+                    HorizontalDivider(thickness = 0.75.dp, color = GlassBorder)
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        tonalElevation = 0.dp
+                    ) {
+                        topLevelItems.forEach { item ->
+                            val selected = when (item.route) {
+                                HomeRoute -> currentDest?.hasRoute<HomeRoute>() == true
+                                DiscoverRoute -> currentDest?.hasRoute<DiscoverRoute>() == true
+                                LibraryRoute -> currentDest?.hasRoute<LibraryRoute>() == true
+                                SettingsRoute -> currentDest?.hasRoute<SettingsRoute>() == true
+                                else -> false
+                            }
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { navigateToTopLevel(item.route) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                        contentDescription = item.label
+                                    )
+                                },
+                                label = { Text(item.label) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                    indicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                modifier = Modifier.testTag(item.testTag)
+                            )
                         }
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { navigateToTopLevel(item.route) },
-                            icon = {
-                                Icon(
-                                    imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                    contentDescription = item.label
-                                )
-                            },
-                            label = { Text(item.label) },
-                            modifier = Modifier.testTag(item.testTag)
-                        )
                     }
                 }
             }
@@ -241,9 +311,16 @@ private fun StreamerRootApp(
                             viewModel = vm,
                             onMediaClick = openMediaDetail,
                             onResumeHistory = { entry ->
-                                navController.navigate(
-                                    PlayerRoute(
+                                val isMagnet = entry.streamUrl.startsWith("magnet:", ignoreCase = true)
+                                val hashFromMagnet = if (isMagnet) {
+                                    Regex("btih:([a-fA-F0-9]{40})").find(entry.streamUrl)?.groupValues?.getOrNull(1)
+                                } else null
+                                repository.startPlaybackSession(
+                                    com.streamer.android.data.model.PlaybackSession(
                                         streamUrl = entry.streamUrl,
+                                        infoHash = hashFromMagnet,
+                                        magnetUrl = if (isMagnet) entry.streamUrl else null,
+                                        isWebEmbed = false,
                                         title = entry.title,
                                         mediaId = entry.mediaId,
                                         mediaType = entry.type,
@@ -253,6 +330,7 @@ private fun StreamerRootApp(
                                         startPositionMs = entry.positionMs
                                     )
                                 )
+                                navController.navigate(PlayerRoute)
                             },
                             onOpenAddons = { navController.navigate(StremioAddonsRoute) }
                         )
@@ -272,9 +350,16 @@ private fun StreamerRootApp(
                             viewModel = vm,
                             onMediaClick = openMediaDetail,
                             onResumeHistory = { entry ->
-                                navController.navigate(
-                                    PlayerRoute(
+                                val isMagnet = entry.streamUrl.startsWith("magnet:", ignoreCase = true)
+                                val hashFromMagnet = if (isMagnet) {
+                                    Regex("btih:([a-fA-F0-9]{40})").find(entry.streamUrl)?.groupValues?.getOrNull(1)
+                                } else null
+                                repository.startPlaybackSession(
+                                    com.streamer.android.data.model.PlaybackSession(
                                         streamUrl = entry.streamUrl,
+                                        infoHash = hashFromMagnet,
+                                        magnetUrl = if (isMagnet) entry.streamUrl else null,
+                                        isWebEmbed = false,
                                         title = entry.title,
                                         mediaId = entry.mediaId,
                                         mediaType = entry.type,
@@ -284,6 +369,7 @@ private fun StreamerRootApp(
                                         startPositionMs = entry.positionMs
                                     )
                                 )
+                                navController.navigate(PlayerRoute)
                             }
                         )
                     }
@@ -311,37 +397,24 @@ private fun StreamerRootApp(
                         MediaDetailScreen(
                             viewModel = vm,
                             onBack = { navController.popBackStack() },
-                            onPlayStream = { streamUrl, title, mediaId, mediaType, episodeId, subtitleLabel, posterUrl ->
-                                navController.navigate(
-                                    PlayerRoute(
-                                        streamUrl = streamUrl,
-                                        title = title,
-                                        mediaId = mediaId,
-                                        mediaType = mediaType,
-                                        episodeId = episodeId,
-                                        subtitleLabel = subtitleLabel,
-                                        posterUrl = posterUrl
-                                    )
-                                )
+                            onPlayStream = { session ->
+                                repository.startPlaybackSession(session)
+                                navController.navigate(PlayerRoute)
                             },
                             onOpenAddons = { navController.navigate(StremioAddonsRoute) }
                         )
                     }
 
-                    composable<PlayerRoute> { entry ->
-                        val route = entry.toRoute<PlayerRoute>()
-                        PlayerScreen(
-                            repository = repository,
-                            streamUrl = route.streamUrl,
-                            title = route.title,
-                            mediaId = route.mediaId,
-                            mediaType = route.mediaType,
-                            episodeId = route.episodeId,
-                            subtitleLabel = route.subtitleLabel,
-                            posterUrl = route.posterUrl,
-                            startPositionMs = route.startPositionMs,
-                            onBack = { navController.popBackStack() }
-                        )
+                    composable<PlayerRoute> {
+                        val activeSession by repository.activePlaybackSession.collectAsStateWithLifecycle()
+                        val session = activeSession
+                        if (session != null) {
+                            PlayerScreen(
+                                repository = repository,
+                                session = session,
+                                onBack = { navController.popBackStack() }
+                            )
+                        }
                     }
 
                     composable<StremioAddonsRoute> {

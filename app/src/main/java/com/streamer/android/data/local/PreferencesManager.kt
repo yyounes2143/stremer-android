@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.streamer.android.data.model.ResolverProvider
@@ -22,6 +23,11 @@ data class UserPreferences(
     val appLanguage: String = "ar",
     val preferredSubtitleLang: String = "ara",
     val subtitleTextScale: Float = 1.0f,
+    val subtitleFontSizeSp: Float = 20f,
+    val subtitleBottomPaddingDp: Float = 44f,
+    val subtitleColorIndex: Int = 0, // 0 = White, 1 = Cinema Yellow, 2 = Ice Cyan
+    val subtitleBgOpacity: Float = 0.62f,
+    val subtitleBold: Boolean = true,
     val preferExternalPlayer: Boolean = false,
     val autoPlayNextEpisode: Boolean = true,
     val traktUsername: String = "",
@@ -37,6 +43,11 @@ class PreferencesManager(private val context: Context) {
         val APP_LANGUAGE = stringPreferencesKey("app_language")
         val SUBTITLE_LANG = stringPreferencesKey("subtitle_lang")
         val SUBTITLE_SCALE = floatPreferencesKey("subtitle_scale")
+        val SUBTITLE_FONT_SIZE = floatPreferencesKey("subtitle_font_size_sp")
+        val SUBTITLE_BOTTOM_PADDING = floatPreferencesKey("subtitle_bottom_padding_dp")
+        val SUBTITLE_COLOR_INDEX = intPreferencesKey("subtitle_color_index")
+        val SUBTITLE_BG_OPACITY = floatPreferencesKey("subtitle_bg_opacity")
+        val SUBTITLE_BOLD = booleanPreferencesKey("subtitle_bold")
         val PREFER_EXTERNAL_PLAYER = booleanPreferencesKey("prefer_external_player")
         val AUTO_PLAY_NEXT = booleanPreferencesKey("auto_play_next")
         val TRAKT_USERNAME = stringPreferencesKey("trakt_username")
@@ -62,6 +73,11 @@ class PreferencesManager(private val context: Context) {
             appLanguage = prefs[Keys.APP_LANGUAGE] ?: "ar",
             preferredSubtitleLang = prefs[Keys.SUBTITLE_LANG] ?: "ara",
             subtitleTextScale = prefs[Keys.SUBTITLE_SCALE] ?: 1.0f,
+            subtitleFontSizeSp = prefs[Keys.SUBTITLE_FONT_SIZE] ?: 20f,
+            subtitleBottomPaddingDp = prefs[Keys.SUBTITLE_BOTTOM_PADDING] ?: 44f,
+            subtitleColorIndex = prefs[Keys.SUBTITLE_COLOR_INDEX] ?: 0,
+            subtitleBgOpacity = prefs[Keys.SUBTITLE_BG_OPACITY] ?: 0.62f,
+            subtitleBold = prefs[Keys.SUBTITLE_BOLD] ?: true,
             preferExternalPlayer = prefs[Keys.PREFER_EXTERNAL_PLAYER] ?: false,
             autoPlayNextEpisode = prefs[Keys.AUTO_PLAY_NEXT] ?: true,
             traktUsername = prefs[Keys.TRAKT_USERNAME].orEmpty(),
@@ -106,6 +122,26 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setSubtitleScale(scale: Float) {
         context.streamerDataStore.edit { it[Keys.SUBTITLE_SCALE] = scale }
+    }
+
+    suspend fun setSubtitleFontSize(sizeSp: Float) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_FONT_SIZE] = sizeSp.coerceIn(13f, 36f) }
+    }
+
+    suspend fun setSubtitleBottomPadding(paddingDp: Float) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_BOTTOM_PADDING] = paddingDp.coerceIn(8f, 190f) }
+    }
+
+    suspend fun setSubtitleColorIndex(index: Int) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_COLOR_INDEX] = index.coerceIn(0, 2) }
+    }
+
+    suspend fun setSubtitleBgOpacity(opacity: Float) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_BG_OPACITY] = opacity.coerceIn(0f, 0.92f) }
+    }
+
+    suspend fun setSubtitleBold(bold: Boolean) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_BOLD] = bold }
     }
 
     suspend fun setPreferExternalPlayer(prefer: Boolean) {

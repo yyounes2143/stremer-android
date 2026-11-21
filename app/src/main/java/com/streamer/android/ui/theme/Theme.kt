@@ -8,9 +8,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
 
 private val StreamerDarkColorScheme = darkColorScheme(
-    primary = CrimsonAccent,
-    onPrimary = OnCrimson,
-    primaryContainer = CrimsonContainer,
+    primary = CinemaIndigo,
+    onPrimary = OnCinemaIndigo,
+    primaryContainer = CinemaIndigoContainer,
     onPrimaryContainer = PearlText,
     secondary = CyanAccent,
     onSecondary = OnCyan,
@@ -28,15 +28,15 @@ private val StreamerDarkColorScheme = darkColorScheme(
     surfaceContainer = CinemaSurfaceVariant,
     surfaceContainerHigh = CinemaElevated,
     outline = CinemaOutline,
-    outlineVariant = CinemaOutline.copy(alpha = 0.5f),
-    error = CrimsonAccent,
-    onError = OnCrimson
+    outlineVariant = GlassBorder,
+    error = CrimsonError,
+    onError = OnCinemaIndigo
 )
 
 val StreamerShapes = Shapes(
     small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(20.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(22.dp),
     extraLarge = RoundedCornerShape(28.dp)
 )
 

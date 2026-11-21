@@ -24,8 +24,8 @@ import java.util.concurrent.TimeUnit
 
 class StremioApiClient(
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 ) {
@@ -38,12 +38,18 @@ class StremioApiClient(
     fun normalizeManifestUrl(rawUrl: String): String {
         var cleaned = rawUrl.trim()
         if (cleaned.startsWith("stremio://", ignoreCase = true)) {
-            cleaned = "https://" + cleaned.removePrefix("stremio://")
+            cleaned = "https://" + cleaned.removePrefix("stremio://").removePrefix("STREMIO://")
         }
         if (!cleaned.startsWith("http://", ignoreCase = true) &&
             !cleaned.startsWith("https://", ignoreCase = true)
         ) {
             cleaned = "https://$cleaned"
+        }
+        // Strip trailing /configure if user copied the browser config page URL
+        if (cleaned.endsWith("/configure", ignoreCase = true)) {
+            cleaned = cleaned.dropLast("/configure".length)
+        } else if (cleaned.endsWith("/configure/", ignoreCase = true)) {
+            cleaned = cleaned.dropLast("/configure/".length)
         }
         if (!cleaned.endsWith("/manifest.json", ignoreCase = true)) {
             cleaned = cleaned.trimEnd('/') + "/manifest.json"
@@ -140,38 +146,95 @@ class StremioApiClient(
             response.streams.mapIndexedNotNull { idx, stream ->
                 val directUrl = stream.url?.takeIf { it.isNotBlank() }
                 val extUrl = stream.externalUrl?.takeIf { it.isNotBlank() }
-                val hash = stream.infoHash?.takeIf { it.isNotBlank() }
+                val hash = stream.infoHash?.trim()?.takeIf { it.isNotBlank() }
                 if (directUrl == null && extUrl == null && hash == null) return@mapIndexedNotNull null
 
-                val rawTitle = listOfNotNull(stream.name, stream.title, stream.description)
-                    .joinToString(" • ")
-                    .replace("\n", " • ")
+                val combinedText = listOfNotNull(
+                    stream.name,
+                    stream.title,
+                    stream.description,
+                    stream.behaviorHints?.filename
+                ).joinToString(" • ")
+
+                val displayTitle = listOfNotNull(stream.name, stream.title, stream.description)
+                    .joinToString("\n")
                     .trim()
                     .ifBlank { "$addonName Stream #${idx + 1}" }
 
-                val quality = detectQualityBadge(rawTitle)
-                val sizeLabel = stream.behaviorHints?.videoSize?.let(::formatBytes)
-                val isCached = rawTitle.contains("[RD+]", true) ||
-                    rawTitle.contains("[AD+]", true) ||
-                    rawTitle.contains("[PM+]", true) ||
-                    rawTitle.contains("[DL+]", true) ||
-                    rawTitle.contains("⚡", true) ||
-                    rawTitle.contains("cached", true)
+                val displayName = stream.behaviorHints?.filename ?: displayTitle.lineSequence().firstOrNull()?.take(80) ?: "stream"
+                val magnet = hash?.let { buildMagnetUri(it, displayName, stream.sources) }
+                val effectiveUrl = directUrl ?: magnet ?: extUrl
+
+                val quality = detectQualityBadge(combinedText)
+                val codec = detectCodecTag(combinedText)
+                val dynamicRange = detectDynamicRangeTag(combinedText)
+                val audio = detectAudioTag(combinedText)
+                val source = detectSourceTag(combinedText)
+                val seeders = parseSeedersCount(combinedText)
+                val parsedBytes = stream.behaviorHints?.videoSize?.takeIf { it > 0L }
+                    ?: parseSizeToBytes(combinedText)
+                val sizeLabel = if (parsedBytes > 0L) formatBytes(parsedBytes) else null
+
+                val isCached = combinedText.contains("[RD+]", true) ||
+                    combinedText.contains("[AD+]", true) ||
+                    combinedText.contains("[PM+]", true) ||
+                    combinedText.contains("[DL+]", true) ||
+                    combinedText.contains("[TB+]", true) ||
+                    combinedText.contains("⚡", true) ||
+                    combinedText.contains("cached", true) ||
+                    (directUrl != null && !directUrl.startsWith("magnet:", true))
+
+                val proxyHeaders = stream.behaviorHints?.proxyHeaders?.request.orEmpty()
 
                 ResolvedStream(
-                    id = "${addonName}_${id}_$idx",
+                    id = "${addonName}_${id}_${hash ?: idx}_$idx",
                     addonName = addonName,
-                    title = rawTitle,
+                    title = displayTitle,
                     qualityBadge = quality,
-                    url = directUrl,
-                    externalUrl = extUrl,
+                    url = effectiveUrl,
+                    externalUrl = extUrl ?: magnet,
                     infoHash = hash,
+                    fileIdx = stream.fileIdx,
+                    magnetUrl = magnet,
                     fileSizeLabel = sizeLabel,
                     isDebridCached = isCached,
-                    isPlayableDirectly = directUrl != null && !directUrl.startsWith("magnet:")
+                    isPlayableDirectly = true,
+                    isWebEmbed = extUrl != null && directUrl == null && hash == null,
+                    seeders = seeders,
+                    sizeBytes = parsedBytes,
+                    codecTag = codec,
+                    dynamicRangeTag = dynamicRange,
+                    audioTag = audio,
+                    sourceTag = source,
+                    filename = stream.behaviorHints?.filename,
+                    sources = stream.sources,
+                    proxyHeaders = proxyHeaders
                 )
             }
         }
+    }
+
+    fun buildMagnetUri(
+        infoHash: String,
+        displayName: String,
+        extraSources: List<String> = emptyList()
+    ): String {
+        val defaultTrackers = listOf(
+            "udp://tracker.opentrackr.org:1337/announce",
+            "udp://open.stealth.si:80/announce",
+            "udp://tracker.torrent.eu.org:451/announce",
+            "udp://exodus.desync.com:6969/announce",
+            "udp://tracker.moeking.me:6969/announce",
+            "udp://open.demonii.com:1337/announce",
+            "http://tracker.openbittorrent.com:80/announce"
+        )
+        val sourceTrackers = extraSources
+            .filter { it.startsWith("tracker:", ignoreCase = true) }
+            .map { it.substringAfter("tracker:") }
+        val allTrackers = (sourceTrackers + defaultTrackers).distinct()
+        val encodedName = URLEncoder.encode(displayName, "UTF-8")
+        val trackerParams = allTrackers.joinToString("") { "&tr=${URLEncoder.encode(it, "UTF-8")}" }
+        return "magnet:?xt=urn:btih:${infoHash.lowercase(Locale.US)}&dn=$encodedName$trackerParams"
     }
 
     suspend fun fetchSubtitles(
@@ -184,25 +247,31 @@ class StremioApiClient(
             val url = "${baseUrl.trimEnd('/')}/subtitles/${encodeSegment(type)}/${encodeSegment(id)}.json"
             val body = executeGet(url)
             val response = json.decodeFromString<StremioSubtitlesResponse>(body)
-            val langMap = AddonPresets.subtitleLanguages.toMap()
-            response.subtitles.filter { it.url.isNotBlank() }.map { sub ->
-                val code = sub.lang.lowercase(Locale.US)
-                SubtitleTrack(
-                    id = "${providerName}_${sub.id}",
-                    languageCode = code,
-                    languageName = langMap[code] ?: code.uppercase(Locale.US),
-                    url = sub.url,
-                    providerName = providerName
-                )
-            }
+            response.subtitles
+                .filter { it.url.isNotBlank() }
+                .mapIndexed { idx, sub ->
+                    val normCode = AddonPresets.normalizeSubtitleLangCode(sub.lang)
+                    val displayName = AddonPresets.subtitleLanguageDisplayName(normCode)
+                    SubtitleTrack(
+                        id = "${providerName}_${sub.id.ifBlank { idx.toString() }}_$idx",
+                        languageCode = normCode,
+                        languageName = displayName,
+                        url = sub.url,
+                        providerName = providerName,
+                        isArabic = normCode == "ara"
+                    )
+                }
         }
     }
 
     private fun executeGet(url: String): String {
         val request = Request.Builder()
             .url(url)
-            .header("User-Agent", "StreamerAndroid/1.3.0")
-            .header("Accept", "application/json")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+            )
+            .header("Accept", "application/json, text/plain, */*")
             .get()
             .build()
         okHttpClient.newCall(request).execute().use { response ->
@@ -237,12 +306,88 @@ class StremioApiClient(
         val lower = text.lowercase(Locale.US)
         return when {
             "2160p" in lower || "4k" in lower || "uhd" in lower -> "4K"
-            "dolby vision" in lower || "dovi" in lower -> "DV"
-            "hdr" in lower -> "HDR"
             "1080p" in lower || "fhd" in lower -> "1080p"
-            "720p" in lower || "hd" in lower -> "720p"
-            "480p" in lower -> "480p"
-            else -> "STREAM"
+            "720p" in lower -> "720p"
+            "480p" in lower || "sd" in lower -> "480p"
+            "cam" in lower || "ts" in lower || "hdcam" in lower -> "CAM"
+            else -> "HD"
+        }
+    }
+
+    private fun detectCodecTag(text: String): String? {
+        val lower = text.lowercase(Locale.US)
+        return when {
+            "hevc" in lower || "x265" in lower || "h.265" in lower || "h265" in lower -> "HEVC"
+            "av1" in lower -> "AV1"
+            "x264" in lower || "h.264" in lower || "h264" in lower || "avc" in lower -> "H.264"
+            "xvid" in lower -> "XviD"
+            else -> null
+        }
+    }
+
+    private fun detectDynamicRangeTag(text: String): String? {
+        val lower = text.lowercase(Locale.US)
+        val hasDv = "dolby vision" in lower || "dovi" in lower || Regex("""\bdv\b""").containsMatchIn(lower)
+        val hasHdr10Plus = "hdr10+" in lower || "hdr10plus" in lower
+        val hasHdr = "hdr10" in lower || Regex("""\bhdr\b""").containsMatchIn(lower)
+        return when {
+            hasDv && hasHdr -> "DV/HDR"
+            hasDv -> "DV"
+            hasHdr10Plus -> "HDR10+"
+            hasHdr -> "HDR"
+            Regex("""\bsdr\b""").containsMatchIn(lower) -> "SDR"
+            else -> "SDR"
+        }
+    }
+
+    private fun detectAudioTag(text: String): String? {
+        val lower = text.lowercase(Locale.US)
+        return when {
+            "atmos" in lower -> "Atmos"
+            "truehd" in lower -> "TrueHD"
+            "dts-hd" in lower || "dtshd" in lower -> "DTS-HD"
+            "ddp" in lower || "dd+" in lower || "eac3" in lower -> "DD+"
+            "dts" in lower -> "DTS"
+            "5.1" in lower -> "5.1"
+            "aac" in lower -> "AAC"
+            else -> null
+        }
+    }
+
+    private fun detectSourceTag(text: String): String? {
+        val lower = text.lowercase(Locale.US)
+        return when {
+            "remux" in lower -> "REMUX"
+            "bluray" in lower || "blu-ray" in lower || "bdrip" in lower -> "BluRay"
+            "web-dl" in lower || "webdl" in lower -> "WEB-DL"
+            "webrip" in lower -> "WEBRip"
+            "hdtv" in lower -> "HDTV"
+            else -> null
+        }
+    }
+
+    private fun parseSeedersCount(text: String): Int {
+        // Matches Torrentio/Comet/MediaFusion patterns like "👤 245", "👥 120", "Seeds: 88", "S: 52"
+        val patterns = listOf(
+            Regex("""(?:👤|👥|🌱)\s*(\d+)"""),
+            Regex("""(?i)seeds?[:\s]+(\d+)"""),
+            Regex("""(?i)\bS[:\s]+(\d+)\b""")
+        )
+        for (p in patterns) {
+            val found = p.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (found != null) return found
+        }
+        return 0
+    }
+
+    private fun parseSizeToBytes(text: String): Long {
+        val match = Regex("""(?i)(\d+(?:\.\d+)?)\s*(gb|mb|gib|mib)""").find(text) ?: return 0L
+        val num = match.groupValues[1].toDoubleOrNull() ?: return 0L
+        val unit = match.groupValues[2].lowercase(Locale.US)
+        return when {
+            unit.startsWith("g") -> (num * 1024.0 * 1024.0 * 1024.0).toLong()
+            unit.startsWith("m") -> (num * 1024.0 * 1024.0).toLong()
+            else -> 0L
         }
     }
 

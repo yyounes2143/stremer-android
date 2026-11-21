@@ -1,5 +1,6 @@
 package com.streamer.android.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -49,6 +50,10 @@ import com.streamer.android.R
 import com.streamer.android.data.local.WatchHistoryEntity
 import com.streamer.android.data.model.MediaItem
 import com.streamer.android.ui.i18n.LocalAppStrings
+import com.streamer.android.ui.theme.CinemaIndigo
+import com.streamer.android.ui.theme.GlassBorder
+import com.streamer.android.ui.theme.GlassOverlay
+import com.streamer.android.ui.theme.GoldRating
 
 @Composable
 fun HeroBannerSection(
@@ -58,11 +63,13 @@ fun HeroBannerSection(
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
+    val bgColor = MaterialTheme.colorScheme.background
+
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(340.dp)
-            .clip(RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp))
+            .height(390.dp)
+            .clip(RoundedCornerShape(bottomStart = 28.dp, bottomEnd = 28.dp))
             .background(MaterialTheme.colorScheme.surface)
     ) {
         if (featured?.backgroundUrl != null) {
@@ -83,15 +90,35 @@ fun HeroBannerSection(
             )
         }
 
+        // Apple TV+ inspired deep multi-stop cinema vignette
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to bgColor.copy(alpha = 0.50f),
+                            0.28f to Color.Transparent,
+                            0.60f to bgColor.copy(alpha = 0.65f),
+                            0.88f to bgColor.copy(alpha = 0.94f),
+                            1.0f to bgColor
+                        )
+                    )
+                )
+        )
+
+        // Subtle indigo bottom cinema glow
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(140.dp)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(
                         colors = listOf(
-                            MaterialTheme.colorScheme.background.copy(alpha = 0.25f),
-                            MaterialTheme.colorScheme.background.copy(alpha = 0.55f),
-                            MaterialTheme.colorScheme.background
+                            Color.Transparent,
+                            CinemaIndigo.copy(alpha = 0.08f),
+                            bgColor
                         )
                     )
                 )
@@ -101,8 +128,8 @@ fun HeroBannerSection(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 20.dp, vertical = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (featured != null) {
                 Row(
@@ -120,15 +147,15 @@ fun HeroBannerSection(
                     featured.year?.takeIf { it.isNotBlank() }?.let { year ->
                         BadgePill(
                             text = year,
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f),
-                            contentColor = MaterialTheme.colorScheme.onSurface
+                            containerColor = GlassOverlay,
+                            contentColor = Color.White
                         )
                     }
                 }
 
                 Text(
                     text = featured.title,
-                    style = MaterialTheme.typography.displaySmall,
+                    style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.ExtraBold),
                     color = MaterialTheme.colorScheme.onBackground,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -144,7 +171,7 @@ fun HeroBannerSection(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(2.dp))
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -153,28 +180,38 @@ fun HeroBannerSection(
                     Button(
                         onClick = { onPlayClick(featured) },
                         modifier = Modifier
-                            .height(48.dp)
+                            .height(50.dp)
                             .testTag("hero_stream_button"),
+                        shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.primary,
                             contentColor = MaterialTheme.colorScheme.onPrimary
                         ),
-                        contentPadding = PaddingValues(horizontal = 20.dp)
+                        contentPadding = PaddingValues(horizontal = 24.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.PlayArrow,
                             contentDescription = null,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(22.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(strings.streamNow, style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = strings.streamNow,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                        )
                     }
 
                     OutlinedButton(
                         onClick = { onDetailsClick(featured) },
                         modifier = Modifier
-                            .height(48.dp)
+                            .height(50.dp)
                             .testTag("hero_details_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, GlassBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = GlassOverlay,
+                            contentColor = Color.White
+                        ),
                         contentPadding = PaddingValues(horizontal = 18.dp)
                     ) {
                         Icon(
@@ -189,7 +226,7 @@ fun HeroBannerSection(
             } else {
                 Text(
                     text = strings.brandName,
-                    style = MaterialTheme.typography.displaySmall,
+                    style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.ExtraBold),
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
@@ -211,8 +248,8 @@ fun MediaPosterCard(
     val strings = LocalAppStrings.current
     Column(
         modifier = modifier
-            .width(136.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .width(138.dp)
+            .clip(RoundedCornerShape(16.dp))
             .clickable(onClick = onClick)
             .testTag("media_card_${item.id}")
     ) {
@@ -220,12 +257,12 @@ fun MediaPosterCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainer)
                 .border(
                     width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                    shape = RoundedCornerShape(14.dp)
+                    color = GlassBorder,
+                    shape = RoundedCornerShape(16.dp)
                 )
         ) {
             if (!item.posterUrl.isNullOrBlank()) {
@@ -249,25 +286,38 @@ fun MediaPosterCard(
                 }
             }
 
+            // Soft bottom vignette for premium depth
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .align(Alignment.BottomCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f))
+                        )
+                    )
+            )
+
             item.rating?.takeIf { it.isNotBlank() }?.let { rating ->
                 RatingBadge(
                     rating = rating,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
+                        .padding(7.dp)
                 )
             }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(7.dp))
 
         Text(
             text = item.title,
-            style = MaterialTheme.typography.titleSmall,
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
             color = MaterialTheme.colorScheme.onBackground,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 2.dp)
+            modifier = Modifier.padding(horizontal = 3.dp)
         )
 
         val metaSub = listOfNotNull(
@@ -280,7 +330,7 @@ fun MediaPosterCard(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 2.dp)
+            modifier = Modifier.padding(horizontal = 3.dp)
         )
     }
 }
@@ -292,23 +342,24 @@ fun ContinueWatchingCard(
     modifier: Modifier = Modifier
 ) {
     val progress = if (entry.durationMs > 0) {
-        (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0.02f, 1f)
+        (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0.03f, 1f)
     } else 0.1f
 
     Surface(
         modifier = modifier
-            .width(224.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .width(236.dp)
+            .clip(RoundedCornerShape(18.dp))
             .clickable(onClick = onClick)
             .testTag("continue_card_${entry.mediaId}"),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(16.dp)
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, GlassBorder)
     ) {
         Column {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(126.dp)
+                    .height(132.dp)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             ) {
                 if (!entry.posterUrl.isNullOrBlank()) {
@@ -322,21 +373,29 @@ fun ContinueWatchingCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background.copy(alpha = 0.35f))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Black.copy(alpha = 0.2f),
+                                    Color.Black.copy(alpha = 0.55f)
+                                )
+                            )
+                        )
                 )
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .size(44.dp)
+                        .size(46.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)),
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.92f))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.4f), CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Filled.PlayArrow,
                         contentDescription = "Resume playback",
                         tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(26.dp)
+                        modifier = Modifier.size(28.dp)
                     )
                 }
                 LinearProgressIndicator(
@@ -346,14 +405,14 @@ fun ContinueWatchingCard(
                         .fillMaxWidth()
                         .height(4.dp),
                     color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    trackColor = Color.White.copy(alpha = 0.18f)
                 )
             }
 
             Column(modifier = Modifier.padding(12.dp)) {
                 Text(
                     text = entry.title,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -379,24 +438,25 @@ fun RatingBadge(
 ) {
     Surface(
         modifier = modifier,
-        color = MaterialTheme.colorScheme.background.copy(alpha = 0.82f),
-        shape = RoundedCornerShape(8.dp)
+        color = Color(0xCC07090F),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(0.5.dp, GlassBorder)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Icon(
                 imageVector = Icons.Filled.Star,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.tertiary,
+                tint = GoldRating,
                 modifier = Modifier.size(12.dp)
             )
             Text(
                 text = rating,
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.onBackground
+                color = Color.White
             )
         }
     }
@@ -412,11 +472,11 @@ fun BadgePill(
     Surface(
         modifier = modifier,
         color = containerColor,
-        shape = RoundedCornerShape(6.dp)
+        shape = RoundedCornerShape(7.dp)
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
             color = contentColor,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
         )
