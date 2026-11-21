@@ -1,3 +1,11 @@
+import java.io.BufferedOutputStream
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -13,8 +21,8 @@ android {
         applicationId = "com.aistudio.streamer.ynkzpv"
         minSdk = 26
         targetSdk = 36
-        versionCode = 130
-        versionName = "1.3.0"
+        versionCode = 200
+        versionName = "2.0.0"
     }
 
     signingConfigs {
@@ -93,12 +101,31 @@ dependencies {
 val copySignedApkToRepo by tasks.registering {
     doLast {
         val builtApk = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk").get().asFile
-        if (builtApk.exists()) {
-            val targetDir = rootProject.file("app-apk")
-            targetDir.mkdirs()
-            builtApk.copyTo(File(targetDir, "Streamer-v1.3.0-signed.apk"), overwrite = true)
-            builtApk.copyTo(File(targetDir, "app-debug.apk"), overwrite = true)
+        if (!builtApk.exists()) {
+            throw GradleException("Built APK not found at: ${builtApk.absolutePath}")
         }
+        val targetDir = rootProject.file("app-apk")
+        targetDir.mkdirs()
+        // Remove any stale APK/ZIP files so only the latest full build exists in app-apk/
+        targetDir.listFiles()?.filter {
+            it.extension.equals("apk", ignoreCase = true) || it.extension.equals("zip", ignoreCase = true)
+        }?.forEach { it.delete() }
+
+        // Zip the 100% full, untouched universal signed APK with maximum DEFLATE compression
+        // so it stays comfortably under GitHub's 50 MB file limit while keeping the inner APK complete!
+        val destZip = File(targetDir, "Streamer-v2.0.0-full-signed.zip")
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(destZip))).use { zos ->
+            zos.setLevel(Deflater.BEST_COMPRESSION)
+            zos.putNextEntry(ZipEntry("Streamer-v2.0.0-signed.apk"))
+            builtApk.inputStream().use { input -> input.copyTo(zos) }
+            zos.closeEntry()
+        }
+
+        val md = MessageDigest.getInstance("SHA-256")
+        val digest = md.digest(builtApk.readBytes()).joinToString("") { b -> "%02x".format(b) }
+        val fullApkMb = String.format(Locale.US, "%.2f", builtApk.length() / (1024.0 * 1024.0))
+        val zipMb = String.format(Locale.US, "%.2f", destZip.length() / (1024.0 * 1024.0))
+        println("FULL_APK_ZIPPED: ${destZip.name} | Inner Full APK: ${fullApkMb} MB | Zipped Size: ${zipMb} MB | Inner SHA256: $digest")
     }
 }
 

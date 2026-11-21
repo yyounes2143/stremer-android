@@ -1,4 +1,4 @@
-name: Build Streamer Android APK
+name: Build & Publish Streamer APK (Release)
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build-apk:
+  build-and-release:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -21,16 +21,54 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
+      - name: Prepare signing keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkey -v -keystore debug.keystore \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Assemble Debug APK
-        run: gradle assembleDebug
+      - name: Build Full Universal Signed APK
+        run: gradle :app:assembleDebug
 
-      - name: Upload APK Artifact
+      - name: Prepare Release APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/Streamer-v2.0.0-signed.apk
+          ls -lh dist/Streamer-v2.0.0-signed.apk
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Streamer Android v2.0.0 (Full Signed APK)
+          body: |
+            ## Streamer Android — Full Universal Signed APK (v2.0.0)
+            - محرك تورنت P2P مدمج (`libtorrent4j`) لجميع المعماريات (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`)
+            - إضافات Stremio الجاهزة: Torrentio, Comet, MediaFusion, OpenSubtitles v3, SubDL, Cinemeta, TMDB
+            - بحث وفلاتر فورية في الروابط (`HEVC`, `H.264`, `SDR`, `HDR/DV`, `4K`, `1080p`)
+            - مشغل سينمائي أفقي تلقائي مع استوديو الترجمة الكامل (توقيت، ارتفاع، حجم، ألوان)
+
+            حمّل ملف `Streamer-v2.0.0-signed.apk` أدناه وثبّته مباشرةً على هاتفك.
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: |
+            dist/Streamer-v2.0.0-signed.apk
+
+      - name: Upload APK Artifact (Backup)
         uses: actions/upload-artifact@v4
         with:
-          name: Streamer-Android-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: Streamer-v2.0.0-signed-apk
+          path: dist/Streamer-v2.0.0-signed.apk
