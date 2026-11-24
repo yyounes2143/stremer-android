@@ -13,9 +13,16 @@ import com.streamer.android.data.model.StremioMetaResponse
 import com.streamer.android.data.model.StremioStreamsResponse
 import com.streamer.android.data.model.StremioSubtitlesResponse
 import com.streamer.android.data.model.SubtitleTrack
+import com.streamer.android.data.probe.MediaContainerHeaderParser
+import com.streamer.android.data.torrent.EpisodeFilenameParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
@@ -101,6 +108,68 @@ class StremioApiClient(
         }
     }
 
+    /**
+     * Ultra-fast (~100ms) public IMDb instant suggestion & search endpoint.
+     * Works reliably for movies, TV series, anime, partial words, and typos,
+     * returning real IMDb tt-IDs compatible with Cinemeta, Torrentio, Comet, MediaFusion & SubSource.
+     */
+    suspend fun fetchImdbSuggestions(
+        query: String,
+        typeFilter: String? = null
+    ): Result<List<MediaItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val clean = query.trim()
+            if (clean.length < 2) return@runCatching emptyList()
+            val encoded = encodeSegment(clean)
+            val url = "https://v3.sg.media-imdb.com/suggestion/x/$encoded.json"
+            val body = executeGet(url)
+            val root = json.parseToJsonElement(body).jsonObject
+            val items = root["d"]?.jsonArray ?: return@runCatching emptyList()
+
+            items.mapNotNull { el ->
+                val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
+                if (!id.startsWith("tt", ignoreCase = true)) return@mapNotNull null
+
+                val title = obj["l"]?.jsonPrimitive?.contentOrNull?.trim() ?: return@mapNotNull null
+                val qid = obj["qid"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
+                    ?: obj["q"]?.jsonPrimitive?.contentOrNull?.lowercase(Locale.US)
+                    ?: ""
+
+                // Skip video games & podcasts
+                if ("game" in qid || "podcast" in qid || "music" in qid) return@mapNotNull null
+
+                val mappedType = when {
+                    "series" in qid || "tvmini" in qid || "mini" in qid || "tvspecial" in qid -> "series"
+                    else -> "movie"
+                }
+
+                if (typeFilter != null && mappedType != typeFilter) return@mapNotNull null
+
+                val year = obj["y"]?.jsonPrimitive?.intOrNull?.toString()
+                    ?: obj["yr"]?.jsonPrimitive?.contentOrNull?.take(4)
+                val rawPoster = runCatching {
+                    obj["i"]?.jsonObject?.get("imageUrl")?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                val poster = rawPoster?.replace("_V1_.jpg", "_V1_UX360_.jpg")
+                val castLine = obj["s"]?.jsonPrimitive?.contentOrNull
+
+                MediaItem(
+                    id = id,
+                    type = mappedType,
+                    title = title,
+                    posterUrl = poster,
+                    backgroundUrl = rawPoster ?: poster,
+                    year = year,
+                    rating = null,
+                    description = castLine,
+                    genres = emptyList(),
+                    sourceAddonUrl = CINEMETA_BASE_URL
+                )
+            }
+        }
+    }
+
     suspend fun fetchMeta(
         baseUrl: String,
         type: String,
@@ -123,12 +192,20 @@ class StremioApiClient(
                 )
             }.sortedWith(compareBy<EpisodeItem> { it.season }.thenBy { it.episode })
 
+            val trailerYtId = meta.trailerStreams
+                .firstOrNull { !it.ytId.isNullOrBlank() }?.ytId?.trim()
+                ?: meta.trailers
+                    .firstOrNull { it.source.isNotBlank() && it.type.equals("Trailer", ignoreCase = true) }?.source?.trim()
+                ?: meta.trailers
+                    .firstOrNull { it.source.isNotBlank() }?.source?.trim()
+
             MediaDetail(
                 item = meta.toMediaItem(baseUrl),
                 runtime = meta.runtime,
                 cast = meta.cast,
                 directors = meta.director,
-                episodes = episodes
+                episodes = episodes,
+                trailerYoutubeId = trailerYtId
             )
         }
     }
@@ -185,6 +262,23 @@ class StremioApiClient(
                     (directUrl != null && !directUrl.startsWith("magnet:", true))
 
                 val proxyHeaders = stream.behaviorHints?.proxyHeaders?.request.orEmpty()
+                val bingeGroup = stream.behaviorHints?.bingeGroup?.takeIf { it.isNotBlank() }
+                val releaseGroup = EpisodeFilenameParser.extractReleaseGroup(
+                    combinedTitle = combinedText,
+                    filename = stream.behaviorHints?.filename
+                )
+                val isPack = detectSeasonPackHeuristic(
+                    type = type,
+                    infoHash = hash,
+                    streamTitle = stream.title,
+                    streamDescription = stream.description,
+                    filename = stream.behaviorHints?.filename
+                )
+                val hintedLangs = MediaContainerHeaderParser.extractHintedLanguagesFromText(
+                    title = stream.title ?: stream.name,
+                    description = stream.description,
+                    filename = stream.behaviorHints?.filename
+                )
 
                 ResolvedStream(
                     id = "${addonName}_${id}_${hash ?: idx}_$idx",
@@ -207,8 +301,12 @@ class StremioApiClient(
                     audioTag = audio,
                     sourceTag = source,
                     filename = stream.behaviorHints?.filename,
+                    bingeGroup = bingeGroup,
+                    releaseGroup = releaseGroup,
                     sources = stream.sources,
-                    proxyHeaders = proxyHeaders
+                    proxyHeaders = proxyHeaders,
+                    isSeasonPack = isPack,
+                    hintedSubtitleLangs = hintedLangs
                 )
             }
         }
@@ -400,5 +498,67 @@ class StremioApiClient(
             val mb = bytes / (1024.0 * 1024.0)
             String.format(Locale.US, "%.0f MB", mb)
         }
+    }
+
+    /**
+     * Strict zero-false-positive heuristic season pack detector for series torrents.
+     *
+     * Rules:
+     * 1) Isolates the actual torrent root release name (ignoring addon headers like "Torrentio 1080p"
+     *    and ignoring the per-episode file line below it).
+     * 2) HARD-REJECTS any torrent whose root name targets a single episode (e.g. S01E01, 1x04, E05)
+     *    unless it explicitly carries a multi-episode range (E01-E10, 01-12) or Complete/Pack/Batch tag.
+     * 3) NEVER assumes `fileIdx > 0`, folder slash, or large file size alone means a season pack
+     *    (single 4K episodes frequently have a Sample/ or .nfo file making fileIdx=1 and size 5+ GB!).
+     */
+    internal fun detectSeasonPackHeuristic(
+        type: String,
+        infoHash: String?,
+        streamTitle: String?,
+        streamDescription: String?,
+        filename: String?
+    ): Boolean {
+        if (!type.equals("series", ignoreCase = true) || infoHash.isNullOrBlank()) return false
+
+        val rawLines = listOfNotNull(streamTitle, streamDescription)
+            .flatMap { it.lineSequence().toList() }
+            .map { it.trim() }
+            .filter {
+                it.isNotBlank() &&
+                    !it.startsWith("👤") &&
+                    !it.startsWith("👥") &&
+                    !it.startsWith("💾") &&
+                    !it.startsWith("⚙") &&
+                    !it.startsWith("🌱")
+            }
+
+        val folderFromFilename = filename
+            ?.takeIf { it.contains('/') }
+            ?.substringBefore('/')
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+
+        // Root release name: top folder if present, otherwise first content line of title/description
+        val rootLine = folderFromFilename ?: rawLines.firstOrNull().orEmpty()
+        if (rootLine.isBlank()) return false
+
+        // Explicit multi-episode / complete season / batch pack patterns
+        val explicitPackRegex = Regex(
+            """(?i)(\bcomplete\b|\bfull[\s._\-]*season\b|\bseason[\s._\-]*\d{1,2}\b(?!\s*episode)|\bseasons?[\s._\-]*\d{1,2}[\s._\-]*(?:to|-)[\s._\-]*\d{1,2}\b|\bs\d{1,2}[\s._\-]*(?:to|-)[\s._\-]*s?\d{1,2}\b|\bs\d{1,2}e\d{1,3}[\s._\-]*-[\s._\-]*e?\d{1,3}\b|\be0?1[\s._\-]*-[\s._\-]*e?\d{2,3}\b|\b(?:ep|eps)[\s._\-]*\d{1,2}[\s._\-]*-[\s._\-]*\d{1,3}\b|\bbatch\b|\bseason[\s._\-]*pack\b|\bintegral\b)"""
+        )
+        if (explicitPackRegex.containsMatchIn(rootLine)) return true
+
+        // Hard-reject single-episode root names (e.g. "Show.S01E05.1080p.WEB-DL.mkv", "Show 1x03", "Show - Episode 04")
+        val singleEpisodeRegex = Regex(
+            """(?i)(\bs\d{1,2}[\s._\-]*e\d{1,3}\b|\b\d{1,2}x\d{1,3}\b|\bepisode[\s._\-]*\d{1,3}\b|\bep[\s._\-]*\d{1,3}\b)"""
+        )
+        if (singleEpisodeRegex.containsMatchIn(rootLine)) return false
+
+        // Classic Torrentio/Comet/MediaFusion pack header: root line specifies Season (S01 / S02)
+        // WITHOUT any episode number (E01), while line 2 or filename holds the episode video!
+        val hasSeasonTokenOnly = Regex("""(?i)(?:^|[\s._\-\[\(])s0?\d{1,2}(?:$|[\s._\-\]\)])""").containsMatchIn(rootLine)
+        if (hasSeasonTokenOnly) return true
+
+        return false
     }
 }

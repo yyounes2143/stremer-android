@@ -3,11 +3,13 @@ package com.streamer.android.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.streamer.android.data.local.PreferredSeriesSourceEntity
 import com.streamer.android.data.local.UserPreferences
+import com.streamer.android.data.model.LocalizedMediaContent
 import com.streamer.android.data.model.MediaDetail
 import com.streamer.android.data.model.MediaItem
-import com.streamer.android.data.model.ResolvedStream
-import com.streamer.android.data.model.SubtitleTrack
+import com.streamer.android.data.model.PersonCredit
+import com.streamer.android.data.remote.MediaEnrichmentClient
 import com.streamer.android.data.repository.StreamerRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -33,26 +35,40 @@ class MediaDetailViewModel(
     private val _detailState = MutableStateFlow<DetailUiState>(DetailUiState.Loading)
     val detailState: StateFlow<DetailUiState> = _detailState.asStateFlow()
 
+    // Arabic-first details by default with one-tap toggle back to original English
+    private val _showArabicDetails = MutableStateFlow(true)
+    val showArabicDetails: StateFlow<Boolean> = _showArabicDetails.asStateFlow()
+
+    private val _localizedContent = MutableStateFlow<LocalizedMediaContent?>(null)
+    val localizedContent: StateFlow<LocalizedMediaContent?> = _localizedContent.asStateFlow()
+
+    private val _isLocalizingArabic = MutableStateFlow(false)
+    val isLocalizingArabic: StateFlow<Boolean> = _isLocalizingArabic.asStateFlow()
+
+    private val _peopleCredits = MutableStateFlow<List<PersonCredit>>(emptyList())
+    val peopleCredits: StateFlow<List<PersonCredit>> = _peopleCredits.asStateFlow()
+
+    private val _similarItems = MutableStateFlow<List<MediaItem>>(emptyList())
+    val similarItems: StateFlow<List<MediaItem>> = _similarItems.asStateFlow()
+
+    private val _isLoadingSimilar = MutableStateFlow(false)
+    val isLoadingSimilar: StateFlow<Boolean> = _isLoadingSimilar.asStateFlow()
+
+    private val translatedSeasons = mutableSetOf<Int>()
+
     val isFavorite: StateFlow<Boolean> = repository.observeIsFavorite(mediaId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
-    private val _streams = MutableStateFlow<List<ResolvedStream>>(emptyList())
-    val streams: StateFlow<List<ResolvedStream>> = _streams.asStateFlow()
-
-    private val _isLoadingStreams = MutableStateFlow(false)
-    val isLoadingStreams: StateFlow<Boolean> = _isLoadingStreams.asStateFlow()
-
-    private val _activeStreamTargetTitle = MutableStateFlow<String?>(null)
-    val activeStreamTargetTitle: StateFlow<String?> = _activeStreamTargetTitle.asStateFlow()
-
-    private val _activeEpisodeId = MutableStateFlow("")
-    val activeEpisodeId: StateFlow<String> = _activeEpisodeId.asStateFlow()
-
-    private val _subtitles = MutableStateFlow<List<SubtitleTrack>>(emptyList())
-    val subtitles: StateFlow<List<SubtitleTrack>> = _subtitles.asStateFlow()
+    val preferredSource: StateFlow<PreferredSeriesSourceEntity?> =
+        if (mediaType == "series" && mediaId.isNotBlank()) {
+            repository.observePreferredSource(mediaId)
+                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        } else {
+            MutableStateFlow(null)
+        }
 
     init {
         loadDetail()
@@ -63,7 +79,22 @@ class MediaDetailViewModel(
             _detailState.value = DetailUiState.Loading
             repository.loadMediaDetail(mediaType, mediaId).fold(
                 onSuccess = { detail ->
+                    if (detail.episodes.isNotEmpty()) {
+                        repository.setActiveSeriesEpisodes(detail.episodes)
+                    }
                     _detailState.value = DetailUiState.Success(detail)
+
+                    // Populate instant local Arabic genres/runtime & initial person cards immediately
+                    _localizedContent.value = LocalizedMediaContent(
+                        genresArabic = detail.item.genres.map { MediaEnrichmentClient.localizeGenreToArabic(it) },
+                        runtimeArabic = detail.runtime?.let { MediaEnrichmentClient.localizeRuntimeToArabic(it) }
+                    )
+                    _peopleCredits.value = buildBasePeopleList(detail.directors, detail.cast)
+
+                    // Launch parallel non-blocking enrichments
+                    launchArabicLocalization(detail)
+                    launchPeoplePortraitsEnrichment(detail)
+                    launchSimilarMediaDiscovery(detail)
                 },
                 onFailure = {
                     val fallback = MediaDetail(
@@ -88,6 +119,81 @@ class MediaDetailViewModel(
         }
     }
 
+    private fun buildBasePeopleList(directors: List<String>, cast: List<String>): List<PersonCredit> {
+        val list = mutableListOf<PersonCredit>()
+        val seen = mutableSetOf<String>()
+        directors.map { it.trim() }.filter { it.isNotBlank() }.take(3).forEach { name ->
+            if (seen.add(name.lowercase())) {
+                list.add(PersonCredit(name = name, role = "director"))
+            }
+        }
+        cast.map { it.trim() }.filter { it.isNotBlank() }.take(10).forEach { name ->
+            if (seen.add(name.lowercase())) {
+                list.add(PersonCredit(name = name, role = "actor"))
+            }
+        }
+        return list
+    }
+
+    private fun launchArabicLocalization(detail: MediaDetail) {
+        viewModelScope.launch {
+            _isLocalizingArabic.value = true
+            runCatching {
+                val localized = repository.localizeMediaDetailToArabic(detail)
+                _localizedContent.value = localized
+                val seasonsSorted = detail.episodes.map { it.season }.distinct().sorted()
+                val firstSeason = seasonsSorted.firstOrNull { it > 0 } ?: seasonsSorted.firstOrNull()
+                if (firstSeason != null) {
+                    translateSeasonEpisodesIfNeeded(firstSeason)
+                }
+            }
+            _isLocalizingArabic.value = false
+        }
+    }
+
+    fun translateSeasonEpisodesIfNeeded(season: Int) {
+        val detail = (_detailState.value as? DetailUiState.Success)?.detail ?: return
+        if (!_showArabicDetails.value) return
+        if (!translatedSeasons.add(season)) return
+        val seasonEps = detail.episodes.filter { it.season == season }
+        if (seasonEps.isEmpty()) return
+
+        viewModelScope.launch {
+            val currentMap = _localizedContent.value?.episodeOverviewsArabic.orEmpty()
+            val updatedMap = runCatching {
+                repository.translateSeasonEpisodesToArabic(seasonEps, currentMap)
+            }.getOrElse { currentMap }
+            val current = _localizedContent.value ?: LocalizedMediaContent()
+            _localizedContent.value = current.copy(episodeOverviewsArabic = updatedMap)
+        }
+    }
+
+    private fun launchPeoplePortraitsEnrichment(detail: MediaDetail) {
+        if (detail.directors.isEmpty() && detail.cast.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                val enriched = repository.enrichPeopleCredits(detail.directors, detail.cast)
+                if (enriched.isNotEmpty()) {
+                    _peopleCredits.value = enriched
+                }
+            }
+        }
+    }
+
+    private fun launchSimilarMediaDiscovery(detail: MediaDetail) {
+        viewModelScope.launch {
+            _isLoadingSimilar.value = true
+            runCatching {
+                _similarItems.value = repository.fetchSimilarMedia(detail)
+            }
+            _isLoadingSimilar.value = false
+        }
+    }
+
+    fun toggleDetailLanguage() {
+        _showArabicDetails.value = !_showArabicDetails.value
+    }
+
     fun toggleFavorite() {
         val current = (_detailState.value as? DetailUiState.Success)?.detail?.item ?: return
         viewModelScope.launch {
@@ -95,19 +201,10 @@ class MediaDetailViewModel(
         }
     }
 
-    fun resolveStreamsFor(targetId: String, targetTitle: String, episodeId: String = "") {
+    fun clearPreferredSource() {
+        if (mediaType != "series") return
         viewModelScope.launch {
-            _activeStreamTargetTitle.value = targetTitle
-            _activeEpisodeId.value = episodeId
-            _isLoadingStreams.value = true
-            _streams.value = emptyList()
-            _subtitles.value = emptyList()
-
-            val resolved = repository.resolveStreams(mediaType, targetId)
-            val subs = repository.fetchSubtitles(mediaType, targetId)
-            _streams.value = resolved
-            _subtitles.value = subs
-            _isLoadingStreams.value = false
+            repository.clearPreferredSource(mediaId)
         }
     }
 

@@ -38,10 +38,12 @@ data class StremioCatalogDef(
     val id: String = "",
     val name: String? = null,
     val genres: List<String> = emptyList(),
-    val extra: List<StremioExtraDef> = emptyList()
+    val extra: List<StremioExtraDef> = emptyList(),
+    val extraSupported: List<String> = emptyList()
 ) {
     val supportsSearch: Boolean
-        get() = extra.any { it.name == "search" }
+        get() = extra.any { it.name.equals("search", ignoreCase = true) } ||
+            extraSupported.any { it.equals("search", ignoreCase = true) }
 }
 
 @Serializable
@@ -77,7 +79,21 @@ data class StremioMeta(
     val cast: List<String> = emptyList(),
     val director: List<String> = emptyList(),
     val country: String? = null,
-    val videos: List<StremioVideo> = emptyList()
+    val videos: List<StremioVideo> = emptyList(),
+    val trailers: List<StremioTrailer> = emptyList(),
+    val trailerStreams: List<StremioTrailerStream> = emptyList()
+)
+
+@Serializable
+data class StremioTrailer(
+    val source: String = "",
+    val type: String = "Trailer"
+)
+
+@Serializable
+data class StremioTrailerStream(
+    val title: String? = null,
+    val ytId: String? = null
 )
 
 @Serializable
@@ -159,7 +175,34 @@ data class MediaDetail(
     val runtime: String?,
     val cast: List<String>,
     val directors: List<String>,
-    val episodes: List<EpisodeItem>
+    val episodes: List<EpisodeItem>,
+    val trailerYoutubeId: String? = null
+)
+
+data class PersonCredit(
+    val name: String,
+    val role: String, // "director" or "actor"
+    val photoUrl: String? = null,
+    val knownFor: String? = null
+)
+
+data class PersonProfile(
+    val name: String,
+    val role: String, // "director" or "actor"
+    val photoUrl: String? = null,
+    val imdbId: String? = null,
+    val knownFor: String? = null,
+    val bioArabic: String? = null,
+    val bioOriginal: String? = null,
+    val works: List<MediaItem> = emptyList()
+)
+
+data class LocalizedMediaContent(
+    val titleArabic: String? = null,
+    val descriptionArabic: String? = null,
+    val genresArabic: List<String> = emptyList(),
+    val runtimeArabic: String? = null,
+    val episodeOverviewsArabic: Map<String, String> = emptyMap()
 )
 
 data class EpisodeItem(
@@ -193,14 +236,51 @@ data class ResolvedStream(
     val audioTag: String? = null,
     val sourceTag: String? = null,
     val filename: String? = null,
+    val bingeGroup: String? = null,
+    val releaseGroup: String? = null,
     val sources: List<String> = emptyList(),
-    val proxyHeaders: Map<String, String> = emptyMap()
+    val proxyHeaders: Map<String, String> = emptyMap(),
+    val isSeasonPack: Boolean = false,
+    val isVerifiedSeasonPack: Boolean = false,
+    val packEpisodeCountHint: Int? = null,
+    val hintedSubtitleLangs: List<String> = emptyList()
 ) {
+    val resolvedInfoHash: String?
+        get() {
+            val direct = infoHash?.trim()?.lowercase()?.takeIf { it.length == 40 }
+            if (direct != null) return direct
+            val u = url ?: return null
+            val match = EMBEDDED_HASH_REGEX.find(u) ?: return null
+            return match.groupValues.getOrNull(1)?.lowercase()
+        }
+
+    /** True if this Debrid link is NOT cached yet (e.g. [RD download]) — MUST NOT be auto-probed! */
+    val isUncachedDebridDownload: Boolean
+        get() {
+            val t = title.lowercase()
+            return "[rd download]" in t ||
+                "[ad download]" in t ||
+                "[tb download]" in t ||
+                "[pm download]" in t ||
+                "[dl download]" in t ||
+                "⏳" in title
+        }
+
     val primaryUri: String
         get() = url?.takeIf { it.isNotBlank() }
             ?: externalUrl?.takeIf { it.isNotBlank() }
             ?: magnetUrl?.takeIf { it.isNotBlank() }
             ?: ""
+
+    val trackCacheKey: String
+        get() {
+            val hash = resolvedInfoHash
+            return when {
+                !hash.isNullOrBlank() -> "bt:$hash:${fileIdx ?: -1}"
+                !url.isNullOrBlank() -> "url:${url.substringBefore('?').hashCode()}"
+                else -> "id:$id"
+            }
+        }
 
     val searchableText: String
         get() = listOfNotNull(
@@ -212,9 +292,152 @@ data class ResolvedStream(
             audioTag,
             sourceTag,
             filename,
+            releaseGroup,
             fileSizeLabel,
+            if (isSeasonPack) "pack season complete batch حزمة موسم كامل" else null,
+            hintedSubtitleLangs.joinToString(" "),
             if (isDebridCached) "debrid cached rd+ ad+ pm+ tb+" else "p2p torrent"
         ).joinToString(" ").lowercase()
+
+    companion object {
+        private val EMBEDDED_HASH_REGEX = Regex("""(?i)(?:/resolve/[^/]+/[^/]+/|btih:|/)([0-9a-f]{40})(?:/|\?|$)""")
+    }
+}
+
+enum class SeasonZeroMode(val key: String) {
+    HIDE("HIDE"),
+    SPECIALS_END("SPECIALS_END");
+
+    companion object {
+        fun fromKey(key: String?): SeasonZeroMode =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: HIDE
+    }
+}
+
+enum class TurboNetworkMode(val key: String) {
+    ADAPTIVE("ADAPTIVE"),
+    ALWAYS_TURBO("ALWAYS"),
+    DATA_SAVER("SAVER");
+
+    companion object {
+        fun fromKey(key: String?): TurboNetworkMode =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) } ?: ADAPTIVE
+    }
+}
+
+enum class StreamSpeedTier(val rank: Int) {
+    EXCELLENT(4),
+    GOOD(3),
+    FAIR(2),
+    SLOW(1),
+    DEAD(0)
+}
+
+data class StreamSpeedProbeResult(
+    val streamId: String,
+    val isDirectHttp: Boolean,
+    val tier: StreamSpeedTier,
+    val score: Double,
+    val topsisScore: Double = 0.0, // 0..100 Fixed-Ideal TOPSIS score (Speed-First)
+    val headroomRatio: Double? = null, // e.g., 5.4x (estimated/measured throughput / required bitrate)
+    val latencyMs: Long = -1L,
+    val serverTtfbMs: Long = -1L,
+    val speedBps: Long = 0L,
+    val tailGoodputBps: Long = 0L,
+    val liveSeeders: Int? = null,
+    val liveLeechers: Int? = null,
+    val verifiedPeerCount: Int = 0,
+    val piece0Verified: Boolean = false,
+    val isWarmReady: Boolean = false,
+    val finalCdnUrl: String? = null,
+    val probeStage: Int = 1, // 1 = Batch Scrape/Initial, 2 = Deep Live Verified
+    val trackerResponded: Boolean = false,
+    val httpStatusCode: Int? = null,
+    val errorNote: String? = null,
+    val discoveredTracks: EmbeddedMediaTracks? = null
+)
+
+data class BatchSpeedTestProgress(
+    val isRunning: Boolean = false,
+    val isAutoRunning: Boolean = false,
+    val testedCount: Int = 0,
+    val totalCount: Int = 0,
+    val deepProbedCount: Int = 0,
+    val deepTotalCount: Int = 0,
+    val isMeteredNetwork: Boolean = false,
+    val isTurboActive: Boolean = true,
+    val elapsedMs: Long = 0L,
+    val summaryMessage: String? = null
+)
+
+@Serializable
+data class EmbeddedTrackInfo(
+    val languageCode: String,
+    val languageNameAr: String,
+    val languageNameEn: String,
+    val trackName: String? = null,
+    val codec: String = "",
+    val isForced: Boolean = false,
+    val isArabic: Boolean = false,
+    val trackNumber: Int? = null,
+    val isHearingImpaired: Boolean = false,
+    val isLanguageExplicit: Boolean = true,
+    val isSidecarFile: Boolean = false,
+    val inferredByContent: Boolean = false
+)
+
+@Serializable
+data class EmbeddedMediaTracks(
+    val containerFormat: String = "MKV",
+    val subtitleTracks: List<EmbeddedTrackInfo> = emptyList(),
+    val audioTracks: List<EmbeddedTrackInfo> = emptyList(),
+    val isVerifiedFromHeader: Boolean = true,
+    val durationSeconds: Double? = null,
+    val sidecarSubtitleCount: Int = 0,
+    val detectionSource: String = "HEADER", // HEADER, SIDECAR, DEBRID_API, MEDIA3, CONTENT_SNIFF
+    val errorMessage: String? = null,
+    val inspectedAt: Long = System.currentTimeMillis()
+) {
+    val hasArabicSubtitle: Boolean
+        get() = subtitleTracks.any { it.isArabic || it.languageCode == "ara" }
+
+    val hasFullArabicSubtitle: Boolean
+        get() = subtitleTracks.any { (it.isArabic || it.languageCode == "ara") && !it.isForced }
+
+    val hasForcedOnlyArabic: Boolean
+        get() = hasArabicSubtitle && !hasFullArabicSubtitle
+
+    val distinctSubtitleLanguages: List<EmbeddedTrackInfo>
+        get() = subtitleTracks
+            .sortedWith(
+                compareByDescending<EmbeddedTrackInfo> { it.isArabic && !it.isForced }
+                    .thenByDescending { it.isArabic }
+                    .thenBy { it.isForced }
+                    .thenBy { it.isSidecarFile }
+            )
+            .distinctBy { it.languageCode }
+}
+
+data class TorrentPackFile(
+    val infoHash: String,
+    val fileIdx: Int,
+    val fileName: String,
+    val relativePath: String,
+    val sizeBytes: Long,
+    val parsedSeason: Int? = null,
+    val parsedEpisode: Int? = null,
+    val isVideoFile: Boolean = true,
+    val downloadStatus: String = "NONE",
+    val localFilePath: String? = null
+)
+
+object DownloadStatus {
+    const val QUEUED = "QUEUED"
+    const val DOWNLOADING = "DOWNLOADING"
+    const val PAUSED = "PAUSED"
+    const val EXPORTING = "EXPORTING"
+    const val COMPLETED = "COMPLETED"
+    const val FAILED = "FAILED"
 }
 
 data class PlaybackSession(
@@ -229,9 +452,19 @@ data class PlaybackSession(
     val mediaId: String,
     val mediaType: String,
     val episodeId: String = "",
+    val season: Int? = null,
+    val episode: Int? = null,
     val subtitleLabel: String = "",
     val posterUrl: String = "",
-    val startPositionMs: Long = 0L
+    val startPositionMs: Long = 0L,
+    val bingeGroup: String? = null,
+    val releaseGroup: String? = null,
+    val addonName: String = "",
+    val qualityBadge: String = "",
+    val codecTag: String? = null,
+    val dynamicRangeTag: String? = null,
+    val downloadId: String? = null,
+    val isLocalOffline: Boolean = false
 )
 
 data class SubtitleTrack(
@@ -241,7 +474,8 @@ data class SubtitleTrack(
     val url: String,
     val providerName: String,
     val isArabic: Boolean = false,
-    val isLocalFile: Boolean = false
+    val isLocalFile: Boolean = false,
+    val extraHeaders: Map<String, String> = emptyMap()
 )
 
 data class CatalogSection(

@@ -1,5 +1,8 @@
 package com.streamer.android.ui.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -16,7 +19,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -28,38 +30,32 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.Cast
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.OpenInNew
-import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.OndemandVideo
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Sort
-import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -73,55 +69,73 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.streamer.android.R
 import com.streamer.android.data.model.EpisodeItem
-import com.streamer.android.data.model.PlaybackSession
-import com.streamer.android.data.model.ResolvedStream
+import com.streamer.android.data.model.MediaItem
+import com.streamer.android.data.model.PersonCredit
 import com.streamer.android.ui.components.BadgePill
+import com.streamer.android.ui.components.MediaPosterCard
 import com.streamer.android.ui.components.RatingBadge
 import com.streamer.android.ui.i18n.LocalAppStrings
+import com.streamer.android.ui.navigation.StreamsRoute
 import com.streamer.android.ui.theme.CyanAccent
-import com.streamer.android.ui.theme.EmeraldContainer
-import com.streamer.android.ui.theme.EmeraldVerified
 import com.streamer.android.ui.theme.GlassBorder
 import com.streamer.android.ui.theme.GlassOverlay
 import com.streamer.android.ui.theme.GoldRating
-import com.streamer.android.ui.util.ExternalPlayerHelper
 import com.streamer.android.ui.viewmodel.DetailUiState
 import com.streamer.android.ui.viewmodel.MediaDetailViewModel
-
-private enum class StreamSortMode {
-    SEEDERS,
-    QUALITY,
-    SMALLEST,
-    LARGEST
-}
+import java.net.URLEncoder
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MediaDetailScreen(
     viewModel: MediaDetailViewModel,
     onBack: () -> Unit,
-    onPlayStream: (PlaybackSession) -> Unit,
-    onOpenAddons: () -> Unit,
+    onOpenStreams: (StreamsRoute) -> Unit,
+    onMediaClick: (MediaItem) -> Unit,
+    onPersonClick: (PersonCredit) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val strings = LocalAppStrings.current
+    val isAr = strings.isArabic
     val detailState by viewModel.detailState.collectAsStateWithLifecycle()
     val isFavorite by viewModel.isFavorite.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
-    val streams by viewModel.streams.collectAsStateWithLifecycle()
-    val isLoadingStreams by viewModel.isLoadingStreams.collectAsStateWithLifecycle()
-    val streamTargetTitle by viewModel.activeStreamTargetTitle.collectAsStateWithLifecycle()
-    val activeEpisodeId by viewModel.activeEpisodeId.collectAsStateWithLifecycle()
-    val subtitles by viewModel.subtitles.collectAsStateWithLifecycle()
+    val preferredSource by viewModel.preferredSource.collectAsStateWithLifecycle()
+    val showArabicDetails by viewModel.showArabicDetails.collectAsStateWithLifecycle()
+    val localizedContent by viewModel.localizedContent.collectAsStateWithLifecycle()
+    val isLocalizingArabic by viewModel.isLocalizingArabic.collectAsStateWithLifecycle()
+    val peopleCredits by viewModel.peopleCredits.collectAsStateWithLifecycle()
+    val similarItems by viewModel.similarItems.collectAsStateWithLifecycle()
+    val isLoadingSimilar by viewModel.isLoadingSimilar.collectAsStateWithLifecycle()
 
-    var showStreamsSheet by remember { mutableStateOf(false) }
+    val launchTrailer: (String, String?, String?) -> Unit = { title, year, youtubeId ->
+        val trailerUri = if (!youtubeId.isNullOrBlank()) {
+            Uri.parse("https://www.youtube.com/watch?v=$youtubeId")
+        } else {
+            val query = URLEncoder.encode(
+                listOfNotNull(title, year, "official trailer").joinToString(" "),
+                "UTF-8"
+            )
+            Uri.parse("https://www.youtube.com/results?search_query=$query")
+        }
+        val intent = Intent(Intent.ACTION_VIEW, trailerUri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }.onFailure {
+            Toast.makeText(
+                context,
+                if (isAr) "تعذر فتح التريلر على جهازك" else "Unable to open trailer",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     Box(
         modifier = modifier
@@ -145,18 +159,61 @@ fun MediaDetailScreen(
             is DetailUiState.Success -> {
                 val detail = state.detail
                 val item = detail.item
-                val seasons = remember(detail.episodes) {
-                    detail.episodes.map { it.season }.distinct().sorted()
+                val seasons = remember(detail.episodes, preferences.seasonZeroMode) {
+                    val allRaw = detail.episodes.map { it.season }.distinct().sorted()
+                    val regular = allRaw.filter { it > 0 }
+                    val hasZero = 0 in allRaw
+                    when {
+                        regular.isEmpty() -> allRaw // Edge fallback: show only has Season 0
+                        preferences.seasonZeroMode.equals("SPECIALS_END", ignoreCase = true) && hasZero ->
+                            regular + 0
+                        else -> regular // Default HIDE: Season 0 completely hidden, always starts at Season 1!
+                    }
+                }
+                val defaultInitialSeason = remember(seasons) {
+                    seasons.firstOrNull { it > 0 } ?: seasons.firstOrNull() ?: 1
                 }
                 var selectedSeason by rememberSaveable(seasons) {
-                    mutableIntStateOf(seasons.firstOrNull() ?: 1)
+                    mutableIntStateOf(defaultInitialSeason)
                 }
+                LaunchedEffect(seasons) {
+                    if (seasons.isNotEmpty() && selectedSeason !in seasons) {
+                        selectedSeason = defaultInitialSeason
+                    }
+                }
+
+                LaunchedEffect(selectedSeason, showArabicDetails) {
+                    if (seasons.isNotEmpty() && showArabicDetails) {
+                        viewModel.translateSeasonEpisodesIfNeeded(selectedSeason)
+                    }
+                }
+
+                val displayedDescription = if (showArabicDetails) {
+                    localizedContent?.descriptionArabic?.takeIf { it.isNotBlank() } ?: item.description
+                } else {
+                    item.description
+                }
+                val displayedGenres = if (showArabicDetails && !localizedContent?.genresArabic.isNullOrEmpty()) {
+                    localizedContent?.genresArabic.orEmpty()
+                } else {
+                    item.genres
+                }
+                val displayedRuntime = if (showArabicDetails) {
+                    localizedContent?.runtimeArabic ?: detail.runtime
+                } else {
+                    detail.runtime
+                }
+                val arabicSubtitleTitle = if (showArabicDetails) {
+                    localizedContent?.titleArabic?.takeIf {
+                        it.isNotBlank() && !it.equals(item.title, ignoreCase = true)
+                    }
+                } else null
 
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 36.dp)
                 ) {
-                    item {
+                    item(key = "detail_hero") {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -274,15 +331,24 @@ fun MediaDetailScreen(
                                     }
                                     Spacer(modifier = Modifier.height(8.dp))
                                     Text(
-                                        text = item.title,
+                                        text = arabicSubtitleTitle ?: item.title,
                                         style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.ExtraBold),
                                         color = MaterialTheme.colorScheme.onBackground,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    if (arabicSubtitleTitle != null) {
+                                        Text(
+                                            text = item.title,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     val subMeta = listOfNotNull(
                                         item.year?.takeIf { it.isNotBlank() },
-                                        detail.runtime?.takeIf { it.isNotBlank() }
+                                        displayedRuntime?.takeIf { it.isNotBlank() }
                                     ).joinToString(" • ")
                                     if (subMeta.isNotBlank()) {
                                         Spacer(modifier = Modifier.height(2.dp))
@@ -297,48 +363,151 @@ fun MediaDetailScreen(
                         }
                     }
 
-                    item {
+                    item(key = "detail_meta") {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 20.dp),
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            if (item.type != "series" || detail.episodes.isEmpty()) {
-                                Button(
+                            // Primary Action Row: Play / Find Streams + Watch Official Trailer
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (item.type != "series" || detail.episodes.isEmpty()) {
+                                    Button(
+                                        onClick = {
+                                            onOpenStreams(
+                                                StreamsRoute(
+                                                    mediaType = item.type,
+                                                    mediaId = item.id,
+                                                    targetId = item.id,
+                                                    mediaTitle = item.title,
+                                                    targetTitle = item.title,
+                                                    episodeId = "",
+                                                    season = -1,
+                                                    episode = -1,
+                                                    posterUrl = item.posterUrl.orEmpty()
+                                                )
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier
+                                            .weight(1.35f)
+                                            .height(50.dp)
+                                            .testTag("resolve_streams_button")
+                                    ) {
+                                        Icon(imageVector = Icons.Filled.PlayArrow, contentDescription = null)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = strings.findStreams,
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+
+                                OutlinedButton(
                                     onClick = {
-                                        viewModel.resolveStreamsFor(item.id, item.title)
-                                        showStreamsSheet = true
+                                        launchTrailer(item.title, item.year, detail.trailerYoutubeId)
                                     },
                                     shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = CyanAccent.copy(alpha = 0.08f),
+                                        contentColor = CyanAccent
+                                    ),
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(52.dp)
-                                        .testTag("resolve_streams_button")
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .testTag("detail_trailer_button")
                                 ) {
-                                    Icon(imageVector = Icons.Filled.PlayArrow, contentDescription = null)
-                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Icon(
+                                        imageVector = Icons.Filled.OndemandVideo,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = strings.findStreams,
-                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold)
+                                        text = if (isAr) "شاهد التريلر" else "Trailer",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        maxLines = 1
                                     )
                                 }
                             }
 
-                            item.description?.takeIf { it.isNotBlank() }?.let { desc ->
-                                Text(
-                                    text = desc,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            // Synopsis Section with Default Arabic + Instant EN Toggle
+                            if (!displayedDescription.isNullOrBlank()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isAr) "القصة" else "Overview",
+                                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = MaterialTheme.colorScheme.onBackground
+                                            )
+                                            if (isLocalizingArabic && showArabicDetails) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(14.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = CyanAccent
+                                                )
+                                            }
+                                        }
+
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { viewModel.toggleDetailLanguage() }
+                                                .testTag("detail_language_toggle")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Translate,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Text(
+                                                    text = if (showArabicDetails) "EN عرض الأصل" else "عربي",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Text(
+                                        text = displayedDescription,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
 
-                            if (item.genres.isNotEmpty()) {
+                            if (displayedGenres.isNotEmpty()) {
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    item.genres.take(6).forEach { genre ->
+                                    displayedGenres.take(6).forEach { genre ->
                                         AssistChip(
                                             onClick = {},
                                             label = { Text(genre, style = MaterialTheme.typography.labelMedium) }
@@ -346,19 +515,42 @@ fun MediaDetailScreen(
                                     }
                                 }
                             }
+                        }
+                    }
 
-                            if (detail.cast.isNotEmpty()) {
+                    // Interactive Cast & Directors Carousel (Tap any person -> PersonDetailScreen!)
+                    if (peopleCredits.isNotEmpty()) {
+                        item(key = "detail_cast_directors") {
+                            Spacer(modifier = Modifier.height(20.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text(
-                                    text = strings.castPrefix(detail.cast.take(5).joinToString(", ")),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    text = if (isAr) "طاقم العمل والمخرجون" else "Cast & Directors",
+                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    modifier = Modifier.padding(horizontal = 20.dp)
                                 )
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 20.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    items(
+                                        peopleCredits,
+                                        key = { "${it.role}_${it.name}" }
+                                    ) { person ->
+                                        PersonCreditCard(
+                                            person = person,
+                                            isArabic = isAr,
+                                            onClick = { onPersonClick(person) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
 
+                    // Series Episodes Section
                     if (detail.episodes.isNotEmpty()) {
-                        item {
+                        item(key = "episodes_header") {
                             Spacer(modifier = Modifier.height(22.dp))
                             Text(
                                 text = strings.episodes,
@@ -366,93 +558,273 @@ fun MediaDetailScreen(
                                 color = MaterialTheme.colorScheme.onBackground,
                                 modifier = Modifier.padding(horizontal = 20.dp)
                             )
-                            Spacer(modifier = Modifier.height(8.dp))
+
+                            preferredSource?.let { pref ->
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    color = GoldRating.copy(alpha = 0.12f),
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, GoldRating.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp)
+                                        .testTag("detail_preferred_source_banner")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Star,
+                                            contentDescription = null,
+                                            tint = GoldRating,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (isAr) "المصدر المفضّل محفوظ لهذا المسلسل" else "Preferred source saved for this series",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                                color = GoldRating
+                                            )
+                                            val summary = listOfNotNull(
+                                                pref.addonName.takeIf { it.isNotBlank() },
+                                                pref.qualityBadge.takeIf { it.isNotBlank() },
+                                                pref.releaseGroup?.takeIf { it.isNotBlank() },
+                                                pref.codecTag?.takeIf { it.isNotBlank() }
+                                            ).joinToString(" • ")
+                                            if (summary.isNotBlank()) {
+                                                Text(
+                                                    text = summary,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = viewModel::clearPreferredSource,
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Close,
+                                                contentDescription = if (isAr) "إلغاء المصدر المفضل" else "Clear preferred source",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 20.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                items(seasons) { season ->
+                                items(seasons, key = { "season_$it" }) { season ->
+                                    val chipLabel = if (season == 0) {
+                                        if (isAr) "حلقات خاصة" else "Specials"
+                                    } else {
+                                        strings.seasonLabel(season)
+                                    }
                                     FilterChip(
                                         selected = selectedSeason == season,
                                         onClick = { selectedSeason = season },
-                                        label = { Text(strings.seasonLabel(season)) },
+                                        label = { Text(chipLabel) },
                                         modifier = Modifier.testTag("season_chip_$season")
                                     )
+                                }
+                            }
+
+                            val selectedSeasonEps = detail.episodes
+                                .filter { it.season == selectedSeason }
+                                .sortedBy { it.episode }
+
+                            // Full Season Pack Sources shortcut (zero clutter, keeps individual episode list untouched!)
+                            if (selectedSeason > 0 && selectedSeasonEps.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                val sampleIds = remember(selectedSeasonEps) {
+                                    val todayIso = java.time.LocalDate.now().toString()
+                                    val airedEps = selectedSeasonEps.filter { ep ->
+                                        val rel = ep.released?.take(10)
+                                        rel.isNullOrBlank() || rel <= todayIso
+                                    }.ifEmpty { selectedSeasonEps }
+
+                                    val picked = when {
+                                        airedEps.size >= 3 -> listOf(
+                                            airedEps.first().id,
+                                            airedEps[airedEps.size / 2].id,
+                                            airedEps.last().id
+                                        )
+                                        airedEps.size == 2 -> listOf(airedEps[0].id, airedEps[1].id)
+                                        else -> listOfNotNull(airedEps.firstOrNull()?.id)
+                                    }
+                                    picked.distinct().joinToString("|")
+                                }
+                                Surface(
+                                    color = CyanAccent.copy(alpha = 0.10f),
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.48f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            val firstEp = selectedSeasonEps.first()
+                                            val packHeaderTitle = if (isAr) {
+                                                "${item.title} • حزم الموسم $selectedSeason الكامل"
+                                            } else {
+                                                "${item.title} • Season $selectedSeason Full Packs"
+                                            }
+                                            onOpenStreams(
+                                                StreamsRoute(
+                                                    mediaType = item.type,
+                                                    mediaId = item.id,
+                                                    targetId = firstEp.id,
+                                                    mediaTitle = item.title,
+                                                    targetTitle = packHeaderTitle,
+                                                    episodeId = firstEp.id,
+                                                    season = selectedSeason,
+                                                    episode = firstEp.episode,
+                                                    posterUrl = item.posterUrl.orEmpty(),
+                                                    seasonPackMode = true,
+                                                    seasonSampleEpisodeIds = sampleIds
+                                                )
+                                            )
+                                        }
+                                        .testTag("open_full_season_packs_button")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Surface(
+                                            color = CyanAccent.copy(alpha = 0.20f),
+                                            shape = RoundedCornerShape(9.dp),
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.FolderZip,
+                                                    contentDescription = null,
+                                                    tint = CyanAccent,
+                                                    modifier = Modifier.size(19.dp)
+                                                )
+                                            }
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (isAr) {
+                                                    "حزم الموسم $selectedSeason الكامل"
+                                                } else {
+                                                    "Season $selectedSeason Full Packs"
+                                                },
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                                color = CyanAccent,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (isAr) {
+                                                    "عرض مصادر التورنت التي تجمع كل حلقات الموسم (${selectedSeasonEps.size} حلقة) مع فحص السرعة والترجمة"
+                                                } else {
+                                                    "View multi-episode season packs (${selectedSeasonEps.size} eps) with speed & subtitle check"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = CyanAccent,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                 }
                             }
                             Spacer(modifier = Modifier.height(10.dp))
                         }
 
                         val seasonEpisodes = detail.episodes.filter { it.season == selectedSeason }
-                        items(seasonEpisodes, key = { it.id }) { ep ->
+                        val epArabicMap = localizedContent?.episodeOverviewsArabic.orEmpty()
+                        items(seasonEpisodes, key = { "ep_${it.id}_${it.season}_${it.episode}" }) { ep ->
+                            val epOverview = if (showArabicDetails) {
+                                epArabicMap[ep.id]
+                                    ?: epArabicMap["S${ep.season}E${ep.episode}"]
+                                    ?: ep.overview
+                            } else {
+                                ep.overview
+                            }
                             EpisodeRow(
                                 episode = ep,
+                                overviewOverride = epOverview,
                                 onClick = {
-                                    viewModel.resolveStreamsFor(
-                                        targetId = ep.id,
-                                        targetTitle = "${item.title} • S${ep.season}E${ep.episode}",
-                                        episodeId = ep.id
+                                    onOpenStreams(
+                                        StreamsRoute(
+                                            mediaType = item.type,
+                                            mediaId = item.id,
+                                            targetId = ep.id,
+                                            mediaTitle = item.title,
+                                            targetTitle = "${item.title} • S${ep.season}E${ep.episode}",
+                                            episodeId = ep.id,
+                                            season = ep.season,
+                                            episode = ep.episode,
+                                            posterUrl = item.posterUrl.orEmpty()
+                                        )
                                     )
-                                    showStreamsSheet = true
                                 }
                             )
                         }
                     }
-                }
 
-                if (showStreamsSheet) {
-                    ModalBottomSheet(
-                        onDismissRequest = { showStreamsSheet = false },
-                        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ) {
-                        StreamsBottomSheetContent(
-                            targetTitle = streamTargetTitle ?: item.title,
-                            isLoading = isLoadingStreams,
-                            streams = streams,
-                            subtitleCount = subtitles.size,
-                            preferExternalPlayer = preferences.preferExternalPlayer,
-                            onPlayBuiltIn = { stream ->
-                                showStreamsSheet = false
-                                onPlayStream(
-                                    PlaybackSession(
-                                        streamUrl = stream.primaryUri,
-                                        infoHash = stream.infoHash,
-                                        fileIdx = stream.fileIdx,
-                                        magnetUrl = stream.magnetUrl,
-                                        sources = stream.sources,
-                                        proxyHeaders = stream.proxyHeaders,
-                                        isWebEmbed = stream.isWebEmbed,
-                                        title = item.title,
-                                        mediaId = item.id,
-                                        mediaType = item.type,
-                                        episodeId = activeEpisodeId,
-                                        subtitleLabel = if (activeEpisodeId.isNotBlank()) streamTargetTitle.orEmpty() else stream.addonName,
-                                        posterUrl = item.posterUrl.orEmpty()
+                    // Similar & Related Recommendations Carousel
+                    if (isLoadingSimilar || similarItems.isNotEmpty()) {
+                        item(key = "detail_similar_works") {
+                            Spacer(modifier = Modifier.height(26.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 20.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isAr) "أعمال مشابهة وذات صلة" else "Similar & Related",
+                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onBackground
                                     )
-                                )
-                            },
-                            onOpenExternal = { stream ->
-                                val targetUri = stream.primaryUri
-                                ExternalPlayerHelper.launchExternalPlayer(
-                                    context = context,
-                                    streamUrl = targetUri,
-                                    title = streamTargetTitle ?: item.title
-                                )
-                            },
-                            onCastOrShare = { stream ->
-                                val targetUri = stream.primaryUri
-                                ExternalPlayerHelper.shareOrCastStream(
-                                    context = context,
-                                    streamUrl = targetUri,
-                                    title = streamTargetTitle ?: item.title
-                                )
-                            },
-                            onOpenAddons = {
-                                showStreamsSheet = false
-                                onOpenAddons()
+                                    if (isLoadingSimilar) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+
+                                if (similarItems.isNotEmpty()) {
+                                    LazyRow(
+                                        contentPadding = PaddingValues(horizontal = 20.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier.testTag("detail_similar_row")
+                                    ) {
+                                        items(similarItems, key = { "sim_${it.id}" }) { similar ->
+                                            MediaPosterCard(
+                                                item = similar,
+                                                onClick = { onMediaClick(similar) }
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                        )
+                        }
                     }
                 }
             }
@@ -461,8 +833,107 @@ fun MediaDetailScreen(
 }
 
 @Composable
+private fun PersonCreditCard(
+    person: PersonCredit,
+    isArabic: Boolean,
+    onClick: () -> Unit
+) {
+    val isDirector = person.role.equals("director", ignoreCase = true)
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(
+            1.dp,
+            if (isDirector) GoldRating.copy(alpha = 0.45f) else GlassBorder
+        ),
+        modifier = Modifier
+            .width(102.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .testTag("person_credit_card_${person.name}")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(62.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                    .border(
+                        1.5.dp,
+                        if (isDirector) GoldRating.copy(alpha = 0.7f) else CyanAccent.copy(alpha = 0.5f),
+                        CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (!person.photoUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = person.photoUrl,
+                        contentDescription = person.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    val initials = person.name
+                        .split(" ")
+                        .filter { it.isNotBlank() }
+                        .take(2)
+                        .joinToString("") { it.first().uppercase() }
+                    if (initials.isNotBlank()) {
+                        Text(
+                            text = initials,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = if (isDirector) GoldRating else CyanAccent
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Person,
+                            contentDescription = person.name,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = person.name,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.height(32.dp)
+            )
+
+            Surface(
+                color = if (isDirector) GoldRating.copy(alpha = 0.18f) else CyanAccent.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text(
+                    text = when {
+                        isDirector && isArabic -> "مخرج"
+                        isDirector -> "Director"
+                        isArabic -> "ممثل"
+                        else -> "Actor"
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = if (isDirector) GoldRating else CyanAccent,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun EpisodeRow(
     episode: EpisodeItem,
+    overviewOverride: String? = episode.overview,
     onClick: () -> Unit
 ) {
     Surface(
@@ -499,7 +970,7 @@ private fun EpisodeRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                episode.overview?.takeIf { it.isNotBlank() }?.let { overview ->
+                overviewOverride?.takeIf { it.isNotBlank() }?.let { overview ->
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = overview,
@@ -527,670 +998,4 @@ private fun EpisodeRow(
             }
         }
     }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun StreamsBottomSheetContent(
-    targetTitle: String,
-    isLoading: Boolean,
-    streams: List<ResolvedStream>,
-    subtitleCount: Int,
-    preferExternalPlayer: Boolean,
-    onPlayBuiltIn: (ResolvedStream) -> Unit,
-    onOpenExternal: (ResolvedStream) -> Unit,
-    onCastOrShare: (ResolvedStream) -> Unit,
-    onOpenAddons: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    val isAr = strings.isArabic
-
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedQuality by remember { mutableStateOf<String?>(null) }
-    var selectedCodec by remember { mutableStateOf<String?>(null) }
-    var selectedRange by remember { mutableStateOf<String?>(null) }
-    var onlyDebrid by remember { mutableStateOf(false) }
-    var selectedAddon by remember { mutableStateOf<String?>(null) }
-    var sortMode by remember { mutableStateOf(StreamSortMode.SEEDERS) }
-
-    val availableAddons = remember(streams) {
-        streams.map { it.addonName }.distinct().filter { it.isNotBlank() }
-    }
-
-    val filteredStreams by remember(
-        streams,
-        searchQuery,
-        selectedQuality,
-        selectedCodec,
-        selectedRange,
-        onlyDebrid,
-        selectedAddon,
-        sortMode
-    ) {
-        derivedStateOf {
-            val tokens = searchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
-            val filtered = streams.filter { stream ->
-                val matchesSearch = tokens.isEmpty() || tokens.all { token ->
-                    stream.searchableText.contains(token)
-                }
-                val matchesQuality = selectedQuality == null ||
-                    stream.qualityBadge.equals(selectedQuality, ignoreCase = true)
-                val matchesCodec = selectedCodec == null ||
-                    stream.codecTag?.equals(selectedCodec, ignoreCase = true) == true
-                val matchesRange = when (selectedRange) {
-                    null -> true
-                    "SDR" -> stream.dynamicRangeTag.equals("SDR", ignoreCase = true)
-                    "HDR/DV" -> stream.dynamicRangeTag in listOf("HDR", "HDR10", "HDR10+", "DV")
-                    else -> true
-                }
-                val matchesDebrid = !onlyDebrid || stream.isDebridCached
-                val matchesAddon = selectedAddon == null || stream.addonName == selectedAddon
-
-                matchesSearch && matchesQuality && matchesCodec && matchesRange && matchesDebrid && matchesAddon
-            }
-
-            when (sortMode) {
-                StreamSortMode.SEEDERS -> filtered.sortedWith(
-                    compareByDescending<ResolvedStream> { it.isDebridCached }
-                        .thenByDescending { it.seeders ?: -1 }
-                        .thenByDescending { qualityRank(it.qualityBadge) }
-                )
-                StreamSortMode.QUALITY -> filtered.sortedWith(
-                    compareByDescending<ResolvedStream> { qualityRank(it.qualityBadge) }
-                        .thenByDescending { it.seeders ?: -1 }
-                )
-                StreamSortMode.SMALLEST -> filtered.sortedBy {
-                    it.sizeBytes ?: Long.MAX_VALUE
-                }
-                StreamSortMode.LARGEST -> filtered.sortedByDescending {
-                    it.sizeBytes ?: -1L
-                }
-            }
-        }
-    }
-
-    val hasActiveFilters = searchQuery.isNotBlank() ||
-        selectedQuality != null ||
-        selectedCodec != null ||
-        selectedRange != null ||
-        onlyDebrid ||
-        selectedAddon != null
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 18.dp)
-            .padding(bottom = 24.dp)
-    ) {
-        // Header Row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = strings.availableStreams,
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = targetTitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (subtitleCount > 0) {
-                Surface(
-                    color = EmeraldContainer,
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Subtitles,
-                            contentDescription = null,
-                            tint = EmeraldVerified,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = strings.subtitlesCount(subtitleCount),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = EmeraldVerified
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        if (isLoading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(200.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                    Text(
-                        text = strings.queryingStreams,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        } else if (streams.isEmpty()) {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainer,
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, GlassBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Extension,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(38.dp)
-                    )
-                    Text(
-                        text = strings.noStreamingAddonsTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = strings.noStreamingAddonsDesc,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Button(
-                        onClick = onOpenAddons,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.testTag("sheet_open_addons_button")
-                    ) {
-                        Text(strings.configureStremioAddons)
-                    }
-                }
-            }
-        } else {
-            // LIVE STREAM SEARCH BAR (e.g. HEVC, SDR, 1080p, REMUX, YTS)
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = {
-                    Text(
-                        text = if (isAr) {
-                            "ابحث في الروابط... مثلاً HEVC أو SDR أو 1080p أو REMUX"
-                        } else {
-                            "Search streams... e.g. HEVC, SDR, 1080p, REMUX"
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(
-                                imageVector = Icons.Filled.Clear,
-                                contentDescription = if (isAr) "مسح البحث" else "Clear search"
-                            )
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("streams_search_input")
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // QUICK FILTER CHIPS ROW (4K, 1080p, 720p, HEVC, SDR, HDR/DV, Debrid)
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                item {
-                    FilterChip(
-                        selected = selectedQuality == "4K",
-                        onClick = { selectedQuality = if (selectedQuality == "4K") null else "4K" },
-                        label = { Text("4K") },
-                        modifier = Modifier.testTag("filter_chip_4k")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedQuality == "1080p",
-                        onClick = { selectedQuality = if (selectedQuality == "1080p") null else "1080p" },
-                        label = { Text("1080p") },
-                        modifier = Modifier.testTag("filter_chip_1080p")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedQuality == "720p",
-                        onClick = { selectedQuality = if (selectedQuality == "720p") null else "720p" },
-                        label = { Text("720p") },
-                        modifier = Modifier.testTag("filter_chip_720p")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedCodec == "HEVC",
-                        onClick = { selectedCodec = if (selectedCodec == "HEVC") null else "HEVC" },
-                        label = { Text("HEVC / x265") },
-                        modifier = Modifier.testTag("filter_chip_hevc")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedCodec == "H.264",
-                        onClick = { selectedCodec = if (selectedCodec == "H.264") null else "H.264" },
-                        label = { Text("H.264 / x264") },
-                        modifier = Modifier.testTag("filter_chip_h264")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedRange == "SDR",
-                        onClick = { selectedRange = if (selectedRange == "SDR") null else "SDR" },
-                        label = { Text("SDR") },
-                        modifier = Modifier.testTag("filter_chip_sdr")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedRange == "HDR/DV",
-                        onClick = { selectedRange = if (selectedRange == "HDR/DV") null else "HDR/DV" },
-                        label = { Text("HDR / DV") },
-                        modifier = Modifier.testTag("filter_chip_hdr")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = onlyDebrid,
-                        onClick = { onlyDebrid = !onlyDebrid },
-                        label = { Text("Debrid ⚡") },
-                        modifier = Modifier.testTag("filter_chip_debrid")
-                    )
-                }
-            }
-
-            // ADDON SOURCE + SORT CHIPS ROW
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                item {
-                    Icon(
-                        imageVector = Icons.Filled.Sort,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                item {
-                    val sortLabels = listOf(
-                        StreamSortMode.SEEDERS to (if (isAr) "الأكثر سيدرز" else "Seeders"),
-                        StreamSortMode.QUALITY to (if (isAr) "الأعلى جودة" else "Quality"),
-                        StreamSortMode.SMALLEST to (if (isAr) "الأصغر حجماً" else "Smallest"),
-                        StreamSortMode.LARGEST to (if (isAr) "الأكبر حجماً" else "Largest")
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        sortLabels.forEach { (mode, label) ->
-                            FilterChip(
-                                selected = sortMode == mode,
-                                onClick = { sortMode = mode },
-                                label = { Text(label, style = MaterialTheme.typography.labelMedium) }
-                            )
-                        }
-                    }
-                }
-                if (availableAddons.size > 1) {
-                    items(availableAddons) { addonName ->
-                        FilterChip(
-                            selected = selectedAddon == addonName,
-                            onClick = {
-                                selectedAddon = if (selectedAddon == addonName) null else addonName
-                            },
-                            label = { Text(addonName, style = MaterialTheme.typography.labelMedium) }
-                        )
-                    }
-                }
-            }
-
-            // Results Count + Clear Filters
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (isAr) {
-                        "عرض ${filteredStreams.size} من أصل ${streams.size} رابط"
-                    } else {
-                        "Showing ${filteredStreams.size} of ${streams.size} streams"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (hasActiveFilters) {
-                    TextButton(
-                        onClick = {
-                            searchQuery = ""
-                            selectedQuality = null
-                            selectedCodec = null
-                            selectedRange = null
-                            onlyDebrid = false
-                            selectedAddon = null
-                        },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                    ) {
-                        Text(
-                            text = if (isAr) "إعادة ضبط الفلاتر" else "Reset filters",
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    }
-                }
-            }
-
-            if (filteredStreams.isEmpty()) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, GlassBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = if (isAr) "لا توجد روابط مطابقة للبحث أو الفلاتر" else "No streams match your search or filters",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        OutlinedButton(
-                            onClick = {
-                                searchQuery = ""
-                                selectedQuality = null
-                                selectedCodec = null
-                                selectedRange = null
-                                onlyDebrid = false
-                                selectedAddon = null
-                            }
-                        ) {
-                            Text(if (isAr) "عرض جميع الروابط (${streams.size})" else "Show all streams (${streams.size})")
-                        }
-                    }
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 240.dp, max = 440.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(filteredStreams, key = { it.id }) { stream ->
-                        StreamCardItem(
-                            stream = stream,
-                            isAr = isAr,
-                            onPrimaryClick = {
-                                if (preferExternalPlayer && !stream.isWebEmbed && !stream.primaryUri.startsWith("magnet:")) {
-                                    onOpenExternal(stream)
-                                } else {
-                                    onPlayBuiltIn(stream)
-                                }
-                            },
-                            onPlayBuiltIn = { onPlayBuiltIn(stream) },
-                            onOpenExternal = { onOpenExternal(stream) },
-                            onCastOrShare = { onCastOrShare(stream) }
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun StreamCardItem(
-    stream: ResolvedStream,
-    isAr: Boolean,
-    onPrimaryClick: () -> Unit,
-    onPlayBuiltIn: () -> Unit,
-    onOpenExternal: () -> Unit,
-    onCastOrShare: () -> Unit
-) {
-    val strings = LocalAppStrings.current
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (stream.isDebridCached) EmeraldVerified.copy(alpha = 0.45f) else GlassBorder
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onPrimaryClick)
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // Rich Parsed Metadata Pills
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                BadgePill(
-                    text = stream.qualityBadge,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-
-                if (stream.isDebridCached) {
-                    Surface(
-                        color = EmeraldContainer,
-                        shape = RoundedCornerShape(7.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Bolt,
-                                contentDescription = null,
-                                tint = EmeraldVerified,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = strings.debridCachedBadge,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = EmeraldVerified
-                            )
-                        }
-                    }
-                } else if (stream.infoHash != null) {
-                    val seederCount = stream.seeders
-                    val seederBg = if ((seederCount ?: 0) >= 15) EmeraldContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-                    val seederFg = if ((seederCount ?: 0) >= 15) EmeraldVerified else CyanAccent
-                    Surface(
-                        color = seederBg,
-                        shape = RoundedCornerShape(7.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.People,
-                                contentDescription = null,
-                                tint = seederFg,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = if (seederCount != null) "$seederCount" else "P2P",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = seederFg
-                            )
-                        }
-                    }
-                }
-
-                stream.codecTag?.let { codec ->
-                    BadgePill(
-                        text = codec,
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.secondary
-                    )
-                }
-
-                stream.dynamicRangeTag?.let { range ->
-                    val isHdr = range != "SDR"
-                    BadgePill(
-                        text = range,
-                        containerColor = if (isHdr) Color(0xFF2B2212) else MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = if (isHdr) GoldRating else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                stream.audioTag?.let { audio ->
-                    BadgePill(
-                        text = audio,
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                stream.sourceTag?.let { src ->
-                    BadgePill(
-                        text = src,
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-
-                stream.fileSizeLabel?.takeIf { it.isNotBlank() }?.let { size ->
-                    BadgePill(
-                        text = size,
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-
-            // Stream Name / Description
-            Text(
-                text = stream.title,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
-
-            // Addon Tag + Action Buttons
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = onPlayBuiltIn,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.height(40.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = if (isAr) "تشغيل" else strings.play,
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold)
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onOpenExternal,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, GlassBorder),
-                        modifier = Modifier.height(40.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.OpenInNew,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(strings.externalPlayerBtn, style = MaterialTheme.typography.labelMedium)
-                    }
-                    IconButton(
-                        onClick = onCastOrShare,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Cast,
-                            contentDescription = strings.openInExternalPlayer,
-                            tint = MaterialTheme.colorScheme.secondary
-                        )
-                    }
-                }
-
-                Text(
-                    text = stream.addonName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-private fun qualityRank(badge: String): Int = when (badge.uppercase()) {
-    "4K" -> 5
-    "1440P" -> 4
-    "1080P" -> 3
-    "720P" -> 2
-    "480P" -> 1
-    else -> 0
 }

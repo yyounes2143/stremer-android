@@ -21,19 +21,29 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +61,9 @@ import com.streamer.android.data.local.WatchHistoryEntity
 import com.streamer.android.data.model.MediaItem
 import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.theme.CinemaIndigo
+import com.streamer.android.ui.theme.CrimsonError
+import com.streamer.android.ui.theme.EmeraldContainer
+import com.streamer.android.ui.theme.EmeraldVerified
 import com.streamer.android.ui.theme.GlassBorder
 import com.streamer.android.ui.theme.GlassOverlay
 import com.streamer.android.ui.theme.GoldRating
@@ -339,11 +352,21 @@ fun MediaPosterCard(
 fun ContinueWatchingCard(
     entry: WatchHistoryEntity,
     onClick: () -> Unit,
+    onOpenDetails: (() -> Unit)? = null,
+    onRemove: (() -> Unit)? = null,
+    isOfflineDownload: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val strings = LocalAppStrings.current
+    var menuExpanded by remember { mutableStateOf(false) }
+    val hasMenuActions = onOpenDetails != null || onRemove != null
+
     val progress = if (entry.durationMs > 0) {
         (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0.03f, 1f)
     } else 0.1f
+    val progressPct = if (entry.durationMs > 0L) {
+        ((entry.positionMs * 100L) / entry.durationMs).toInt().coerceIn(1, 100)
+    } else 0
 
     Surface(
         modifier = modifier
@@ -376,7 +399,7 @@ fun ContinueWatchingCard(
                         .background(
                             Brush.verticalGradient(
                                 colors = listOf(
-                                    Color.Black.copy(alpha = 0.2f),
+                                    Color.Black.copy(alpha = 0.25f),
                                     Color.Black.copy(alpha = 0.55f)
                                 )
                             )
@@ -398,6 +421,153 @@ fun ContinueWatchingCard(
                         modifier = Modifier.size(28.dp)
                     )
                 }
+
+                if (isOfflineDownload) {
+                    Surface(
+                        color = Color(0xD90A1F17),
+                        shape = RoundedCornerShape(9.dp),
+                        border = BorderStroke(1.dp, EmeraldVerified.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(7.dp)
+                            .testTag("continue_offline_badge_${entry.mediaId}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.DownloadDone,
+                                contentDescription = null,
+                                tint = EmeraldVerified,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = if (strings.isArabic) "محمّل • أوفلاين" else "Offline",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = EmeraldVerified,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                if (progressPct > 0) {
+                    Surface(
+                        color = Color(0xC2090D16),
+                        shape = RoundedCornerShape(7.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 7.dp, bottom = 9.dp)
+                    ) {
+                        Text(
+                            text = "$progressPct%",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (isOfflineDownload) EmeraldVerified else Color.White,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
+                if (hasMenuActions) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                    ) {
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            shape = CircleShape,
+                            border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.22f))
+                        ) {
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .testTag("continue_card_menu_${entry.mediaId}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.MoreVert,
+                                    contentDescription = if (strings.isArabic) "خيارات" else "Options",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (strings.isArabic) "متابعة التشغيل" else "Resume",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.PlayArrow,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onClick()
+                                }
+                            )
+                            if (onOpenDetails != null) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (strings.isArabic) "تفاصيل العمل" else "View details",
+                                            color = Color.White
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.Info,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.secondary
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onOpenDetails()
+                                    }
+                                )
+                            }
+                            if (onRemove != null) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (strings.isArabic) "إزالة من القائمة" else "Remove",
+                                            color = CrimsonError,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.DeleteOutline,
+                                            contentDescription = null,
+                                            tint = CrimsonError
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onRemove()
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 LinearProgressIndicator(
                     progress = { progress },
                     modifier = Modifier
@@ -478,6 +648,8 @@ fun BadgePill(
             text = text,
             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
             color = contentColor,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
         )
     }

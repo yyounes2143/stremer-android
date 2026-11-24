@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.streamer.android.data.local.FavoriteEntity
+import com.streamer.android.data.local.FollowedPersonEntity
 import com.streamer.android.data.local.UserPreferences
 import com.streamer.android.data.local.WatchHistoryEntity
 import com.streamer.android.data.model.MediaItem
@@ -18,6 +19,9 @@ import kotlinx.coroutines.launch
 class LibraryViewModel(private val repository: StreamerRepository) : ViewModel() {
 
     val favorites: StateFlow<List<FavoriteEntity>> = repository.favoritesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val followedPeople: StateFlow<List<FollowedPersonEntity>> = repository.followedPeopleFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val watchHistory: StateFlow<List<WatchHistoryEntity>> = repository.watchHistoryFlow
@@ -38,6 +42,12 @@ class LibraryViewModel(private val repository: StreamerRepository) : ViewModel()
     fun removeFavorite(id: String) {
         viewModelScope.launch {
             repository.removeFavorite(id)
+        }
+    }
+
+    fun unfollowPerson(personKey: String) {
+        viewModelScope.launch {
+            repository.unfollowPerson(personKey)
         }
     }
 

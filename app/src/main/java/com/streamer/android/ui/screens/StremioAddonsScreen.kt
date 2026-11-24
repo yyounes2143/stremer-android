@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -262,7 +263,10 @@ fun StremioAddonsScreen(
                 )
             }
 
-            items(filteredInstalled, key = { it.manifestUrl }) { addon ->
+            itemsIndexed(
+                items = filteredInstalled,
+                key = { idx, addon -> "installed_${idx}_${addon.manifestUrl}" }
+            ) { _, addon ->
                 val isSub = addon.manifestJson.contains("subtitles", ignoreCase = true)
                 val isStream = addon.manifestJson.contains("stream", ignoreCase = true)
                 Surface(
@@ -352,7 +356,10 @@ fun StremioAddonsScreen(
                     )
                 }
 
-                items(AddonPresets.testedStreamingAddons, key = { it.manifestUrl }) { preset ->
+                itemsIndexed(
+                    items = AddonPresets.testedStreamingAddons,
+                    key = { idx, preset -> "preset_stream_${idx}_${preset.manifestUrl}" }
+                ) { _, preset ->
                     PresetAddonCard(
                         name = preset.name,
                         category = preset.category,
@@ -385,7 +392,10 @@ fun StremioAddonsScreen(
                     }
                 }
 
-                items(AddonPresets.testedSubtitleAddons, key = { it.manifestUrl }) { preset ->
+                itemsIndexed(
+                    items = AddonPresets.testedSubtitleAddons,
+                    key = { idx, preset -> "preset_sub_${idx}_${preset.manifestUrl}" }
+                ) { _, preset ->
                     PresetAddonCard(
                         name = preset.name,
                         category = if (isAr) "ترجمة" else preset.category,
@@ -408,7 +418,10 @@ fun StremioAddonsScreen(
                     )
                 }
 
-                items(AddonPresets.testedCatalogAddons, key = { it.manifestUrl }) { preset ->
+                itemsIndexed(
+                    items = AddonPresets.testedCatalogAddons,
+                    key = { idx, preset -> "preset_cat_${idx}_${preset.manifestUrl}" }
+                ) { _, preset ->
                     PresetAddonCard(
                         name = preset.name,
                         category = if (isAr) "كتالوج" else preset.category,

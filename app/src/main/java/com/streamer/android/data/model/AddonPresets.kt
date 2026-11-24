@@ -136,8 +136,14 @@ object AddonPresets {
     )
 
     fun normalizeSubtitleLangCode(raw: String): String {
-        return when (raw.trim().lowercase()) {
-            "ar", "ara", "arb", "arabic" -> "ara"
+        val clean = raw.trim().lowercase()
+        if (clean == "ar" || clean == "ara" || clean == "arb" || clean == "arabic" ||
+            clean.startsWith("ar-") || clean.startsWith("ar_") || clean.startsWith("ara") ||
+            clean.contains("arabic") || clean.contains("عرب")
+        ) {
+            return "ara"
+        }
+        return when (clean) {
             "en", "eng", "english" -> "eng"
             "fr", "fre", "fra", "french" -> "fra"
             "es", "spa", "spanish" -> "spa"
@@ -147,7 +153,7 @@ object AddonPresets {
             "ja", "jpn", "japanese" -> "jpn"
             "ko", "kor", "korean" -> "kor"
             "tr", "tur", "turkish" -> "tur"
-            else -> raw.trim().lowercase()
+            else -> clean
         }
     }
 

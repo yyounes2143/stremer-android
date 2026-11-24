@@ -23,16 +23,34 @@ data class UserPreferences(
     val appLanguage: String = "ar",
     val preferredSubtitleLang: String = "ara",
     val subtitleTextScale: Float = 1.0f,
-    val subtitleFontSizeSp: Float = 20f,
+    val subtitleFontSizeSp: Float = 21f,
     val subtitleBottomPaddingDp: Float = 44f,
-    val subtitleColorIndex: Int = 0, // 0 = White, 1 = Cinema Yellow, 2 = Ice Cyan
-    val subtitleBgOpacity: Float = 0.62f,
+    val subtitleColorIndex: Int = 0, // 0=White, 1=Cinema Yellow, 2=Ice Cyan, 3=Soft Mint, 4=Warm Amber
+    val subtitleBgOpacity: Float = 0.45f,
     val subtitleBold: Boolean = true,
+    val subtitleFontId: Int = 0, // 0=Cairo, 1=Tajawal, 2=Almarai, 3=Noto Arabic, 4=Amiri
+    val subtitleOutlineWidth: Float = 2.6f, // 0f..6f dp-equivalent stroke
+    val subtitleOutlineColorIndex: Int = 0, // 0=Pure Black, 1=Deep Navy, 2=Dark Charcoal
+    val subtitleShadowBlur: Float = 4.0f, // 0f..12f
+    val subtitleBgCornerRadiusDp: Float = 10f, // 0f..22f
+    val playerDecoderMode: String = "AUTO", // AUTO, SW, HW, HW_PLUS
+    val playerEngine: String = "MPV", // MPV (REX libmpv + libass engine) or EXO (Media3 ExoPlayer)
     val preferExternalPlayer: Boolean = false,
     val autoPlayNextEpisode: Boolean = true,
     val traktUsername: String = "",
     val traktClientId: String = "",
     val traktAccessToken: String = "",
+    val subsourceApiKey: String = "",
+    val maxConcurrentDownloads: Int = 3,
+    val httpDownloadSegments: Int = 12, // 2..16 parallel dynamic segments per file (auto stepped down on mobile)
+    val customDownloadTreeUri: String = "",
+    val customDownloadDisplayName: String = "",
+    val downloadStorageConfirmed: Boolean = false,
+    val continueWatchingAutoAdvance: Boolean = true,
+    val seasonZeroMode: String = "HIDE", // HIDE (default) or SPECIALS_END
+    val turboNetworkMode: String = "ADAPTIVE", // ADAPTIVE (Wi-Fi Turbo / Mobile Lite), ALWAYS, SAVER
+    val warmDhtOnStartup: Boolean = true,
+    val autoSmartInspectTopLinks: Boolean = true,
     val resolverStates: List<ResolverState> = emptyList()
 )
 
@@ -48,11 +66,29 @@ class PreferencesManager(private val context: Context) {
         val SUBTITLE_COLOR_INDEX = intPreferencesKey("subtitle_color_index")
         val SUBTITLE_BG_OPACITY = floatPreferencesKey("subtitle_bg_opacity")
         val SUBTITLE_BOLD = booleanPreferencesKey("subtitle_bold")
+        val SUBTITLE_FONT_ID = intPreferencesKey("subtitle_font_id")
+        val SUBTITLE_OUTLINE_WIDTH = floatPreferencesKey("subtitle_outline_width")
+        val SUBTITLE_OUTLINE_COLOR_INDEX = intPreferencesKey("subtitle_outline_color_index")
+        val SUBTITLE_SHADOW_BLUR = floatPreferencesKey("subtitle_shadow_blur")
+        val SUBTITLE_BG_CORNER_RADIUS = floatPreferencesKey("subtitle_bg_corner_radius_dp")
+        val PLAYER_DECODER_MODE = stringPreferencesKey("player_decoder_mode")
+        val PLAYER_ENGINE = stringPreferencesKey("player_engine")
         val PREFER_EXTERNAL_PLAYER = booleanPreferencesKey("prefer_external_player")
         val AUTO_PLAY_NEXT = booleanPreferencesKey("auto_play_next")
         val TRAKT_USERNAME = stringPreferencesKey("trakt_username")
         val TRAKT_CLIENT_ID = stringPreferencesKey("trakt_client_id")
         val TRAKT_ACCESS_TOKEN = stringPreferencesKey("trakt_access_token")
+        val SUBSOURCE_API_KEY = stringPreferencesKey("subsource_api_key")
+        val MAX_CONCURRENT_DOWNLOADS = intPreferencesKey("max_concurrent_downloads")
+        val HTTP_DOWNLOAD_SEGMENTS = intPreferencesKey("http_download_segments")
+        val CUSTOM_DOWNLOAD_TREE_URI = stringPreferencesKey("custom_download_tree_uri")
+        val CUSTOM_DOWNLOAD_DISPLAY_NAME = stringPreferencesKey("custom_download_display_name")
+        val DOWNLOAD_STORAGE_CONFIRMED = booleanPreferencesKey("download_storage_confirmed")
+        val CONTINUE_WATCHING_AUTO_ADVANCE = booleanPreferencesKey("continue_watching_auto_advance")
+        val SEASON_ZERO_MODE = stringPreferencesKey("season_zero_mode")
+        val TURBO_NETWORK_MODE = stringPreferencesKey("turbo_network_mode")
+        val WARM_DHT_ON_STARTUP = booleanPreferencesKey("warm_dht_on_startup")
+        val AUTO_SMART_INSPECT_TOP_LINKS = booleanPreferencesKey("auto_smart_inspect_top_links")
 
         fun resolverKey(provider: ResolverProvider) = stringPreferencesKey("resolver_key_${provider.id}")
         fun resolverVerified(provider: ResolverProvider) = booleanPreferencesKey("resolver_verified_${provider.id}")
@@ -73,16 +109,34 @@ class PreferencesManager(private val context: Context) {
             appLanguage = prefs[Keys.APP_LANGUAGE] ?: "ar",
             preferredSubtitleLang = prefs[Keys.SUBTITLE_LANG] ?: "ara",
             subtitleTextScale = prefs[Keys.SUBTITLE_SCALE] ?: 1.0f,
-            subtitleFontSizeSp = prefs[Keys.SUBTITLE_FONT_SIZE] ?: 20f,
+            subtitleFontSizeSp = prefs[Keys.SUBTITLE_FONT_SIZE] ?: 21f,
             subtitleBottomPaddingDp = prefs[Keys.SUBTITLE_BOTTOM_PADDING] ?: 44f,
             subtitleColorIndex = prefs[Keys.SUBTITLE_COLOR_INDEX] ?: 0,
-            subtitleBgOpacity = prefs[Keys.SUBTITLE_BG_OPACITY] ?: 0.62f,
+            subtitleBgOpacity = prefs[Keys.SUBTITLE_BG_OPACITY] ?: 0.45f,
             subtitleBold = prefs[Keys.SUBTITLE_BOLD] ?: true,
+            subtitleFontId = (prefs[Keys.SUBTITLE_FONT_ID] ?: 0).coerceIn(0, 4),
+            subtitleOutlineWidth = (prefs[Keys.SUBTITLE_OUTLINE_WIDTH] ?: 2.6f).coerceIn(0f, 6f),
+            subtitleOutlineColorIndex = (prefs[Keys.SUBTITLE_OUTLINE_COLOR_INDEX] ?: 0).coerceIn(0, 2),
+            subtitleShadowBlur = (prefs[Keys.SUBTITLE_SHADOW_BLUR] ?: 4.0f).coerceIn(0f, 12f),
+            subtitleBgCornerRadiusDp = (prefs[Keys.SUBTITLE_BG_CORNER_RADIUS] ?: 10f).coerceIn(0f, 22f),
+            playerDecoderMode = prefs[Keys.PLAYER_DECODER_MODE] ?: "AUTO",
+            playerEngine = prefs[Keys.PLAYER_ENGINE] ?: "MPV",
             preferExternalPlayer = prefs[Keys.PREFER_EXTERNAL_PLAYER] ?: false,
             autoPlayNextEpisode = prefs[Keys.AUTO_PLAY_NEXT] ?: true,
             traktUsername = prefs[Keys.TRAKT_USERNAME].orEmpty(),
             traktClientId = prefs[Keys.TRAKT_CLIENT_ID].orEmpty(),
             traktAccessToken = prefs[Keys.TRAKT_ACCESS_TOKEN].orEmpty(),
+            subsourceApiKey = prefs[Keys.SUBSOURCE_API_KEY].orEmpty(),
+            maxConcurrentDownloads = (prefs[Keys.MAX_CONCURRENT_DOWNLOADS] ?: 3).coerceIn(1, 6),
+            httpDownloadSegments = (prefs[Keys.HTTP_DOWNLOAD_SEGMENTS] ?: 12).coerceIn(2, 16),
+            customDownloadTreeUri = prefs[Keys.CUSTOM_DOWNLOAD_TREE_URI].orEmpty(),
+            customDownloadDisplayName = prefs[Keys.CUSTOM_DOWNLOAD_DISPLAY_NAME].orEmpty(),
+            downloadStorageConfirmed = prefs[Keys.DOWNLOAD_STORAGE_CONFIRMED] ?: false,
+            continueWatchingAutoAdvance = prefs[Keys.CONTINUE_WATCHING_AUTO_ADVANCE] ?: true,
+            seasonZeroMode = prefs[Keys.SEASON_ZERO_MODE] ?: "HIDE",
+            turboNetworkMode = prefs[Keys.TURBO_NETWORK_MODE] ?: "ADAPTIVE",
+            warmDhtOnStartup = prefs[Keys.WARM_DHT_ON_STARTUP] ?: true,
+            autoSmartInspectTopLinks = prefs[Keys.AUTO_SMART_INSPECT_TOP_LINKS] ?: true,
             resolverStates = resolvers
         )
     }
@@ -125,15 +179,15 @@ class PreferencesManager(private val context: Context) {
     }
 
     suspend fun setSubtitleFontSize(sizeSp: Float) {
-        context.streamerDataStore.edit { it[Keys.SUBTITLE_FONT_SIZE] = sizeSp.coerceIn(13f, 36f) }
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_FONT_SIZE] = sizeSp.coerceIn(13f, 40f) }
     }
 
     suspend fun setSubtitleBottomPadding(paddingDp: Float) {
-        context.streamerDataStore.edit { it[Keys.SUBTITLE_BOTTOM_PADDING] = paddingDp.coerceIn(8f, 190f) }
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_BOTTOM_PADDING] = paddingDp.coerceIn(8f, 220f) }
     }
 
     suspend fun setSubtitleColorIndex(index: Int) {
-        context.streamerDataStore.edit { it[Keys.SUBTITLE_COLOR_INDEX] = index.coerceIn(0, 2) }
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_COLOR_INDEX] = index.coerceIn(0, 4) }
     }
 
     suspend fun setSubtitleBgOpacity(opacity: Float) {
@@ -142,6 +196,83 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setSubtitleBold(bold: Boolean) {
         context.streamerDataStore.edit { it[Keys.SUBTITLE_BOLD] = bold }
+    }
+
+    suspend fun setSubtitleFontId(fontId: Int) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_FONT_ID] = fontId.coerceIn(0, 4) }
+    }
+
+    suspend fun setSubtitleOutlineWidth(width: Float) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_OUTLINE_WIDTH] = width.coerceIn(0f, 6f) }
+    }
+
+    suspend fun setSubtitleOutlineColorIndex(index: Int) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_OUTLINE_COLOR_INDEX] = index.coerceIn(0, 2) }
+    }
+
+    suspend fun setSubtitleShadowBlur(blur: Float) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_SHADOW_BLUR] = blur.coerceIn(0f, 12f) }
+    }
+
+    suspend fun setSubtitleBgCornerRadius(radiusDp: Float) {
+        context.streamerDataStore.edit { it[Keys.SUBTITLE_BG_CORNER_RADIUS] = radiusDp.coerceIn(0f, 22f) }
+    }
+
+    suspend fun applySubtitlePreset(presetId: Int) {
+        context.streamerDataStore.edit { prefs ->
+            when (presetId) {
+                // 0: Cinema Classic — Crisp White + Sharp Black Outline + No Box
+                0 -> {
+                    prefs[Keys.SUBTITLE_COLOR_INDEX] = 0
+                    prefs[Keys.SUBTITLE_BG_OPACITY] = 0f
+                    prefs[Keys.SUBTITLE_OUTLINE_WIDTH] = 3.2f
+                    prefs[Keys.SUBTITLE_OUTLINE_COLOR_INDEX] = 0
+                    prefs[Keys.SUBTITLE_SHADOW_BLUR] = 5f
+                    prefs[Keys.SUBTITLE_BOLD] = true
+                    prefs[Keys.SUBTITLE_FONT_ID] = 0
+                }
+                // 1: Cinema Gold — Warm Yellow + Bold Outline + Subtle Shadow
+                1 -> {
+                    prefs[Keys.SUBTITLE_COLOR_INDEX] = 1
+                    prefs[Keys.SUBTITLE_BG_OPACITY] = 0f
+                    prefs[Keys.SUBTITLE_OUTLINE_WIDTH] = 3.6f
+                    prefs[Keys.SUBTITLE_OUTLINE_COLOR_INDEX] = 0
+                    prefs[Keys.SUBTITLE_SHADOW_BLUR] = 6f
+                    prefs[Keys.SUBTITLE_BOLD] = true
+                    prefs[Keys.SUBTITLE_FONT_ID] = 1
+                }
+                // 2: Frosted Glass — Clean White + Soft Translucent Pill + Subtle Outline
+                2 -> {
+                    prefs[Keys.SUBTITLE_COLOR_INDEX] = 0
+                    prefs[Keys.SUBTITLE_BG_OPACITY] = 0.52f
+                    prefs[Keys.SUBTITLE_BG_CORNER_RADIUS] = 12f
+                    prefs[Keys.SUBTITLE_OUTLINE_WIDTH] = 1.2f
+                    prefs[Keys.SUBTITLE_OUTLINE_COLOR_INDEX] = 0
+                    prefs[Keys.SUBTITLE_SHADOW_BLUR] = 3f
+                    prefs[Keys.SUBTITLE_BOLD] = true
+                    prefs[Keys.SUBTITLE_FONT_ID] = 2
+                }
+                // 3: High Contrast — Bold White + Solid Dark Cinema Box
+                3 -> {
+                    prefs[Keys.SUBTITLE_COLOR_INDEX] = 0
+                    prefs[Keys.SUBTITLE_BG_OPACITY] = 0.84f
+                    prefs[Keys.SUBTITLE_BG_CORNER_RADIUS] = 8f
+                    prefs[Keys.SUBTITLE_OUTLINE_WIDTH] = 0f
+                    prefs[Keys.SUBTITLE_OUTLINE_COLOR_INDEX] = 0
+                    prefs[Keys.SUBTITLE_SHADOW_BLUR] = 2f
+                    prefs[Keys.SUBTITLE_BOLD] = true
+                    prefs[Keys.SUBTITLE_FONT_ID] = 3
+                }
+            }
+        }
+    }
+
+    suspend fun setPlayerDecoderMode(modeName: String) {
+        context.streamerDataStore.edit { it[Keys.PLAYER_DECODER_MODE] = modeName }
+    }
+
+    suspend fun setPlayerEngine(engine: String) {
+        context.streamerDataStore.edit { it[Keys.PLAYER_ENGINE] = engine }
     }
 
     suspend fun setPreferExternalPlayer(prefer: Boolean) {
@@ -157,6 +288,77 @@ class PreferencesManager(private val context: Context) {
             prefs[Keys.TRAKT_USERNAME] = username.trim()
             prefs[Keys.TRAKT_CLIENT_ID] = clientId.trim()
             prefs[Keys.TRAKT_ACCESS_TOKEN] = accessToken.trim()
+        }
+    }
+
+    suspend fun setSubsourceApiKey(apiKey: String) {
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.SUBSOURCE_API_KEY] = apiKey.trim()
+        }
+    }
+
+    suspend fun setMaxConcurrentDownloads(count: Int) {
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.MAX_CONCURRENT_DOWNLOADS] = count.coerceIn(1, 6)
+        }
+    }
+
+    suspend fun setHttpDownloadSegments(count: Int) {
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.HTTP_DOWNLOAD_SEGMENTS] = count.coerceIn(2, 16)
+        }
+    }
+
+    suspend fun setCustomDownloadFolder(treeUri: String, displayName: String) {
+        context.streamerDataStore.edit { prefs ->
+            val trimmedUri = treeUri.trim()
+            prefs[Keys.CUSTOM_DOWNLOAD_TREE_URI] = trimmedUri
+            prefs[Keys.CUSTOM_DOWNLOAD_DISPLAY_NAME] = displayName.trim()
+            if (trimmedUri.isNotBlank()) {
+                prefs[Keys.DOWNLOAD_STORAGE_CONFIRMED] = true
+            }
+        }
+    }
+
+    suspend fun setDownloadStorageConfirmed(confirmed: Boolean) {
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.DOWNLOAD_STORAGE_CONFIRMED] = confirmed
+        }
+    }
+
+    suspend fun setContinueWatchingAutoAdvance(autoAdvance: Boolean) {
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.CONTINUE_WATCHING_AUTO_ADVANCE] = autoAdvance
+        }
+    }
+
+    suspend fun setSeasonZeroMode(mode: String) {
+        val clean = if (mode.equals("SPECIALS_END", ignoreCase = true)) "SPECIALS_END" else "HIDE"
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.SEASON_ZERO_MODE] = clean
+        }
+    }
+
+    suspend fun setTurboNetworkMode(mode: String) {
+        val clean = when (mode.uppercase()) {
+            "ALWAYS" -> "ALWAYS"
+            "SAVER" -> "SAVER"
+            else -> "ADAPTIVE"
+        }
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.TURBO_NETWORK_MODE] = clean
+        }
+    }
+
+    suspend fun setWarmDhtOnStartup(enabled: Boolean) {
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.WARM_DHT_ON_STARTUP] = enabled
+        }
+    }
+
+    suspend fun setAutoSmartInspectTopLinks(enabled: Boolean) {
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.AUTO_SMART_INSPECT_TOP_LINKS] = enabled
         }
     }
 }

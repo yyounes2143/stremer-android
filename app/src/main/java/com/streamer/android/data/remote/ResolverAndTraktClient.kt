@@ -16,6 +16,109 @@ class ResolverAndTraktClient(
     private val okHttpClient: OkHttpClient
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val rdRequestTimestamps = ArrayDeque<Long>()
+    private val rdRateLock = Any()
+    @Volatile
+    private var rdCircuitBreakerUntilMs: Long = 0L
+
+    /**
+     * Tier-0B Instant Real-Debrid `/rest/1.0/streaming/mediaInfos/{id}` embedded subtitle & audio lookup.
+     * Guarded by a strict < 200 req/min sliding window + 60s HTTP 429 circuit breaker to protect user accounts!
+     */
+    suspend fun fetchRealDebridMediaInfos(
+        apiKey: String,
+        unrestrictedId: String
+    ): Result<com.streamer.android.data.model.EmbeddedMediaTracks> = withContext(Dispatchers.IO) {
+        runCatching {
+            val now = System.currentTimeMillis()
+            if (now < rdCircuitBreakerUntilMs) {
+                error("Real-Debrid rate limit cooldown active")
+            }
+            val allowed = synchronized(rdRateLock) {
+                while (rdRequestTimestamps.isNotEmpty() && now - rdRequestTimestamps.first() > 60_000L) {
+                    rdRequestTimestamps.removeFirst()
+                }
+                if (rdRequestTimestamps.size >= 180) {
+                    false
+                } else {
+                    rdRequestTimestamps.addLast(now)
+                    true
+                }
+            }
+            if (!allowed) error("Real-Debrid rate budget exceeded")
+
+            val req = Request.Builder()
+                .url("https://api.real-debrid.com/rest/1.0/streaming/mediaInfos/${URLEncoder.encode(unrestrictedId.trim(), "UTF-8")}")
+                .header("Authorization", "Bearer ${apiKey.trim()}")
+                .get()
+                .build()
+
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429) {
+                    rdCircuitBreakerUntilMs = System.currentTimeMillis() + 60_000L
+                    error("HTTP 429 from Real-Debrid")
+                }
+                if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                val body = resp.body?.string().orEmpty()
+                val root = json.parseToJsonElement(body).jsonObject
+                val details = root["details"]?.jsonObject ?: error("No details in RD mediaInfos")
+                val durationSec = root["duration"]?.jsonPrimitive?.content?.toDoubleOrNull()
+
+                val subs = mutableListOf<com.streamer.android.data.model.EmbeddedTrackInfo>()
+                val audios = mutableListOf<com.streamer.android.data.model.EmbeddedTrackInfo>()
+
+                details["subtitles"]?.jsonObject?.values?.forEach { elem ->
+                    val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@forEach
+                    val langRaw = obj["lang_iso"]?.jsonPrimitive?.content
+                        ?: obj["lang"]?.jsonPrimitive?.content
+                        ?: "und"
+                    val codec = obj["codec"]?.jsonPrimitive?.content.orEmpty().uppercase()
+                    val code = com.streamer.android.data.probe.MediaContainerHeaderParser.normalizeIsoCode(langRaw)
+                    val isAr = code == "ara"
+                    subs.add(
+                        com.streamer.android.data.model.EmbeddedTrackInfo(
+                            languageCode = code,
+                            languageNameAr = com.streamer.android.data.probe.MediaContainerHeaderParser.displayNameAr(code),
+                            languageNameEn = com.streamer.android.data.probe.MediaContainerHeaderParser.displayNameEn(code),
+                            codec = codec.take(8),
+                            isArabic = isAr,
+                            isLanguageExplicit = code != "und"
+                        )
+                    )
+                }
+
+                details["audio"]?.jsonObject?.values?.forEach { elem ->
+                    val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@forEach
+                    val langRaw = obj["lang_iso"]?.jsonPrimitive?.content
+                        ?: obj["lang"]?.jsonPrimitive?.content
+                        ?: "und"
+                    val codec = obj["codec"]?.jsonPrimitive?.content.orEmpty().uppercase()
+                    val code = com.streamer.android.data.probe.MediaContainerHeaderParser.normalizeIsoCode(langRaw)
+                    audios.add(
+                        com.streamer.android.data.model.EmbeddedTrackInfo(
+                            languageCode = code,
+                            languageNameAr = com.streamer.android.data.probe.MediaContainerHeaderParser.displayNameAr(code),
+                            languageNameEn = com.streamer.android.data.probe.MediaContainerHeaderParser.displayNameEn(code),
+                            codec = codec.take(8),
+                            isArabic = code == "ara",
+                            isLanguageExplicit = code != "und"
+                        )
+                    )
+                }
+
+                if (subs.isEmpty() && audios.isEmpty()) error("No tracks in RD mediaInfos")
+                com.streamer.android.data.model.EmbeddedMediaTracks(
+                    containerFormat = root["filename"]?.jsonPrimitive?.content
+                        ?.substringAfterLast('.', "MKV")?.uppercase()?.take(4) ?: "MKV",
+                    subtitleTracks = subs.sortedWith(compareByDescending<com.streamer.android.data.model.EmbeddedTrackInfo> { it.isArabic }),
+                    audioTracks = audios.distinctBy { "${it.languageCode}_${it.codec}" },
+                    isVerifiedFromHeader = true,
+                    durationSeconds = durationSec,
+                    detectionSource = "DEBRID_API"
+                )
+            }
+        }
+    }
 
     suspend fun verifyResolverKey(
         provider: ResolverProvider,

@@ -59,12 +59,13 @@ fun HomeScreen(
     viewModel: HomeViewModel,
     onMediaClick: (MediaItem) -> Unit,
     onResumeHistory: (WatchHistoryEntity) -> Unit,
+    onOpenPlayer: () -> Unit,
     onOpenAddons: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val strings = LocalAppStrings.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val watchHistory by viewModel.watchHistory.collectAsStateWithLifecycle()
+    val continueItems by viewModel.continueWatchingItems.collectAsStateWithLifecycle()
     val installedAddons by viewModel.installedAddons.collectAsStateWithLifecycle()
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
 
@@ -172,7 +173,7 @@ fun HomeScreen(
             }
         }
 
-        if (watchHistory.isNotEmpty()) {
+        if (continueItems.isNotEmpty()) {
             item {
                 Spacer(modifier = Modifier.height(22.dp))
                 SectionHeader(title = strings.continueWatching, subtitle = strings.continueWatchingSub)
@@ -180,10 +181,36 @@ fun HomeScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(watchHistory, key = { it.mediaKey }) { entry ->
+                    items(continueItems, key = { it.key }) { item ->
+                        val previewEntry = item.toWatchHistoryPreview()
                         ContinueWatchingCard(
-                            entry = entry,
-                            onClick = { onResumeHistory(entry) }
+                            entry = previewEntry,
+                            isOfflineDownload = item.isOfflineDownload,
+                            onClick = {
+                                val offlineDl = item.offlineDownload
+                                if (offlineDl != null) {
+                                    viewModel.prepareOfflineResume(offlineDl) {
+                                        onOpenPlayer()
+                                    }
+                                } else {
+                                    onResumeHistory(previewEntry)
+                                }
+                            },
+                            onOpenDetails = {
+                                onMediaClick(
+                                    MediaItem(
+                                        id = item.mediaId,
+                                        type = item.type,
+                                        title = item.title,
+                                        posterUrl = item.posterUrl,
+                                        backgroundUrl = null,
+                                        year = null,
+                                        rating = null,
+                                        description = null
+                                    )
+                                )
+                            },
+                            onRemove = { viewModel.removeFromContinueWatching(item) }
                         )
                     }
                 }

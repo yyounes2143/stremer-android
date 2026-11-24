@@ -15,11 +15,51 @@ val CairoFontFamily = FontFamily(
     Font(R.font.cairo, FontWeight.Bold)
 )
 
+val TajawalFontFamily = FontFamily(
+    Font(R.font.tajawal, FontWeight.Normal),
+    Font(R.font.tajawal, FontWeight.Medium),
+    Font(R.font.tajawal, FontWeight.Bold)
+)
+
+val AlmaraiFontFamily = FontFamily(
+    Font(R.font.almarai, FontWeight.Normal),
+    Font(R.font.almarai, FontWeight.Medium),
+    Font(R.font.almarai, FontWeight.Bold)
+)
+
+val NotoArabicFontFamily = FontFamily(
+    Font(R.font.noto_sans_arabic, FontWeight.Normal),
+    Font(R.font.noto_sans_arabic, FontWeight.Medium),
+    Font(R.font.noto_sans_arabic, FontWeight.Bold)
+)
+
+val AmiriFontFamily = FontFamily(
+    Font(R.font.amiri, FontWeight.Normal),
+    Font(R.font.amiri, FontWeight.Medium),
+    Font(R.font.amiri, FontWeight.Bold)
+)
+
 val OutfitFontFamily = FontFamily(
     Font(R.font.outfit, FontWeight.Normal),
     Font(R.font.outfit, FontWeight.SemiBold),
     Font(R.font.outfit, FontWeight.Bold)
 )
+
+fun subtitleFontFamilyForId(fontId: Int): FontFamily = when (fontId) {
+    1 -> TajawalFontFamily
+    2 -> AlmaraiFontFamily
+    3 -> NotoArabicFontFamily
+    4 -> AmiriFontFamily
+    else -> CairoFontFamily
+}
+
+fun subtitleFontLabelForId(fontId: Int, isArabic: Boolean): String = when (fontId) {
+    1 -> if (isArabic) "تجوّل (Tajawal)" else "Tajawal"
+    2 -> if (isArabic) "المراعي (Almarai)" else "Almarai"
+    3 -> if (isArabic) "نوتو عربي (Noto)" else "Noto Arabic"
+    4 -> if (isArabic) "أميري كلاسيك (Amiri)" else "Amiri Classic"
+    else -> if (isArabic) "القاهرة (Cairo)" else "Cairo"
+}
 
 val StreamerTypography = Typography(
     displaySmall = TextStyle(

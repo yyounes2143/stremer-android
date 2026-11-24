@@ -12,6 +12,16 @@ object DiscoverRoute
 object LibraryRoute
 
 @Serializable
+object DownloadsRoute
+
+@Serializable
+data class DownloadedSeriesRoute(
+    val mediaId: String,
+    val mediaTitle: String,
+    val posterUrl: String = ""
+)
+
+@Serializable
 object SettingsRoute
 
 @Serializable
@@ -23,6 +33,21 @@ data class MediaDetailRoute(
 )
 
 @Serializable
+data class StreamsRoute(
+    val mediaType: String,
+    val mediaId: String,
+    val targetId: String,
+    val mediaTitle: String,
+    val targetTitle: String,
+    val episodeId: String = "",
+    val season: Int = -1,
+    val episode: Int = -1,
+    val posterUrl: String = "",
+    val seasonPackMode: Boolean = false,
+    val seasonSampleEpisodeIds: String = ""
+)
+
+@Serializable
 object PlayerRoute
 
 @Serializable
@@ -30,3 +55,10 @@ object StremioAddonsRoute
 
 @Serializable
 object UniversalResolversRoute
+
+@Serializable
+data class PersonDetailRoute(
+    val name: String,
+    val role: String = "actor",
+    val photoUrl: String = ""
+)

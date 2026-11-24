@@ -11,6 +11,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 
 data class SubtitleCue(
     val startMs: Long,
@@ -21,25 +22,29 @@ data class SubtitleCue(
 class SubtitleParserEngine(
     private val okHttpClient: OkHttpClient
 ) {
-    suspend fun fetchAndParseUrl(url: String): Result<List<SubtitleCue>> = withContext(Dispatchers.IO) {
+    suspend fun fetchAndParseUrl(
+        url: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): Result<List<SubtitleCue>> = withContext(Dispatchers.IO) {
         runCatching {
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(url)
                 .header(
                     "User-Agent",
                     "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
                 )
                 .header("Accept", "*/*")
-                .get()
-                .build()
+            extraHeaders.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+            }
 
-            val rawBytes = okHttpClient.newCall(req).execute().use { resp ->
+            val rawBytes = okHttpClient.newCall(reqBuilder.get().build()).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code} downloading subtitle")
                 resp.body?.bytes() ?: error("Empty subtitle body")
             }
 
-            val unzipped = maybeDecompressGzip(rawBytes)
-            val decoded = decodeSmartArabicAware(unzipped)
+            val extracted = maybeExtractArchive(rawBytes)
+            val decoded = decodeSmartArabicAware(extracted)
             val cues = parseSubtitles(decoded)
             if (cues.isEmpty()) error("No readable subtitle cues found")
             cues
@@ -51,13 +56,64 @@ class SubtitleParserEngine(
             runCatching {
                 val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: error("Could not read subtitle file")
-                val unzipped = maybeDecompressGzip(rawBytes)
-                val decoded = decodeSmartArabicAware(unzipped)
+                val extracted = maybeExtractArchive(rawBytes)
+                val decoded = decodeSmartArabicAware(extracted)
                 val cues = parseSubtitles(decoded)
                 if (cues.isEmpty()) error("No readable subtitle cues in selected file")
                 cues
             }
         }
+
+    /**
+     * Downloads a subtitle (including .zip/.gz archives or Windows-1256 Arabic encoding)
+     * and returns normalized UTF-8 text ready to save as a standard `.srt` file beside the video.
+     */
+    suspend fun fetchSubtitleAsCleanUtf8Srt(
+        url: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val reqBuilder = Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+                )
+                .header("Accept", "*/*")
+            extraHeaders.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+            }
+            val rawBytes = okHttpClient.newCall(reqBuilder.get().build()).execute().use { resp ->
+                if (!resp.isSuccessful) error("HTTP ${resp.code} downloading subtitle")
+                resp.body?.bytes() ?: error("Empty subtitle body")
+            }
+            val extracted = maybeExtractArchive(rawBytes)
+            val decoded = decodeSmartArabicAware(extracted)
+            val cues = parseSubtitles(decoded)
+            if (cues.isEmpty()) error("No readable subtitle cues found")
+            val srtBuilder = StringBuilder(decoded.length + 256)
+            cues.forEachIndexed { idx, cue ->
+                srtBuilder.append(idx + 1).append("\r\n")
+                srtBuilder.append(formatSrtTimestamp(cue.startMs))
+                    .append(" --> ")
+                    .append(formatSrtTimestamp(cue.endMs))
+                    .append("\r\n")
+                srtBuilder.append(cue.text.trim()).append("\r\n\r\n")
+            }
+            // Prefix UTF-8 BOM so VLC/MX/Windows players always detect Arabic UTF-8 cleanly
+            byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+                srtBuilder.toString().toByteArray(Charsets.UTF_8)
+        }
+    }
+
+    private fun formatSrtTimestamp(ms: Long): String {
+        val safe = ms.coerceAtLeast(0L)
+        val hours = safe / 3_600_000L
+        val minutes = (safe % 3_600_000L) / 60_000L
+        val seconds = (safe % 60_000L) / 1_000L
+        val millis = safe % 1_000L
+        return String.format(java.util.Locale.US, "%02d:%02d:%02d,%03d", hours, minutes, seconds, millis)
+    }
 
     fun findActiveText(cues: List<SubtitleCue>, positionMs: Long, delayMs: Long): String {
         if (cues.isEmpty()) return ""
@@ -92,7 +148,38 @@ class SubtitleParserEngine(
         return active.joinToString("\n")
     }
 
-    private fun maybeDecompressGzip(bytes: ByteArray): ByteArray {
+    private fun maybeExtractArchive(bytes: ByteArray): ByteArray {
+        // 1) ZIP archive (PK\x03\x04 — used by SubSource API downloads)
+        if (bytes.size >= 4 &&
+            bytes[0] == 0x50.toByte() &&
+            bytes[1] == 0x4B.toByte() &&
+            bytes[2] == 0x03.toByte() &&
+            bytes[3] == 0x04.toByte()
+        ) {
+            val fromZip = runCatching {
+                var fallbackBytes: ByteArray? = null
+                ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (!entry.isDirectory) {
+                            val name = entry.name.lowercase()
+                            val content = zis.readBytes()
+                            if (name.endsWith(".srt") || name.endsWith(".vtt") || name.endsWith(".ass") || name.endsWith(".ssa")) {
+                                return@runCatching content
+                            }
+                            if (fallbackBytes == null && content.isNotEmpty()) {
+                                fallbackBytes = content
+                            }
+                        }
+                        entry = zis.nextEntry
+                    }
+                }
+                fallbackBytes
+            }.getOrNull()
+            if (fromZip != null && fromZip.isNotEmpty()) return fromZip
+        }
+
+        // 2) GZIP stream
         if (bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()) {
             return runCatching {
                 GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }

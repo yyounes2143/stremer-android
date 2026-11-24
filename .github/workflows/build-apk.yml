@@ -45,30 +45,31 @@ jobs:
       - name: Prepare Release APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/Streamer-v2.0.0-signed.apk
-          ls -lh dist/Streamer-v2.0.0-signed.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/Streamer-v2.7.0-signed.apk
+          ls -lh dist/Streamer-v2.7.0-signed.apk
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Streamer Android v2.0.0 (Full Signed APK)
+          name: Streamer Android v2.7.0 (REX MPV Engine • Full Signed APK)
           body: |
-            ## Streamer Android — Full Universal Signed APK (v2.0.0)
-            - محرك تورنت P2P مدمج (`libtorrent4j`) لجميع المعماريات (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`)
-            - إضافات Stremio الجاهزة: Torrentio, Comet, MediaFusion, OpenSubtitles v3, SubDL, Cinemeta, TMDB
-            - بحث وفلاتر فورية في الروابط (`HEVC`, `H.264`, `SDR`, `HDR/DV`, `4K`, `1080p`)
-            - مشغل سينمائي أفقي تلقائي مع استوديو الترجمة الكامل (توقيت، ارتفاع، حجم، ألوان)
+            ## Streamer Android — Full Universal Signed APK (v2.7.0)
+            - دمج محرك **libmpv + libass** الأصلي (نفس محرك REX-Player و mpvKt) كمحرك افتراضي داخل التطبيق!
+            - عرض مثالي للترجمات المدمجة (ASS/SSA/PGS/VobSub/SRT) مع خطوط الأنمي والمؤثرات وتشكيل العربية عبر HarfBuzz + FriBidi
+            - تبديل لحظي فوري لأوضاع فك الترميز (+HW / HW / SW / AutoCopy) بدون إعادة تحميل الفيديو مع دعم 10-bit HEVC و AV1 و DTS و TrueHD
+            - تشغيل ملفات التنزيلات عبر تقنية `fdclose://` الأصلية مع الفصول (Chapters) واستوديو الترجمة والسحب الأفقي للتقديم
+            - إمكانية التبديل في أي وقت بين محرك REX MPV ومحرك ExoPlayer (المُصلَح بالكامل) من إعدادات المشغل (⋮)
 
-            حمّل ملف `Streamer-v2.0.0-signed.apk` أدناه وثبّته مباشرةً على هاتفك.
+            حمّل ملف `Streamer-v2.7.0-signed.apk` أدناه وثبّته مباشرةً على هاتفك.
           draft: false
           prerelease: false
           make_latest: true
           files: |
-            dist/Streamer-v2.0.0-signed.apk
+            dist/Streamer-v2.7.0-signed.apk
 
       - name: Upload APK Artifact (Backup)
         uses: actions/upload-artifact@v4
         with:
-          name: Streamer-v2.0.0-signed-apk
-          path: dist/Streamer-v2.0.0-signed.apk
+          name: Streamer-v2.7.0-signed-apk
+          path: dist/Streamer-v2.7.0-signed.apk

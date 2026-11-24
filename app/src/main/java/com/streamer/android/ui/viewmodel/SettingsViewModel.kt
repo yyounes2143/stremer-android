@@ -1,8 +1,10 @@
 package com.streamer.android.ui.viewmodel
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.streamer.android.data.download.StorageAccessStatus
 import com.streamer.android.data.local.InstalledAddonEntity
 import com.streamer.android.data.local.UserPreferences
 import com.streamer.android.data.model.ResolverProvider
@@ -36,6 +38,12 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
 
     private val _traktMessage = MutableStateFlow<String?>(null)
     val traktMessage: StateFlow<String?> = _traktMessage.asStateFlow()
+
+    private val _subsourceMessage = MutableStateFlow<String?>(null)
+    val subsourceMessage: StateFlow<String?> = _subsourceMessage.asStateFlow()
+
+    private val _isVerifyingSubsource = MutableStateFlow(false)
+    val isVerifyingSubsource: StateFlow<Boolean> = _isVerifyingSubsource.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -119,6 +127,59 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
         viewModelScope.launch { repository.setAutoPlayNext(autoPlay) }
     }
 
+    fun setContinueWatchingAutoAdvance(autoAdvance: Boolean) {
+        viewModelScope.launch { repository.setContinueWatchingAutoAdvance(autoAdvance) }
+    }
+
+    fun setSeasonZeroMode(mode: String) {
+        viewModelScope.launch { repository.setSeasonZeroMode(mode) }
+    }
+
+    fun setHttpDownloadSegments(count: Int) {
+        viewModelScope.launch { repository.setHttpDownloadSegments(count.coerceIn(2, 16)) }
+    }
+
+    fun setMaxConcurrentDownloads(count: Int) {
+        viewModelScope.launch { repository.setMaxConcurrentDownloads(count.coerceIn(1, 6)) }
+    }
+
+    fun setTurboNetworkMode(mode: String) {
+        viewModelScope.launch { repository.setTurboNetworkMode(mode) }
+    }
+
+    fun setWarmDhtOnStartup(enabled: Boolean) {
+        viewModelScope.launch { repository.setWarmDhtOnStartup(enabled) }
+    }
+
+    fun setAutoSmartInspectTopLinks(enabled: Boolean) {
+        viewModelScope.launch { repository.setAutoSmartInspectTopLinks(enabled) }
+    }
+
+    fun onCustomDownloadFolderSelected(treeUri: Uri) {
+        viewModelScope.launch {
+            val label = repository.downloadStorageManager.extractDisplayNameFromTreeUri(treeUri)
+            repository.confirmCustomDownloadFolderAndResumePending(treeUri.toString(), label)
+        }
+    }
+
+    fun resetDownloadFolderToDefault() {
+        viewModelScope.launch {
+            repository.confirmDefaultDownloadFolderAndResumePending()
+        }
+    }
+
+    fun getFriendlyFolderLabel(prefs: UserPreferences): String =
+        repository.downloadStorageManager.getFriendlyFolderLabel(
+            prefs.customDownloadTreeUri,
+            prefs.customDownloadDisplayName
+        )
+
+    fun checkStorageStatus(prefs: UserPreferences): StorageAccessStatus =
+        repository.downloadStorageManager.checkStorageWriteAccess(
+            prefs.customDownloadTreeUri,
+            prefs.downloadStorageConfirmed
+        )
+
     fun saveTrakt(username: String, clientId: String, accessToken: String) {
         viewModelScope.launch {
             _traktMessage.value = null
@@ -133,10 +194,30 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
         }
     }
 
+    fun saveSubsourceApiKey(apiKey: String) {
+        viewModelScope.launch {
+            _isVerifyingSubsource.value = true
+            _subsourceMessage.value = null
+            repository.saveAndVerifySubsourceApiKey(apiKey).fold(
+                onSuccess = { msg -> _subsourceMessage.value = msg },
+                onFailure = { err -> _subsourceMessage.value = err.message ?: "تعذر التحقق من مفتاح SubSource" }
+            )
+            _isVerifyingSubsource.value = false
+        }
+    }
+
+    fun clearSubsourceApiKey() {
+        viewModelScope.launch {
+            repository.clearSubsourceApiKey()
+            _subsourceMessage.value = "تم مسح مفتاح SubSource API"
+        }
+    }
+
     fun clearMessages() {
         _addonMessage.value = null
         _resolverMessage.value = null
         _traktMessage.value = null
+        _subsourceMessage.value = null
     }
 
     class Factory(private val repository: StreamerRepository) : ViewModelProvider.Factory {

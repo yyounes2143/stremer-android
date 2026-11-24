@@ -1,12 +1,17 @@
 package com.streamer.android
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,13 +20,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmarks
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Bookmarks
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -32,6 +41,7 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.core.content.ContextCompat
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
@@ -39,6 +49,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -61,30 +75,43 @@ import com.streamer.android.ui.i18n.ArabicStrings
 import com.streamer.android.ui.i18n.EnglishStrings
 import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.navigation.DiscoverRoute
+import com.streamer.android.ui.navigation.DownloadedSeriesRoute
+import com.streamer.android.ui.navigation.DownloadsRoute
 import com.streamer.android.ui.navigation.HomeRoute
 import com.streamer.android.ui.navigation.LibraryRoute
 import com.streamer.android.ui.navigation.MediaDetailRoute
+import com.streamer.android.ui.navigation.PersonDetailRoute
 import com.streamer.android.ui.navigation.PlayerRoute
 import com.streamer.android.ui.navigation.SettingsRoute
+import com.streamer.android.ui.navigation.StreamsRoute
 import com.streamer.android.ui.navigation.StremioAddonsRoute
 import com.streamer.android.ui.navigation.UniversalResolversRoute
 import com.streamer.android.ui.screens.DiscoverScreen
+import com.streamer.android.ui.screens.DownloadedSeriesScreen
+import com.streamer.android.ui.screens.DownloadsScreen
 import com.streamer.android.ui.screens.HomeScreen
 import com.streamer.android.ui.screens.LibraryScreen
 import com.streamer.android.ui.screens.MediaDetailScreen
+import com.streamer.android.ui.screens.PersonDetailScreen
 import com.streamer.android.ui.screens.PlayerScreen
 import com.streamer.android.ui.screens.SettingsScreen
+import com.streamer.android.ui.screens.StreamsScreen
 import com.streamer.android.ui.screens.StremioAddonsScreen
 import com.streamer.android.ui.screens.UniversalResolversScreen
 import com.streamer.android.ui.theme.GlassBorder
 import com.streamer.android.ui.theme.StreamerTheme
+import com.streamer.android.ui.components.StoragePermissionSetupDialog
 import com.streamer.android.ui.viewmodel.DiscoverViewModel
+import com.streamer.android.ui.viewmodel.DownloadsViewModel
 import com.streamer.android.ui.viewmodel.HomeViewModel
 import com.streamer.android.ui.viewmodel.LibraryViewModel
 import com.streamer.android.ui.viewmodel.MediaDetailViewModel
+import com.streamer.android.ui.viewmodel.PersonDetailViewModel
 import com.streamer.android.ui.viewmodel.SettingsViewModel
+import com.streamer.android.ui.viewmodel.StreamsViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val pendingAddonLink = MutableStateFlow<String?>(null)
@@ -186,10 +213,69 @@ private fun StreamerRootApp(
         }
     }
 
+    val downloadTelemetry by repository.downloadTelemetryFlow.collectAsStateWithLifecycle()
+    val activeDownloadBadgeCount = downloadTelemetry.activeCount + downloadTelemetry.queuedCount
+    val downloadsVm: DownloadsViewModel = viewModel(factory = DownloadsViewModel.factory(repository))
+    val coroutineScope = rememberCoroutineScope()
+
+    val storagePromptState by repository.storagePromptState.collectAsStateWithLifecycle()
+    val currentPrefs by repository.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
+
+    // Check download folder write permission on fresh launch / update
+    LaunchedEffect(Unit) {
+        repository.checkStorageOnAppLaunch()
+    }
+
+    val storageFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            val label = repository.downloadStorageManager.extractDisplayNameFromTreeUri(treeUri)
+            coroutineScope.launch {
+                repository.confirmCustomDownloadFolderAndResumePending(treeUri.toString(), label)
+                Toast.makeText(
+                    context,
+                    if (strings.isArabic) "تم اعتماد مجلد الحفظ ومنح الصلاحية: $label" else "Save folder confirmed: $label",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    // Request POST_NOTIFICATIONS on Android 13+ when entering Downloads tab or starting a download
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* handled gracefully whether granted or denied */ }
+
+    val isOnDownloadsRoute = currentDest?.hasRoute<DownloadsRoute>() == true
+    var askedNotifOnceOnDownloads by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(activeDownloadBadgeCount > 0, isOnDownloadsRoute) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val shouldPrompt = activeDownloadBadgeCount > 0 || (isOnDownloadsRoute && !askedNotifOnceOnDownloads)
+            if (shouldPrompt) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    if (isOnDownloadsRoute) askedNotifOnceOnDownloads = true
+                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+        }
+    }
+
+    val downloadsTabLabel = if (strings.isArabic) "التنزيلات" else "Downloads"
     val topLevelItems = listOf(
         TopLevelNavItem(strings.navHome, Icons.Filled.Home, Icons.Outlined.Home, HomeRoute, "nav_home"),
         TopLevelNavItem(strings.navDiscover, Icons.Filled.Search, Icons.Outlined.Search, DiscoverRoute, "nav_discover"),
         TopLevelNavItem(strings.navLibrary, Icons.Filled.Bookmarks, Icons.Outlined.Bookmarks, LibraryRoute, "nav_library"),
+        TopLevelNavItem(downloadsTabLabel, Icons.Filled.Download, Icons.Outlined.Download, DownloadsRoute, "nav_downloads"),
         TopLevelNavItem(strings.navSettings, Icons.Filled.Settings, Icons.Outlined.Settings, SettingsRoute, "nav_settings")
     )
 
@@ -197,6 +283,7 @@ private fun StreamerRootApp(
         dest.hasRoute<HomeRoute>() ||
             dest.hasRoute<DiscoverRoute>() ||
             dest.hasRoute<LibraryRoute>() ||
+            dest.hasRoute<DownloadsRoute>() ||
             dest.hasRoute<SettingsRoute>()
     } ?: true
 
@@ -238,6 +325,7 @@ private fun StreamerRootApp(
                                 HomeRoute -> currentDest?.hasRoute<HomeRoute>() == true
                                 DiscoverRoute -> currentDest?.hasRoute<DiscoverRoute>() == true
                                 LibraryRoute -> currentDest?.hasRoute<LibraryRoute>() == true
+                                DownloadsRoute -> currentDest?.hasRoute<DownloadsRoute>() == true
                                 SettingsRoute -> currentDest?.hasRoute<SettingsRoute>() == true
                                 else -> false
                             }
@@ -245,12 +333,27 @@ private fun StreamerRootApp(
                                 selected = selected,
                                 onClick = { navigateToTopLevel(item.route) },
                                 icon = {
-                                    Icon(
-                                        imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                        contentDescription = item.label
-                                    )
+                                    if (item.route == DownloadsRoute && activeDownloadBadgeCount > 0) {
+                                        BadgedBox(
+                                            badge = {
+                                                Badge {
+                                                    Text("$activeDownloadBadgeCount")
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                                contentDescription = item.label
+                                            )
+                                        }
+                                    } else {
+                                        Icon(
+                                            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                            contentDescription = item.label
+                                        )
+                                    }
                                 },
-                                label = { Text(item.label) },
+                                label = { Text(item.label, maxLines = 1) },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = MaterialTheme.colorScheme.primary,
                                     selectedTextColor = MaterialTheme.colorScheme.primary,
@@ -281,6 +384,7 @@ private fun StreamerRootApp(
                             HomeRoute -> currentDest?.hasRoute<HomeRoute>() == true
                             DiscoverRoute -> currentDest?.hasRoute<DiscoverRoute>() == true
                             LibraryRoute -> currentDest?.hasRoute<LibraryRoute>() == true
+                            DownloadsRoute -> currentDest?.hasRoute<DownloadsRoute>() == true
                             SettingsRoute -> currentDest?.hasRoute<SettingsRoute>() == true
                             else -> false
                         }
@@ -288,10 +392,19 @@ private fun StreamerRootApp(
                             selected = selected,
                             onClick = { navigateToTopLevel(item.route) },
                             icon = {
-                                Icon(
-                                    imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                                    contentDescription = item.label
-                                )
+                                if (item.route == DownloadsRoute && activeDownloadBadgeCount > 0) {
+                                    BadgedBox(badge = { Badge { Text("$activeDownloadBadgeCount") } }) {
+                                        Icon(
+                                            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                            contentDescription = item.label
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+                                        contentDescription = item.label
+                                    )
+                                }
                             },
                             label = { Text(item.label) },
                             modifier = Modifier.testTag(item.testTag)
@@ -332,6 +445,7 @@ private fun StreamerRootApp(
                                 )
                                 navController.navigate(PlayerRoute)
                             },
+                            onOpenPlayer = { navController.navigate(PlayerRoute) },
                             onOpenAddons = { navController.navigate(StremioAddonsRoute) }
                         )
                     }
@@ -370,6 +484,53 @@ private fun StreamerRootApp(
                                     )
                                 )
                                 navController.navigate(PlayerRoute)
+                            },
+                            onPersonClick = { person ->
+                                navController.navigate(
+                                    PersonDetailRoute(
+                                        name = person.name,
+                                        role = person.role,
+                                        photoUrl = person.photoUrl.orEmpty()
+                                    )
+                                )
+                            }
+                        )
+                    }
+
+                    composable<DownloadsRoute> {
+                        DownloadsScreen(
+                            viewModel = downloadsVm,
+                            onOpenSeries = { mediaId, mediaTitle, posterUrl ->
+                                navController.navigate(
+                                    DownloadedSeriesRoute(
+                                        mediaId = mediaId,
+                                        mediaTitle = mediaTitle,
+                                        posterUrl = posterUrl
+                                    )
+                                )
+                            },
+                            onOpenPlayer = { navController.navigate(PlayerRoute) }
+                        )
+                    }
+
+                    composable<DownloadedSeriesRoute> { entry ->
+                        val route = entry.toRoute<DownloadedSeriesRoute>()
+                        DownloadedSeriesScreen(
+                            mediaId = route.mediaId,
+                            mediaTitle = route.mediaTitle,
+                            posterUrl = route.posterUrl,
+                            viewModel = downloadsVm,
+                            onBack = { navController.popBackStack() },
+                            onOpenPlayer = { navController.navigate(PlayerRoute) },
+                            onOpenSeriesDetails = {
+                                navController.navigate(
+                                    MediaDetailRoute(
+                                        type = "series",
+                                        id = route.mediaId,
+                                        title = route.mediaTitle,
+                                        posterUrl = route.posterUrl
+                                    )
+                                )
                             }
                         )
                     }
@@ -397,7 +558,65 @@ private fun StreamerRootApp(
                         MediaDetailScreen(
                             viewModel = vm,
                             onBack = { navController.popBackStack() },
-                            onPlayStream = { session ->
+                            onOpenStreams = { streamsRoute ->
+                                navController.navigate(streamsRoute)
+                            },
+                            onMediaClick = openMediaDetail,
+                            onPersonClick = { person ->
+                                navController.navigate(
+                                    PersonDetailRoute(
+                                        name = person.name,
+                                        role = person.role,
+                                        photoUrl = person.photoUrl.orEmpty()
+                                    )
+                                )
+                            }
+                        )
+                    }
+
+                    composable<PersonDetailRoute> { entry ->
+                        val route = entry.toRoute<PersonDetailRoute>()
+                        val vm: PersonDetailViewModel = viewModel(
+                            factory = PersonDetailViewModel.Factory(
+                                repository = repository,
+                                personName = route.name,
+                                roleHint = route.role,
+                                initialPhotoUrl = route.photoUrl
+                            )
+                        )
+                        PersonDetailScreen(
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() },
+                            onMediaClick = openMediaDetail
+                        )
+                    }
+
+                    composable<StreamsRoute> { entry ->
+                        val route = entry.toRoute<StreamsRoute>()
+                        val sampleIds = route.seasonSampleEpisodeIds
+                            .split("|")
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                        val vm: StreamsViewModel = viewModel(
+                            factory = StreamsViewModel.Factory(
+                                repository = repository,
+                                mediaType = route.mediaType,
+                                mediaId = route.mediaId,
+                                targetId = route.targetId,
+                                mediaTitle = route.mediaTitle,
+                                targetTitle = route.targetTitle,
+                                episodeId = route.episodeId,
+                                season = route.season.takeIf { it > 0 },
+                                episode = route.episode.takeIf { it > 0 },
+                                posterUrl = route.posterUrl,
+                                seasonPackMode = route.seasonPackMode,
+                                seasonSampleEpisodeIds = sampleIds
+                            )
+                        )
+                        StreamsScreen(
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() },
+                            onPlaySession = { session ->
                                 repository.startPlaybackSession(session)
                                 navController.navigate(PlayerRoute)
                             },
@@ -435,5 +654,34 @@ private fun StreamerRootApp(
                 }
             }
         }
+    }
+
+    if (storagePromptState.isVisible) {
+        val currentFolderLabel = repository.downloadStorageManager.getFriendlyFolderLabel(
+            currentPrefs.customDownloadTreeUri,
+            currentPrefs.customDownloadDisplayName
+        )
+        StoragePermissionSetupDialog(
+            status = storagePromptState.status,
+            isTriggeredByDownload = storagePromptState.isTriggeredByDownload,
+            pendingDownloadCount = storagePromptState.pendingDownloadCount,
+            currentFolderLabel = currentFolderLabel,
+            onPickCustomFolder = { storageFolderPickerLauncher.launch(null) },
+            onUseDefaultDownloads = {
+                coroutineScope.launch {
+                    repository.confirmDefaultDownloadFolderAndResumePending()
+                    Toast.makeText(
+                        context,
+                        if (strings.isArabic) {
+                            "تم اعتماد مجلد Downloads/Streamer الافتراضي بنجاح"
+                        } else {
+                            "Default Downloads/Streamer folder confirmed"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onDismiss = { repository.dismissStoragePrompt() }
+        )
     }
 }
