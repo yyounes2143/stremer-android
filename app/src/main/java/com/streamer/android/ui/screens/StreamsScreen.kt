@@ -1,6 +1,12 @@
 package com.streamer.android.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -40,7 +47,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
-import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,6 +70,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,10 +82,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.streamer.android.data.model.EmbeddedMediaTracks
 import com.streamer.android.data.model.PlaybackSession
 import com.streamer.android.data.model.ResolvedStream
 import com.streamer.android.data.model.StreamSpeedProbeResult
+import com.streamer.android.data.model.StreamSpeedTier
+import com.streamer.android.data.torrent.TorrentEngineMode
 import com.streamer.android.ui.components.BadgePill
 import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.theme.CyanAccent
@@ -92,9 +101,11 @@ import com.streamer.android.ui.viewmodel.StreamsViewModel
 import kotlinx.coroutines.delay
 
 /**
- * Independent full-screen Streams Page that lives on the Navigation Backstack.
- * Supports BOTH normal Episode/Movie Streams Mode AND dedicated Full Season Packs Mode,
- * plus one-tap Batch Speed & Connectivity Testing and real MKV/MP4 Embedded Subtitle Inspection.
+ * Spacious v4.0.0 Streams Screen:
+ * - Everything lives in ONE scrollable LazyColumn so stream cards start immediately at the top!
+ * - Search & Filters panel is collapsible (collapsed by default) via the TopAppBar Tune button.
+ * - Speed Check ("فحص الأسرع ⚡") is strictly MANUAL via the TopAppBar button — never runs automatically.
+ * - Embedded subtitle inspection UI has been completely removed for a clean, fast Stremio-style list.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -125,17 +136,15 @@ fun StreamsScreen(
     val selectedRange by viewModel.selectedRange.collectAsStateWithLifecycle()
     val onlyDebrid by viewModel.onlyDebrid.collectAsStateWithLifecycle()
     val onlySeasonPacks by viewModel.onlySeasonPacks.collectAsStateWithLifecycle()
-    val onlyArabicEmbedded by viewModel.onlyArabicEmbedded.collectAsStateWithLifecycle()
     val selectedAddon by viewModel.selectedAddon.collectAsStateWithLifecycle()
     val sortMode by viewModel.sortMode.collectAsStateWithLifecycle()
 
     val speedResults by viewModel.speedResults.collectAsStateWithLifecycle()
     val speedTestProgress by viewModel.speedTestProgress.collectAsStateWithLifecycle()
-    val embeddedTracksMap by viewModel.embeddedTracksMap.collectAsStateWithLifecycle()
-    val inspectingTrackIds by viewModel.inspectingTrackIds.collectAsStateWithLifecycle()
-    val trackInspectErrors by viewModel.trackInspectErrors.collectAsStateWithLifecycle()
+    val torrServerStatus by viewModel.torrServerStatus.collectAsStateWithLifecycle()
 
-    var activeTracksDialogStream by remember { mutableStateOf<ResolvedStream?>(null) }
+    // Collapsed by default so stream cards immediately fill the viewport!
+    var showFiltersPanel by rememberSaveable { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
 
@@ -154,13 +163,6 @@ fun StreamsScreen(
         streams.count { it.isSeasonPack || it.isVerifiedSeasonPack }
     }
 
-    val arabicEmbeddedCount = remember(streams, embeddedTracksMap) {
-        streams.count { st ->
-            embeddedTracksMap[st.id]?.hasFullArabicSubtitle == true ||
-                st.hintedSubtitleLangs.any { it.contains("العربية") || it.equals("Arabic", true) }
-        }
-    }
-
     val filteredStreams by remember(
         streams,
         searchQuery,
@@ -169,24 +171,15 @@ fun StreamsScreen(
         selectedRange,
         onlyDebrid,
         onlySeasonPacks,
-        onlyArabicEmbedded,
         selectedAddon,
         sortMode,
-        speedResults,
-        embeddedTracksMap
+        speedResults
     ) {
         derivedStateOf {
             val tokens = searchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
             val filtered = streams.filter { stream ->
-                val verifiedTracks = embeddedTracksMap[stream.id]
-                val extraSubSearch = verifiedTracks?.let { tracks ->
-                    tracks.subtitleTracks.joinToString(" ") {
-                        "${it.languageCode} ${it.languageNameAr} ${it.languageNameEn}"
-                    }.lowercase()
-                }.orEmpty()
-
                 val matchesSearch = tokens.isEmpty() || tokens.all { token ->
-                    stream.searchableText.contains(token) || extraSubSearch.contains(token)
+                    stream.searchableText.contains(token)
                 }
                 val matchesQuality = selectedQuality == null ||
                     stream.qualityBadge.equals(selectedQuality, ignoreCase = true)
@@ -200,20 +193,16 @@ fun StreamsScreen(
                 }
                 val matchesDebrid = !onlyDebrid || stream.isDebridCached
                 val matchesPack = !onlySeasonPacks || stream.isSeasonPack || stream.isVerifiedSeasonPack
-                val matchesArabic = !onlyArabicEmbedded ||
-                    verifiedTracks?.hasFullArabicSubtitle == true ||
-                    stream.hintedSubtitleLangs.any { it.contains("العربية") || it.equals("Arabic", true) }
                 val matchesAddon = selectedAddon == null || stream.addonName == selectedAddon
 
                 matchesSearch && matchesQuality && matchesCodec && matchesRange &&
-                    matchesDebrid && matchesPack && matchesArabic && matchesAddon
+                    matchesDebrid && matchesPack && matchesAddon
             }
 
             when (sortMode) {
                 StreamsSortMode.FASTEST -> filtered.sortedWith(
                     compareByDescending<ResolvedStream> { speedResults[it.id] != null }
                         .thenByDescending { speedResults[it.id]?.topsisScore ?: -1.0 }
-                        .thenByDescending { speedResults[it.id]?.isWarmReady == true }
                         .thenByDescending { it.isDebridCached }
                         .thenByDescending { it.seeders }
                         .thenByDescending { streamsQualityRank(it.qualityBadge) }
@@ -242,8 +231,25 @@ fun StreamsScreen(
         selectedRange != null ||
         onlyDebrid ||
         onlySeasonPacks ||
-        onlyArabicEmbedded ||
         selectedAddon != null
+
+    val fastestWinner = remember(streams, speedResults) {
+        if (speedResults.isEmpty()) return@remember null
+        streams
+            .mapNotNull { st ->
+                val res = speedResults[st.id] ?: return@mapNotNull null
+                if (res.tier == StreamSpeedTier.DEAD) return@mapNotNull null
+                st to res
+            }
+            .maxWithOrNull(
+                compareBy<Pair<ResolvedStream, StreamSpeedProbeResult>> { it.second.topsisScore }
+                    .thenBy { it.first.isDebridCached }
+                    .thenBy { it.first.seeders }
+            )
+    }
+
+    val torrServeWillBeUsed = torrServerStatus.isAvailable &&
+        TorrentEngineMode.fromKey(preferences.torrentEngineMode) != TorrentEngineMode.BUILTIN_ONLY
 
     val playStreamAction: (ResolvedStream) -> Unit = { stream ->
         viewModel.recordPlayedStream(stream)
@@ -276,14 +282,14 @@ fun StreamsScreen(
                         Text(
                             text = if (viewModel.seasonPackMode) {
                                 if (isAr) {
-                                    "${viewModel.mediaTitle} • ${streams.size} حزمة متاحة"
+                                    "${viewModel.mediaTitle} • ${streams.size} حزمة"
                                 } else {
                                     "${viewModel.mediaTitle} • ${streams.size} packs"
                                 }
                             } else if (isAr) {
-                                "${streams.size} مصدر متاح • ${subtitles.size} ترجمة"
+                                "${streams.size} رابط • ${subtitles.size} ترجمة"
                             } else {
-                                "${streams.size} streams • ${subtitles.size} subtitles"
+                                "${streams.size} streams • ${subtitles.size} subs"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -307,31 +313,87 @@ fun StreamsScreen(
                     }
                 },
                 actions = {
-                    if (subtitles.isNotEmpty() && !viewModel.seasonPackMode) {
+                    // 1) Strictly MANUAL "فحص الأسرع ⚡" button
+                    if (streams.isNotEmpty()) {
                         Surface(
-                            color = EmeraldContainer,
+                            color = if (speedTestProgress.isRunning) {
+                                CyanAccent.copy(alpha = 0.18f)
+                            } else {
+                                EmeraldContainer
+                            },
                             shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.padding(end = 4.dp)
+                            border = BorderStroke(
+                                1.dp,
+                                if (speedTestProgress.isRunning) CyanAccent else EmeraldVerified.copy(alpha = 0.65f)
+                            ),
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    if (speedTestProgress.isRunning) {
+                                        viewModel.cancelBatchSpeedTest()
+                                    } else {
+                                        viewModel.startBatchSpeedTest(filteredStreams.ifEmpty { streams })
+                                    }
+                                }
+                                .testTag("start_speed_test_button")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Subtitles,
-                                    contentDescription = null,
-                                    tint = EmeraldVerified,
-                                    modifier = Modifier.size(13.dp)
-                                )
+                                if (speedTestProgress.isRunning) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(13.dp),
+                                        strokeWidth = 2.dp,
+                                        color = CyanAccent
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Bolt,
+                                        contentDescription = null,
+                                        tint = EmeraldVerified,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
                                 Text(
-                                    text = "${subtitles.size}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = EmeraldVerified
+                                    text = if (speedTestProgress.isRunning) {
+                                        if (isAr) "إيقاف" else "Stop"
+                                    } else {
+                                        if (isAr) "الأسرع" else "Speed"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (speedTestProgress.isRunning) CyanAccent else EmeraldVerified
                                 )
                             }
                         }
                     }
+
+                    // 2) Collapsible Search & Filters Toggle Button (with active dot badge)
+                    IconButton(
+                        onClick = { showFiltersPanel = !showFiltersPanel },
+                        modifier = Modifier.testTag("toggle_filters_button")
+                    ) {
+                        Box {
+                            Icon(
+                                imageVector = Icons.Filled.Tune,
+                                contentDescription = if (isAr) "بحث وفلترة" else "Search & Filter",
+                                tint = if (showFiltersPanel || hasActiveFilters) CyanAccent else MaterialTheme.colorScheme.onSurface
+                            )
+                            if (hasActiveFilters) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(EmeraldVerified)
+                                        .align(Alignment.TopEnd)
+                                )
+                            }
+                        }
+                    }
+
+                    // 3) Refresh Button
                     IconButton(
                         onClick = { viewModel.loadStreams() },
                         modifier = Modifier.testTag("streams_refresh_button")
@@ -350,306 +412,217 @@ fun StreamsScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
         ) {
-            // Toast-like inline status banner
-            statusBanner?.let { banner ->
-                Spacer(modifier = Modifier.height(6.dp))
+            // Collapsible Search, Filter & Sort Panel (hidden by default so stream cards fill the screen!)
+            AnimatedVisibility(
+                visible = showFiltersPanel,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
                 Surface(
-                    color = EmeraldContainer,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, EmeraldVerified.copy(alpha = 0.5f)),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(0.8.dp, GlassBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = banner,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = EmeraldVerified,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Full Season Packs Mode Hero Banner
-            if (viewModel.seasonPackMode && viewModel.season != null) {
-                SeasonPackModeHeroBanner(
-                    seasonNumber = viewModel.season,
-                    packCount = streams.size,
-                    isAr = isAr
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            // ONE-TAP BATCH SPEED & SWARM HEALTH TESTER (works in BOTH Episode & Full Season Pack modes!)
-            if (streams.isNotEmpty()) {
-                BatchSpeedTestBar(
-                    progress = speedTestProgress,
-                    streamCount = filteredStreams.size.coerceAtLeast(streams.size),
-                    probedCount = speedResults.size,
-                    isAr = isAr,
-                    onStartTest = {
-                        val targets = if (filteredStreams.isNotEmpty()) filteredStreams else streams
-                        viewModel.startBatchSpeedTest(targets)
-                    },
-                    onCancelTest = { viewModel.cancelBatchSpeedTest() }
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            // PINNED "SAME PREFERRED SOURCE" SMART BANNER (for Series / Anime in episode mode)
-            val match = preferredMatch
-            if (match != null && !viewModel.seasonPackMode) {
-                val (prefStream, reason) = match
-                PreferredSourceHeroCard(
-                    stream = prefStream,
-                    matchReason = reason,
-                    isAr = isAr,
-                    onPlayNow = { playStreamAction(prefStream) },
-                    onDownload = { viewModel.enqueueStreamDownload(prefStream) },
-                    onInspectPack = if (!prefStream.infoHash.isNullOrBlank()) {
-                        { viewModel.inspectPack(prefStream) }
-                    } else null,
-                    onClearPin = { viewModel.clearPreferredSource() }
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-
-            // LIVE STREAM SEARCH BAR
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = viewModel::setSearchQuery,
-                placeholder = {
-                    Text(
-                        text = if (isAr) {
-                            "ابحث في الروابط... HEVC، 1080p، عربي، حزمة..."
-                        } else {
-                            "Search streams... HEVC, 1080p, Arabic, Pack..."
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { viewModel.setSearchQuery("") }) {
-                            Icon(Icons.Filled.Clear, contentDescription = null)
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("streams_search_input")
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            // QUICK FILTER CHIPS ROW (Arabic Embedded + Full Packs + Qualities)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                item {
-                    FilterChip(
-                        selected = onlyArabicEmbedded,
-                        onClick = { viewModel.toggleOnlyArabicEmbedded() },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.Subtitles,
-                                contentDescription = null,
-                                tint = if (onlyArabicEmbedded) EmeraldVerified else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = if (isAr) {
-                                    if (arabicEmbeddedCount > 0) "عربي مدمج ($arabicEmbeddedCount)" else "عربي مدمج"
-                                } else {
-                                    if (arabicEmbeddedCount > 0) "Arabic Subs ($arabicEmbeddedCount)" else "Arabic Subs"
-                                }
-                            )
-                        },
-                        modifier = Modifier.testTag("filter_chip_arabic_embedded")
-                    )
-                }
-                if (viewModel.mediaType == "series" && !viewModel.seasonPackMode) {
-                    item {
-                        FilterChip(
-                            selected = onlySeasonPacks,
-                            onClick = { viewModel.toggleOnlySeasonPacks() },
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = viewModel::setSearchQuery,
+                            placeholder = {
+                                Text(
+                                    text = if (isAr) "ابحث في الروابط... 1080p، HEVC، اسم الفريق..." else "Search streams... 1080p, HEVC, group...",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.Filled.FolderZip,
+                                    imageVector = Icons.Filled.Search,
                                     contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
+                                    tint = MaterialTheme.colorScheme.primary
                                 )
                             },
-                            label = {
-                                Text(
-                                    text = if (isAr) {
-                                        if (seasonPackCount > 0) "حزم كاملة ($seasonPackCount)" else "حزم كاملة"
-                                    } else {
-                                        if (seasonPackCount > 0) "Full Packs ($seasonPackCount)" else "Full Packs"
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { viewModel.setSearchQuery("") }) {
+                                        Icon(Icons.Filled.Clear, contentDescription = null)
                                     }
-                                )
+                                }
                             },
-                            modifier = Modifier.testTag("filter_chip_season_packs")
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("streams_search_input")
                         )
-                    }
-                }
-                item {
-                    FilterChip(
-                        selected = selectedQuality == "4K",
-                        onClick = { viewModel.toggleQuality("4K") },
-                        label = { Text("4K") },
-                        modifier = Modifier.testTag("filter_chip_4k")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedQuality == "1080p",
-                        onClick = { viewModel.toggleQuality("1080p") },
-                        label = { Text("1080p") },
-                        modifier = Modifier.testTag("filter_chip_1080p")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedQuality == "720p",
-                        onClick = { viewModel.toggleQuality("720p") },
-                        label = { Text("720p") },
-                        modifier = Modifier.testTag("filter_chip_720p")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedCodec == "HEVC",
-                        onClick = { viewModel.toggleCodec("HEVC") },
-                        label = { Text("HEVC / x265") },
-                        modifier = Modifier.testTag("filter_chip_hevc")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedCodec == "H.264",
-                        onClick = { viewModel.toggleCodec("H.264") },
-                        label = { Text("H.264 / x264") },
-                        modifier = Modifier.testTag("filter_chip_h264")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedRange == "SDR",
-                        onClick = { viewModel.toggleRange("SDR") },
-                        label = { Text("SDR") },
-                        modifier = Modifier.testTag("filter_chip_sdr")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedRange == "HDR/DV",
-                        onClick = { viewModel.toggleRange("HDR/DV") },
-                        label = { Text("HDR / DV") },
-                        modifier = Modifier.testTag("filter_chip_hdr")
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = onlyDebrid,
-                        onClick = { viewModel.toggleOnlyDebrid() },
-                        label = { Text("Debrid ⚡") },
-                        modifier = Modifier.testTag("filter_chip_debrid")
-                    )
-                }
-            }
 
-            // SORT & ADDON CHIPS ROW (with FASTEST ⚡ first!)
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                item {
-                    Icon(
-                        imageVector = Icons.Filled.Sort,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                item {
-                    val sortLabels = listOf(
-                        StreamsSortMode.FASTEST to (if (isAr) "الأسرع ⚡" else "Fastest ⚡"),
-                        StreamsSortMode.SEEDERS to (if (isAr) "الأكثر سيدرز" else "Seeders"),
-                        StreamsSortMode.QUALITY to (if (isAr) "الأعلى جودة" else "Quality"),
-                        StreamsSortMode.SMALLEST to (if (isAr) "الأصغر حجماً" else "Smallest"),
-                        StreamsSortMode.LARGEST to (if (isAr) "الأكبر حجماً" else "Largest")
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        sortLabels.forEach { (mode, label) ->
-                            FilterChip(
-                                selected = sortMode == mode,
-                                onClick = {
-                                    if (mode == StreamsSortMode.FASTEST && speedResults.isEmpty() && streams.isNotEmpty()) {
-                                        viewModel.startBatchSpeedTest(filteredStreams.ifEmpty { streams })
-                                    } else {
-                                        viewModel.setSortMode(mode)
+                        // Quick Filter Chips Row (no embedded subtitle chip)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            if (viewModel.mediaType == "series" && !viewModel.seasonPackMode) {
+                                item {
+                                    FilterChip(
+                                        selected = onlySeasonPacks,
+                                        onClick = { viewModel.toggleOnlySeasonPacks() },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Filled.FolderZip,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = if (isAr) {
+                                                    if (seasonPackCount > 0) "حزم كاملة ($seasonPackCount)" else "حزم كاملة"
+                                                } else {
+                                                    if (seasonPackCount > 0) "Full Packs ($seasonPackCount)" else "Full Packs"
+                                                }
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("filter_chip_season_packs")
+                                    )
+                                }
+                            }
+                            item {
+                                FilterChip(
+                                    selected = selectedQuality == "4K",
+                                    onClick = { viewModel.toggleQuality("4K") },
+                                    label = { Text("4K") },
+                                    modifier = Modifier.testTag("filter_chip_4k")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = selectedQuality == "1080p",
+                                    onClick = { viewModel.toggleQuality("1080p") },
+                                    label = { Text("1080p") },
+                                    modifier = Modifier.testTag("filter_chip_1080p")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = selectedQuality == "720p",
+                                    onClick = { viewModel.toggleQuality("720p") },
+                                    label = { Text("720p") },
+                                    modifier = Modifier.testTag("filter_chip_720p")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = selectedCodec == "HEVC",
+                                    onClick = { viewModel.toggleCodec("HEVC") },
+                                    label = { Text("HEVC / x265") },
+                                    modifier = Modifier.testTag("filter_chip_hevc")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = selectedCodec == "H.264",
+                                    onClick = { viewModel.toggleCodec("H.264") },
+                                    label = { Text("H.264 / x264") },
+                                    modifier = Modifier.testTag("filter_chip_h264")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = selectedRange == "SDR",
+                                    onClick = { viewModel.toggleRange("SDR") },
+                                    label = { Text("SDR") },
+                                    modifier = Modifier.testTag("filter_chip_sdr")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = selectedRange == "HDR/DV",
+                                    onClick = { viewModel.toggleRange("HDR/DV") },
+                                    label = { Text("HDR / DV") },
+                                    modifier = Modifier.testTag("filter_chip_hdr")
+                                )
+                            }
+                            item {
+                                FilterChip(
+                                    selected = onlyDebrid,
+                                    onClick = { viewModel.toggleOnlyDebrid() },
+                                    label = { Text("Debrid ⚡") },
+                                    modifier = Modifier.testTag("filter_chip_debrid")
+                                )
+                            }
+                        }
+
+                        // Sort & Addon Chips Row
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            item {
+                                Icon(
+                                    imageVector = Icons.Filled.Sort,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            item {
+                                val sortLabels = listOf(
+                                    StreamsSortMode.SEEDERS to (if (isAr) "الأكثر سيدرز" else "Seeders"),
+                                    StreamsSortMode.FASTEST to (if (isAr) "الأسرع ⚡" else "Fastest ⚡"),
+                                    StreamsSortMode.QUALITY to (if (isAr) "الأعلى جودة" else "Quality"),
+                                    StreamsSortMode.SMALLEST to (if (isAr) "الأصغر حجماً" else "Smallest"),
+                                    StreamsSortMode.LARGEST to (if (isAr) "الأكبر حجماً" else "Largest")
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    sortLabels.forEach { (mode, label) ->
+                                        FilterChip(
+                                            selected = sortMode == mode,
+                                            onClick = {
+                                                if (mode == StreamsSortMode.FASTEST && speedResults.isEmpty() && streams.isNotEmpty()) {
+                                                    viewModel.startBatchSpeedTest(filteredStreams.ifEmpty { streams })
+                                                } else {
+                                                    viewModel.setSortMode(mode)
+                                                }
+                                            },
+                                            label = { Text(label, style = MaterialTheme.typography.labelMedium) }
+                                        )
                                     }
-                                },
-                                label = { Text(label, style = MaterialTheme.typography.labelMedium) }
-                            )
+                                }
+                            }
+                            if (availableAddons.size > 1) {
+                                items(availableAddons) { addonName ->
+                                    FilterChip(
+                                        selected = selectedAddon == addonName,
+                                        onClick = { viewModel.toggleAddon(addonName) },
+                                        label = { Text(addonName, style = MaterialTheme.typography.labelMedium) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (hasActiveFilters) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(
+                                    onClick = { viewModel.resetFilters() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = if (isAr) "إعادة ضبط الفلاتر" else "Reset filters",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                if (availableAddons.size > 1) {
-                    items(availableAddons) { addonName ->
-                        FilterChip(
-                            selected = selectedAddon == addonName,
-                            onClick = { viewModel.toggleAddon(addonName) },
-                            label = { Text(addonName, style = MaterialTheme.typography.labelMedium) }
-                        )
-                    }
-                }
             }
 
-            // Results Count + Clear Filters
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (isAr) {
-                        "عرض ${filteredStreams.size} من أصل ${streams.size} رابط"
-                    } else {
-                        "Showing ${filteredStreams.size} of ${streams.size} streams"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (hasActiveFilters) {
-                    TextButton(
-                        onClick = { viewModel.resetFilters() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                    ) {
-                        Text(
-                            text = if (isAr) "إعادة ضبط الفلاتر" else "Reset filters",
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    }
-                }
-            }
-
-            // Main Streams List Area
+            // Main Unified Scrollable Content Area (Full viewport height for Stream Cards!)
             when {
                 isLoading && streams.isEmpty() -> {
                     Box(
@@ -665,8 +638,7 @@ fun StreamsScreen(
                             CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                             Text(
                                 text = if (viewModel.seasonPackMode) {
-                                    if (isAr) "جاري البحث عن حزم الموسم الكامل ومطابقتها عبر الإضافات..."
-                                    else "Discovering full season packs across your addons..."
+                                    if (isAr) "جاري البحث عن حزم الموسم الكامل..." else "Discovering full season packs..."
                                 } else {
                                     strings.queryingStreams
                                 },
@@ -681,7 +653,8 @@ fun StreamsScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f),
+                            .weight(1f)
+                            .padding(horizontal = 16.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Surface(
@@ -712,8 +685,8 @@ fun StreamsScreen(
                                 )
                                 Text(
                                     text = if (viewModel.seasonPackMode) {
-                                        if (isAr) "قد يكون الموسم لا يزال يُعرض أسبوعياً أو لم تصدر له حزمة تورنت مجمّعة بعد. يمكنك الرجوع وفتح مصادر كل حلقة على حدة."
-                                        else "This season may still be airing or has no multi-episode packs yet. You can still browse each episode's individual streams."
+                                        if (isAr) "قد يكون الموسم لا يزال يُعرض أسبوعياً. يمكنك الرجوع وفتح مصادر كل حلقة على حدة."
+                                        else "This season may still be airing. You can still browse each episode's individual streams."
                                     } else {
                                         strings.noStreamingAddonsDesc
                                     },
@@ -744,7 +717,8 @@ fun StreamsScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f),
+                            .weight(1f)
+                            .padding(horizontal = 16.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Column(
@@ -769,9 +743,117 @@ fun StreamsScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f),
-                        contentPadding = PaddingValues(bottom = 20.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        // Optional inline toast banner
+                        statusBanner?.let { banner ->
+                            item(key = "status_banner") {
+                                Surface(
+                                    color = EmeraldContainer,
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, EmeraldVerified.copy(alpha = 0.5f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = banner,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = EmeraldVerified,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // Full Season Packs Mode Hero Banner
+                        if (viewModel.seasonPackMode && viewModel.season != null) {
+                            item(key = "season_pack_hero") {
+                                SeasonPackModeHeroBanner(
+                                    seasonNumber = viewModel.season,
+                                    packCount = streams.size,
+                                    isAr = isAr
+                                )
+                            }
+                        }
+
+                        // Slim progress strip ONLY while user-triggered manual speed test is running
+                        if (speedTestProgress.isRunning) {
+                            item(key = "manual_speed_progress") {
+                                ManualSpeedProgressStrip(
+                                    progress = speedTestProgress,
+                                    isAr = isAr,
+                                    onCancelTest = { viewModel.cancelBatchSpeedTest() }
+                                )
+                            }
+                        }
+
+                        // Compact Fastest Ready Spotlight ONLY when user manually ran the speed test
+                        if (fastestWinner != null && !viewModel.seasonPackMode) {
+                            item(key = "fastest_spotlight") {
+                                val (bestStream, bestProbe) = fastestWinner
+                                FastestReadySpotlightCard(
+                                    stream = bestStream,
+                                    probeResult = bestProbe,
+                                    torrServeActive = torrServeWillBeUsed,
+                                    isAr = isAr,
+                                    onPlayNow = { playStreamAction(bestStream) },
+                                    onDownloadNow = { viewModel.enqueueStreamDownload(bestStream) }
+                                )
+                            }
+                        }
+
+                        // Pinned "Same Preferred Source" card (inside scroll so it never crowds out links!)
+                        val match = preferredMatch
+                        if (match != null && !viewModel.seasonPackMode) {
+                            item(key = "preferred_source_hero") {
+                                val (prefStream, reason) = match
+                                PreferredSourceHeroCard(
+                                    stream = prefStream,
+                                    matchReason = reason,
+                                    isAr = isAr,
+                                    onPlayNow = { playStreamAction(prefStream) },
+                                    onDownload = { viewModel.enqueueStreamDownload(prefStream) },
+                                    onInspectPack = if (!prefStream.infoHash.isNullOrBlank()) {
+                                        { viewModel.inspectPack(prefStream) }
+                                    } else null,
+                                    onClearPin = { viewModel.clearPreferredSource() }
+                                )
+                            }
+                        }
+
+                        // Compact count + active filter clear line
+                        if (hasActiveFilters || speedResults.isNotEmpty()) {
+                            item(key = "results_count_row") {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isAr) {
+                                            "عرض ${filteredStreams.size} من أصل ${streams.size} رابط"
+                                        } else {
+                                            "Showing ${filteredStreams.size} of ${streams.size} streams"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (hasActiveFilters) {
+                                        TextButton(
+                                            onClick = { viewModel.resetFilters() },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isAr) "مسح الفلاتر" else "Clear filters",
+                                                style = MaterialTheme.typography.labelMedium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Stream Cards
                         itemsIndexed(
                             items = filteredStreams,
                             key = { idx, s -> "stream_${idx}_${s.id}" }
@@ -782,9 +864,6 @@ fun StreamsScreen(
                                 )
 
                             val speedProbe = speedResults[stream.id]
-                            val verifiedTracks = embeddedTracksMap[stream.id]
-                            val isInspectingTracks = stream.id in inspectingTrackIds
-                            val inspectError = trackInspectErrors[stream.id]
 
                             EnhancedStreamCard(
                                 stream = stream,
@@ -793,16 +872,11 @@ fun StreamsScreen(
                                 isSeasonPackMode = viewModel.seasonPackMode,
                                 isPinnedPreferred = isPinned,
                                 speedProbe = speedProbe,
-                                verifiedTracks = verifiedTracks,
-                                isInspectingTracks = isInspectingTracks,
-                                trackInspectError = inspectError,
                                 onPlay = { playStreamAction(stream) },
                                 onDownload = { viewModel.enqueueStreamDownload(stream) },
                                 onInspectPack = if (!stream.infoHash.isNullOrBlank()) {
                                     { viewModel.inspectPack(stream) }
                                 } else null,
-                                onInspectEmbeddedSubs = { viewModel.inspectEmbeddedTracks(stream) },
-                                onOpenTracksDialog = { activeTracksDialogStream = stream },
                                 onPinPreferred = if (viewModel.mediaType == "series") {
                                     {
                                         if (isPinned) viewModel.clearPreferredSource()
@@ -817,30 +891,15 @@ fun StreamsScreen(
                                 }
                             )
                         }
+
+                        item { Spacer(modifier = Modifier.height(12.dp)) }
                     }
                 }
             }
         }
     }
 
-    // Embedded Tracks Detail Modal
-    activeTracksDialogStream?.let { stream ->
-        val tracks = embeddedTracksMap[stream.id]
-        if (tracks != null) {
-            EmbeddedTracksDetailDialog(
-                streamTitle = stream.filename ?: stream.title.lineSequence().firstOrNull() ?: viewModel.targetTitle,
-                tracks = tracks,
-                isAr = isAr,
-                onRefresh = {
-                    activeTracksDialogStream = null
-                    viewModel.inspectEmbeddedTracks(stream, forceRefresh = true)
-                },
-                onDismiss = { activeTracksDialogStream = null }
-            )
-        }
-    }
-
-    // Season Pack Inspector Dialog (opened via "حلقات الحزمة" or "تصفح الحلقات")
+    // Season Pack Inspector Dialog (opened via "حلقات الحزمة" or "تصفح وتحميل الحلقات")
     when (val packState = packInspectorState) {
         is PackInspectorUiState.Hidden -> Unit
         is PackInspectorUiState.Loading -> {
@@ -923,12 +982,12 @@ private fun PreferredSourceHeroCard(
             .testTag("preferred_source_hero_card"),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.5.dp, GoldRating.copy(alpha = 0.85f)),
-        tonalElevation = 4.dp
+        border = BorderStroke(1.3.dp, GoldRating.copy(alpha = 0.78f)),
+        tonalElevation = 3.dp
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -944,10 +1003,10 @@ private fun PreferredSourceHeroCard(
                         imageVector = Icons.Filled.Star,
                         contentDescription = null,
                         tint = GoldRating,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                     Text(
-                        text = if (isAr) "نفس المصدر المفضّل" else "Same Preferred Source",
+                        text = if (isAr) "المصدر المفضّل" else "Preferred Source",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                         color = GoldRating
                     )
@@ -979,7 +1038,7 @@ private fun PreferredSourceHeroCard(
 
             Text(
                 text = matchReason,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 color = EmeraldVerified
             )
 
@@ -1005,7 +1064,7 @@ private fun PreferredSourceHeroCard(
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .height(40.dp)
+                        .height(42.dp)
                         .testTag("play_preferred_source_button")
                 ) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1022,7 +1081,7 @@ private fun PreferredSourceHeroCard(
                         border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.65f)),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier
-                            .height(40.dp)
+                            .height(42.dp)
                             .testTag("inspect_preferred_pack_button")
                     ) {
                         Icon(
@@ -1042,7 +1101,7 @@ private fun PreferredSourceHeroCard(
                 IconButton(
                     onClick = onDownload,
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(42.dp)
                         .testTag("download_preferred_source_button")
                 ) {
                     Icon(
@@ -1066,14 +1125,9 @@ private fun EnhancedStreamCard(
     isSeasonPackMode: Boolean,
     isPinnedPreferred: Boolean,
     speedProbe: StreamSpeedProbeResult?,
-    verifiedTracks: EmbeddedMediaTracks?,
-    isInspectingTracks: Boolean,
-    trackInspectError: String?,
     onPlay: () -> Unit,
     onDownload: () -> Unit,
     onInspectPack: (() -> Unit)?,
-    onInspectEmbeddedSubs: () -> Unit,
-    onOpenTracksDialog: () -> Unit,
     onPinPreferred: (() -> Unit)?,
     onExternal: () -> Unit,
     onCast: () -> Unit
@@ -1089,7 +1143,7 @@ private fun EnhancedStreamCard(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(
-            width = if (isPinnedPreferred || stream.isVerifiedSeasonPack) 1.4.dp else 1.dp,
+            width = if (isPinnedPreferred || stream.isVerifiedSeasonPack) 1.3.dp else 1.dp,
             color = when {
                 isPinnedPreferred -> GoldRating.copy(alpha = 0.8f)
                 stream.isVerifiedSeasonPack -> CyanAccent.copy(alpha = 0.72f)
@@ -1121,9 +1175,9 @@ private fun EnhancedStreamCard(
                     if (stream.isVerifiedSeasonPack || stream.isSeasonPack) {
                         val packLabel = when {
                             stream.isVerifiedSeasonPack && stream.packEpisodeCountHint != null ->
-                                if (isAr) "📦 موسم كامل ✓ (${stream.packEpisodeCountHint})" else "📦 Full Pack ✓ (${stream.packEpisodeCountHint})"
+                                if (isAr) "📦 موسم كامل (${stream.packEpisodeCountHint})" else "📦 Full Pack (${stream.packEpisodeCountHint})"
                             stream.isVerifiedSeasonPack ->
-                                if (isAr) "📦 موسم كامل ✓" else "📦 Full Season ✓"
+                                if (isAr) "📦 موسم كامل" else "📦 Full Season"
                             else ->
                                 if (isAr) "📦 حزمة موسم" else "📦 Season Pack"
                         }
@@ -1199,7 +1253,7 @@ private fun EnhancedStreamCard(
                 }
             }
 
-            // Live Speed & Connectivity Pill (shown when batch speed test has probed this source)
+            // Live Speed Pill (ONLY shown when user manually ran Speed Check)
             if (speedProbe != null) {
                 SpeedProbeBadgePill(
                     result = speedProbe,
@@ -1212,19 +1266,8 @@ private fun EnhancedStreamCard(
                 text = stream.title,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 4,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis
-            )
-
-            // Embedded Subtitles Strip (instant description hints + one-tap true MKV/MP4 header inspector!)
-            EmbeddedSubtitlesStrip(
-                stream = stream,
-                verifiedTracks = verifiedTracks,
-                isInspecting = isInspectingTracks,
-                errorNote = trackInspectError,
-                isAr = isAr,
-                onInspectClick = onInspectEmbeddedSubs,
-                onOpenDetailsDialog = onOpenTracksDialog
             )
 
             // Stats Row (Seeders + Size + Release Group)
@@ -1277,7 +1320,6 @@ private fun EnhancedStreamCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (isSeasonPackMode && onInspectPack != null) {
-                    // In Full Season Packs mode, primary CTA opens the Pack Inspector to watch/download any or all episodes!
                     Button(
                         onClick = onInspectPack,
                         shape = RoundedCornerShape(10.dp),
@@ -1288,7 +1330,7 @@ private fun EnhancedStreamCard(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
+                            .height(42.dp)
                             .testTag("browse_pack_primary_${stream.id}")
                     ) {
                         Icon(
@@ -1311,7 +1353,7 @@ private fun EnhancedStreamCard(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
+                            .height(42.dp)
                     ) {
                         Icon(
                             imageVector = if (stream.isDebridCached) Icons.Filled.Bolt else Icons.Filled.PlayArrow,
@@ -1332,7 +1374,7 @@ private fun EnhancedStreamCard(
                             border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.55f)),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             modifier = Modifier
-                                .height(40.dp)
+                                .height(42.dp)
                                 .testTag("inspect_pack_btn_${stream.id}")
                         ) {
                             Icon(
@@ -1355,21 +1397,21 @@ private fun EnhancedStreamCard(
                     IconButton(
                         onClick = onDownload,
                         modifier = Modifier
-                            .size(38.dp)
+                            .size(40.dp)
                             .testTag("download_stream_btn_${stream.id}")
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Download,
                             contentDescription = if (isAr) "تنزيل للمشاهدة بدون إنترنت" else "Download for offline",
                             tint = EmeraldVerified,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(21.dp)
                         )
                     }
                 }
 
                 IconButton(
                     onClick = onExternal,
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.OpenInNew,
@@ -1381,7 +1423,7 @@ private fun EnhancedStreamCard(
 
                 IconButton(
                     onClick = onCast,
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Cast,

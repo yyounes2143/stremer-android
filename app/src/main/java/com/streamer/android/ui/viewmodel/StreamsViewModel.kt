@@ -7,7 +7,6 @@ import com.streamer.android.data.local.DownloadItemEntity
 import com.streamer.android.data.local.PreferredSeriesSourceEntity
 import com.streamer.android.data.local.UserPreferences
 import com.streamer.android.data.model.BatchSpeedTestProgress
-import com.streamer.android.data.model.EmbeddedMediaTracks
 import com.streamer.android.data.model.PlaybackSession
 import com.streamer.android.data.model.ResolvedStream
 import com.streamer.android.data.model.StreamSpeedProbeResult
@@ -64,6 +63,8 @@ class StreamsViewModel(
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = UserPreferences()
     )
+
+    val torrServerStatus = repository.torrServerStatusFlow
 
     val mediaDownloads: StateFlow<List<DownloadItemEntity>> =
         if (mediaId.isNotBlank()) {
@@ -126,14 +127,11 @@ class StreamsViewModel(
     private val _onlySeasonPacks = MutableStateFlow(false)
     val onlySeasonPacks: StateFlow<Boolean> = _onlySeasonPacks.asStateFlow()
 
-    private val _onlyArabicEmbedded = MutableStateFlow(false)
-    val onlyArabicEmbedded: StateFlow<Boolean> = _onlyArabicEmbedded.asStateFlow()
-
     private val _selectedAddon = MutableStateFlow<String?>(null)
     val selectedAddon: StateFlow<String?> = _selectedAddon.asStateFlow()
 
-    // Default to Speed-First TOPSIS ranking!
-    private val _sortMode = MutableStateFlow(StreamsSortMode.FASTEST)
+    // Default to Seeders/Cached ranking; user can tap "فحص الأسرع ⚡" anytime to probe & rank by speed
+    private val _sortMode = MutableStateFlow(StreamsSortMode.SEEDERS)
     val sortMode: StateFlow<StreamsSortMode> = _sortMode.asStateFlow()
 
     private val _packInspectorState = MutableStateFlow<PackInspectorUiState>(PackInspectorUiState.Hidden)
@@ -142,7 +140,7 @@ class StreamsViewModel(
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
-    // --- Batch Speed & Connectivity Probing State ---
+    // --- Strictly Manual Speed & Swarm Connectivity Probing State ---
     private val _speedResults = MutableStateFlow<Map<String, StreamSpeedProbeResult>>(emptyMap())
     val speedResults: StateFlow<Map<String, StreamSpeedProbeResult>> = _speedResults.asStateFlow()
 
@@ -151,16 +149,6 @@ class StreamsViewModel(
 
     private var speedTestJob: Job? = null
     private var neighborPacksVerified: Boolean = false
-
-    // --- Embedded Subtitle / Audio Header Inspection State ---
-    private val _embeddedTracksMap = MutableStateFlow<Map<String, EmbeddedMediaTracks>>(emptyMap())
-    val embeddedTracksMap: StateFlow<Map<String, EmbeddedMediaTracks>> = _embeddedTracksMap.asStateFlow()
-
-    private val _inspectingTrackIds = MutableStateFlow<Set<String>>(emptySet())
-    val inspectingTrackIds: StateFlow<Set<String>> = _inspectingTrackIds.asStateFlow()
-
-    private val _trackInspectErrors = MutableStateFlow<Map<String, String>>(emptyMap())
-    val trackInspectErrors: StateFlow<Map<String, String>> = _trackInspectErrors.asStateFlow()
 
     /**
      * Automatically computes the top "Same Preferred Source" match from either:
@@ -207,27 +195,9 @@ class StreamsViewModel(
             }
             _streams.value = resolved
             _isLoading.value = false
-
-            // Instant 0ms preload of any previously inspected embedded subtitle headers from Room!
-            val cachedByKey = HashMap<String, EmbeddedMediaTracks>()
-            if (resolved.isNotEmpty()) {
-                val cachedTracks = repository.getCachedEmbeddedTracksForStreams(resolved)
-                if (cachedTracks.isNotEmpty()) {
-                    _embeddedTracksMap.update { it + cachedTracks }
-                    for (st in resolved) {
-                        cachedTracks[st.id]?.let { cachedByKey[st.trackCacheKey] = it }
-                    }
-                }
-
-                // Auto Smart-Inspect top 3-5 links right on episode open (user preference: enabled by default)
-                val prefs = preferences.value
-                if (prefs.autoSmartInspectTopLinks && !seasonPackMode) {
-                    startBatchSpeedTest(
-                        targetStreams = resolved,
-                        isAuto = true,
-                        preloadedTracksByKey = cachedByKey
-                    )
-                }
+            // Zero-byte HTTP redirect & TLS pre-warm on Wi-Fi only so top HTTP/Debrid links start in <1s
+            launch {
+                runCatching { repository.prewarmTopHttpStreamsOnWifi(resolved) }
             }
         }
         viewModelScope.launch {
@@ -236,14 +206,12 @@ class StreamsViewModel(
     }
 
     /**
-     * 2-Stage Smart Speed & Subtitle Prober (works in BOTH Episode Mode and Full Season Packs Mode):
-     * - Stage 1 (< 2.2s): BEP-15 UDP + BEP-48 HTTP scrape + Qiu-Srikant Headroom + Quick HTTP TTFB + Fixed-Ideal TOPSIS.
-     * - Stage 2: Deep live verification of top 3-5 streams (Piece-0 + connected peers + MKV/MP4/Sidecar subs + warm handoff).
+     * Strictly MANUAL lightweight speed check triggered ONLY when the user taps "فحص الأسرع ⚡":
+     * BEP-15 UDP + BEP-48 HTTP batch tracker scrape + 64KB HTTP Server-TTFB + Qiu-Srikant + TOPSIS.
+     * Never runs automatically on episode open and never touches MKV headers or embedded subtitles.
      */
     fun startBatchSpeedTest(
-        targetStreams: List<ResolvedStream> = _streams.value,
-        isAuto: Boolean = false,
-        preloadedTracksByKey: Map<String, EmbeddedMediaTracks> = emptyMap()
+        targetStreams: List<ResolvedStream> = _streams.value
     ) {
         if (targetStreams.isEmpty()) return
         speedTestJob?.cancel()
@@ -252,70 +220,34 @@ class StreamsViewModel(
 
         speedTestJob = viewModelScope.launch {
             val profile = repository.getCurrentNetworkProfile()
-            val expectedDeepTotal = minOf(profile.autoProbeTopCount, total)
             _speedTestProgress.value = BatchSpeedTestProgress(
                 isRunning = true,
-                isAutoRunning = isAuto,
+                isAutoRunning = false,
                 testedCount = 0,
                 totalCount = total,
                 deepProbedCount = 0,
-                deepTotalCount = expectedDeepTotal,
+                deepTotalCount = 0,
                 isMeteredNetwork = profile.isMetered,
                 isTurboActive = profile.isTurboActive,
                 elapsedMs = 0L
             )
-            if (!isAuto) {
-                _sortMode.value = StreamsSortMode.FASTEST
-            }
+            _sortMode.value = StreamsSortMode.FASTEST
 
-            val tracksByKey = HashMap<String, EmbeddedMediaTracks>(preloadedTracksByKey)
-            val currentMap = _embeddedTracksMap.value
-            for (st in targetStreams) {
-                currentMap[st.id]?.let { tracksByKey[st.trackCacheKey] = it }
-            }
-
-            val seenStage1Ids = HashSet<String>()
-            var deepDone = 0
-            var deepTotal = expectedDeepTotal
-
-            val allResults = repository.runSmartProgressiveProbe(
+            val seenIds = HashSet<String>()
+            val allResults = repository.runManualFastSpeedProbe(
                 streams = targetStreams,
                 isMovie = mediaType == "movie",
-                cachedTracksByKey = tracksByKey,
-                runDeepTopProbe = !seasonPackMode,
                 onStreamProbed = { singleResult ->
                     _speedResults.update { it + (singleResult.streamId to singleResult) }
-                    if (seenStage1Ids.add(singleResult.streamId)) {
+                    if (seenIds.add(singleResult.streamId)) {
                         _speedTestProgress.update { cur ->
                             cur.copy(
                                 isRunning = true,
-                                testedCount = seenStage1Ids.size.coerceAtMost(total),
+                                testedCount = seenIds.size.coerceAtMost(total),
                                 totalCount = total,
                                 elapsedMs = System.currentTimeMillis() - startedAt
                             )
                         }
-                    }
-                    singleResult.discoveredTracks?.let { discovered ->
-                        if (discovered.isVerifiedFromHeader) {
-                            _embeddedTracksMap.update { it + (singleResult.streamId to discovered) }
-                        }
-                    }
-                },
-                onDeepTracksDiscovered = { stream, tracks ->
-                    if (tracks.isVerifiedFromHeader) {
-                        _embeddedTracksMap.update { it + (stream.id to tracks) }
-                    }
-                },
-                onDeepProgress = { done, dTotal ->
-                    deepDone = done
-                    deepTotal = dTotal
-                    _speedTestProgress.update { cur ->
-                        cur.copy(
-                            isRunning = true,
-                            deepProbedCount = done,
-                            deepTotalCount = dTotal,
-                            elapsedMs = System.currentTimeMillis() - startedAt
-                        )
                     }
                 }
             )
@@ -323,31 +255,24 @@ class StreamsViewModel(
             val elapsed = (System.currentTimeMillis() - startedAt).coerceAtLeast(100L)
             val secs = String.format(Locale.US, "%.1f", elapsed / 1000.0)
             val healthyCount = allResults.values.count { it.tier.rank >= 3 }
-            val warmCount = allResults.values.count { it.isWarmReady }
-            val arabicCount = _embeddedTracksMap.value.values.count { it.hasFullArabicSubtitle }
-            val summaryParts = buildList {
+            val arSummary = buildList {
                 add("فُحص ${allResults.size} مصدراً (${secs}ث)")
-                if (healthyCount > 0) add("$healthyCount سريع")
-                if (warmCount > 0) add("$warmCount جاهز فوراً ⚡")
-                if (arabicCount > 0) add("$arabicCount بترجمة عربية")
-            }
-            val arSummary = summaryParts.joinToString(" • ")
+                if (healthyCount > 0) add("$healthyCount سريع ⚡")
+            }.joinToString(" • ")
 
             _speedTestProgress.value = BatchSpeedTestProgress(
                 isRunning = false,
                 isAutoRunning = false,
                 testedCount = allResults.size,
                 totalCount = total,
-                deepProbedCount = deepDone,
-                deepTotalCount = deepTotal,
+                deepProbedCount = 0,
+                deepTotalCount = 0,
                 isMeteredNetwork = profile.isMetered,
                 isTurboActive = profile.isTurboActive,
                 elapsedMs = elapsed,
                 summaryMessage = arSummary
             )
-            if (!isAuto) {
-                _statusBanner.value = arSummary
-            }
+            _statusBanner.value = arSummary
         }
     }
 
@@ -355,35 +280,6 @@ class StreamsViewModel(
         speedTestJob?.cancel()
         speedTestJob = null
         _speedTestProgress.update { it.copy(isRunning = false, isAutoRunning = false) }
-    }
-
-    /**
-     * On-demand TRUE binary container header inspection (MKV EBML / MP4 moov)
-     * to reveal every embedded subtitle & audio language BEFORE opening the player!
-     */
-    fun inspectEmbeddedTracks(stream: ResolvedStream, forceRefresh: Boolean = false) {
-        if (stream.id in _inspectingTrackIds.value) return
-        viewModelScope.launch {
-            _inspectingTrackIds.update { it + stream.id }
-            _trackInspectErrors.update { it - stream.id }
-            repository.inspectStreamEmbeddedTracks(stream, forceRefresh = forceRefresh).fold(
-                onSuccess = { tracks ->
-                    _embeddedTracksMap.update { it + (stream.id to tracks) }
-                    val subCount = tracks.distinctSubtitleLanguages.size
-                    _statusBanner.value = when {
-                        tracks.hasArabicSubtitle -> "✓ تم كشف $subCount لغة مدمجة بينها العربية!"
-                        subCount > 0 -> "✓ تم كشف $subCount لغة ترجمة مدمجة داخل الملف"
-                        else -> "تم فحص الملف (${tracks.containerFormat}): لا توجد ترجمات مدمجة داخله"
-                    }
-                },
-                onFailure = { err ->
-                    val msg = err.localizedMessage ?: "تعذر قراءة رأس الملف حالياً"
-                    _trackInspectErrors.update { it + (stream.id to msg) }
-                    _statusBanner.value = msg
-                }
-            )
-            _inspectingTrackIds.update { it - stream.id }
-        }
     }
 
     fun setSearchQuery(value: String) { _searchQuery.value = value }
@@ -409,7 +305,6 @@ class StreamsViewModel(
             }
         }
     }
-    fun toggleOnlyArabicEmbedded() { _onlyArabicEmbedded.value = !_onlyArabicEmbedded.value }
     fun toggleAddon(name: String) { _selectedAddon.value = if (_selectedAddon.value == name) null else name }
     fun setSortMode(mode: StreamsSortMode) { _sortMode.value = mode }
 
@@ -420,7 +315,6 @@ class StreamsViewModel(
         _selectedRange.value = null
         _onlyDebrid.value = false
         _onlySeasonPacks.value = false
-        _onlyArabicEmbedded.value = false
         _selectedAddon.value = null
     }
 

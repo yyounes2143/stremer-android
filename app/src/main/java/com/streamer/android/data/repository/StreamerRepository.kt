@@ -53,6 +53,11 @@ import com.streamer.android.data.probe.StreamSpeedAndTrackProber
 import com.streamer.android.data.subtitle.SubtitleParserEngine
 import com.streamer.android.data.torrent.EpisodeFilenameParser
 import com.streamer.android.data.torrent.TorrentStreamingEngine
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -62,10 +67,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 data class StoragePermissionPromptState(
     val isVisible: Boolean = false,
@@ -83,6 +92,7 @@ class StreamerRepository(
     private val subSourceClient: SubSourceApiClient,
     private val mediaEnrichmentClient: MediaEnrichmentClient,
     val torrentEngine: TorrentStreamingEngine,
+    val torrentRouter: com.streamer.android.data.torrent.TorrentBackendRouter,
     val subtitleParser: SubtitleParserEngine,
     val downloadStorageManager: DownloadStorageManager,
     val downloadEngine: DownloadManagerEngine,
@@ -104,6 +114,25 @@ class StreamerRepository(
     private val pendingDownloadActions = mutableListOf<suspend () -> Unit>()
     private val pendingActionsLock = Any()
 
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Shared HTTP/2 + TLS connection-pooled OkHttpClient for ExoPlayer OkHttpDataSource.
+     * Derived from `stremioClient.okHttpClient` so it reuses the exact same ConnectionPool warmed
+     * by `StreamSpeedAndTrackProber.prewarmHttpRedirect()`!
+     */
+    val streamingOkHttpClient: okhttp3.OkHttpClient = stremioClient.okHttpClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    private val subtitleCache = ConcurrentHashMap<String, Pair<Long, List<SubtitleTrack>>>()
+    private val warmupDeferredBySessionKey = ConcurrentHashMap<String, Deferred<String?>>()
+
     private val _activePlaybackSession = MutableStateFlow<PlaybackSession?>(null)
     val activePlaybackSession: StateFlow<PlaybackSession?> = _activePlaybackSession.asStateFlow()
 
@@ -114,8 +143,79 @@ class StreamerRepository(
         _activeSeriesEpisodes.value = episodes
     }
 
+    private fun warmupSessionKey(session: PlaybackSession): String =
+        "${session.streamUrl}|${session.infoHash.orEmpty().lowercase(Locale.US)}|${session.fileIdx ?: -1}"
+
+    private fun extractSessionInfoHash(session: PlaybackSession): String? {
+        session.infoHash?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+        val magnetRegex = Regex("btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})", RegexOption.IGNORE_CASE)
+        magnetRegex.find(session.streamUrl)?.groupValues?.getOrNull(1)?.let { return it }
+        session.magnetUrl?.let { m -> magnetRegex.find(m)?.groupValues?.getOrNull(1)?.let { return it } }
+        return null
+    }
+
+    /**
+     * Starts the playback session AND immediately triggers zero-delay background warmup (redirect/TLS
+     * pre-warm, Debrid race, or torrent start) IN PARALLEL with NavHost transition & landscape rotation!
+     */
     fun startPlaybackSession(session: PlaybackSession) {
         _activePlaybackSession.value = session
+        beginPlaybackWarmup(session)
+    }
+
+    private fun beginPlaybackWarmup(session: PlaybackSession) {
+        val isOffline = session.isLocalOffline ||
+            session.streamUrl.startsWith("content://", ignoreCase = true) ||
+            session.streamUrl.startsWith("file://", ignoreCase = true) ||
+            session.streamUrl.startsWith("http://127.0.0.1", ignoreCase = true) ||
+            session.streamUrl.startsWith("http://localhost", ignoreCase = true)
+        if (isOffline) return
+
+        val key = warmupSessionKey(session)
+        warmupDeferredBySessionKey.keys.toList().forEach { oldKey ->
+            if (oldKey != key) warmupDeferredBySessionKey.remove(oldKey)?.cancel()
+        }
+
+        val hash = extractSessionInfoHash(session)
+        val isTorrent = hash != null && (
+            !session.streamUrl.startsWith("http", ignoreCase = true) ||
+                session.streamUrl.startsWith("magnet:", ignoreCase = true)
+            )
+
+        val deferred = repoScope.async {
+            if (!isTorrent && session.streamUrl.startsWith("http", ignoreCase = true)) {
+                // Warm DNS/TCP/TLS + resolve 302 redirect while PlayerScreen rotates & mounts
+                streamProber.prewarmHttpRedirect(session.streamUrl, session.proxyHeaders) ?: session.streamUrl
+            } else if (hash != null) {
+                val debridUrl = resolveInfoHashToDirectHttp(hash, session.fileIdx)
+                if (!debridUrl.isNullOrBlank()) {
+                    streamProber.prewarmHttpRedirect(debridUrl, session.proxyHeaders) ?: debridUrl
+                } else {
+                    torrentRouter.startTorrentStream(
+                        infoHash = hash,
+                        magnetUri = session.magnetUrl ?: session.streamUrl,
+                        fileIdx = session.fileIdx,
+                        extraSources = session.sources,
+                        displayName = session.title,
+                        onPackDiscovered = { h, files ->
+                            repoScope.launch { cacheDiscoveredPackFiles(h, files) }
+                        }
+                    )
+                    null
+                }
+            } else {
+                null
+            }
+        }
+        warmupDeferredBySessionKey[key] = deferred
+    }
+
+    suspend fun awaitWarmupDirectUrl(session: PlaybackSession, timeoutMs: Long = 2_600L): String? {
+        val key = warmupSessionKey(session)
+        val deferred = warmupDeferredBySessionKey[key] ?: return null
+        return withTimeoutOrNull(timeoutMs) {
+            runCatching { deferred.await() }.getOrNull()
+        }
     }
 
     fun observeIsFavorite(id: String): Flow<Boolean> = dao.observeIsFavorite(id)
@@ -695,128 +795,85 @@ class StreamerRepository(
     fun getCachedFinalCdnUrl(originalUrl: String?): String? =
         streamProber.getCachedFinalCdnUrl(originalUrl)
 
-    fun isHashWarmReady(infoHash: String?): Boolean =
-        if (infoHash.isNullOrBlank()) false else torrentEngine.isHashWarmReady(infoHash)
-
-    suspend fun runSmartProgressiveProbe(
+    suspend fun runManualFastSpeedProbe(
         streams: List<ResolvedStream>,
         isMovie: Boolean = false,
-        cachedTracksByKey: Map<String, EmbeddedMediaTracks> = emptyMap(),
-        runDeepTopProbe: Boolean = true,
-        onStreamProbed: (StreamSpeedProbeResult) -> Unit,
-        onDeepTracksDiscovered: (ResolvedStream, EmbeddedMediaTracks) -> Unit = { _, _ -> },
-        onDeepProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
-    ): Map<String, StreamSpeedProbeResult> {
-        val profile = getCurrentNetworkProfile()
-        val discoveredForCache = java.util.concurrent.ConcurrentHashMap<String, EmbeddedMediaTracks>()
-        return streamProber.runSmartProgressiveProbe(
-            streams = streams,
-            profile = profile,
-            isMovie = isMovie,
-            cachedTracksByKey = cachedTracksByKey,
-            runDeepTopProbe = runDeepTopProbe,
-            onStreamProbed = onStreamProbed,
-            onDeepTracksDiscovered = { stream, tracks ->
-                if (tracks.isVerifiedFromHeader && (tracks.subtitleTracks.isNotEmpty() || tracks.audioTracks.isNotEmpty())) {
-                    discoveredForCache[stream.trackCacheKey] = tracks
-                }
-                onDeepTracksDiscovered(stream, tracks)
-            },
-            onDeepProgress = onDeepProgress
-        ).also {
-            for ((cacheKey, tracks) in discoveredForCache) {
-                saveStreamTracksToCache(cacheKey, tracks)
-            }
-        }
-    }
-
-    suspend fun runBatchSpeedProbe(
-        streams: List<ResolvedStream>,
         onStreamProbed: (StreamSpeedProbeResult) -> Unit
-    ): Map<String, StreamSpeedProbeResult> = runSmartProgressiveProbe(
+    ): Map<String, StreamSpeedProbeResult> = streamProber.runManualFastSpeedProbe(
         streams = streams,
-        isMovie = false,
-        runDeepTopProbe = true,
+        isMovie = isMovie,
         onStreamProbed = onStreamProbed
     )
 
-    suspend fun getCachedEmbeddedTracksForStreams(
-        streams: List<ResolvedStream>
-    ): Map<String, EmbeddedMediaTracks> {
-        if (streams.isEmpty()) return emptyMap()
-        val keyToStreamIds = streams.groupBy { it.trackCacheKey }
-        val keys = keyToStreamIds.keys.toList()
-        val cachedEntities = keys.chunked(90).flatMap { chunk ->
-            runCatching { dao.getStreamTrackCaches(chunk) }.getOrElse { emptyList() }
-        }
-        val out = LinkedHashMap<String, EmbeddedMediaTracks>()
-        for (entity in cachedEntities) {
-            val parsed = runCatching {
-                stremioClient.json.decodeFromString<EmbeddedMediaTracks>(entity.tracksJson)
-            }.getOrNull() ?: continue
-            // Auto-invalidate stale v3.0.0 poisoned empty cache rows (a valid movie/episode always has audio or subtitle tracks!)
-            if (parsed.subtitleTracks.isEmpty() && parsed.audioTracks.isEmpty()) continue
-            keyToStreamIds[entity.cacheKey]?.forEach { st ->
-                out[st.id] = parsed
-            }
-        }
-        return out
-    }
+    suspend fun prewarmTopHttpStreamsOnWifi(streams: List<ResolvedStream>) {
+        if (streams.isEmpty()) return
+        val profile = runCatching { getCurrentNetworkProfile() }.getOrNull()
+        if (profile != null && profile.isMetered) return // Respect mobile data / Data Saver!
 
-    suspend fun inspectStreamEmbeddedTracks(
-        stream: ResolvedStream,
-        forceRefresh: Boolean = false
-    ): Result<EmbeddedMediaTracks> {
-        val cacheKey = stream.trackCacheKey
-        if (!forceRefresh) {
-            val cached = runCatching { dao.getStreamTrackCache(cacheKey) }.getOrNull()
-            if (cached != null) {
-                val decoded = runCatching {
-                    stremioClient.json.decodeFromString<EmbeddedMediaTracks>(cached.tracksJson)
-                }.getOrNull()
-                if (decoded != null && (decoded.subtitleTracks.isNotEmpty() || decoded.audioTracks.isNotEmpty())) {
-                    return Result.success(decoded)
+        val topDirectHttp = streams
+            .filter { s ->
+                !s.isWebEmbed &&
+                    !s.isUncachedDebridDownload &&
+                    !s.url.isNullOrBlank() &&
+                    (s.url.startsWith("http://", ignoreCase = true) || s.url.startsWith("https://", ignoreCase = true))
+            }
+            .take(2)
+        if (topDirectHttp.isEmpty()) return
+
+        coroutineScope {
+            topDirectHttp.forEach { s ->
+                val url = s.url ?: return@forEach
+                launch(Dispatchers.IO) {
+                    runCatching { streamProber.prewarmHttpRedirect(url, s.proxyHeaders) }
                 }
             }
-        }
-        val probed = streamProber.inspectStreamEmbeddedTracks(stream)
-        probed.onSuccess { tracks ->
-            if (tracks.subtitleTracks.isNotEmpty() || tracks.audioTracks.isNotEmpty()) {
-                saveStreamTracksToCache(cacheKey, tracks)
-            }
-        }
-        return probed
-    }
-
-    private suspend fun saveStreamTracksToCache(cacheKey: String, tracks: EmbeddedMediaTracks) {
-        runCatching {
-            val encoded = stremioClient.json.encodeToString(tracks)
-            dao.upsertStreamTrackCache(
-                StreamTrackCacheEntity(
-                    cacheKey = cacheKey,
-                    containerFormat = tracks.containerFormat,
-                    tracksJson = encoded,
-                    hasArabicSubtitle = tracks.hasArabicSubtitle,
-                    subtitleCount = tracks.subtitleTracks.size,
-                    inspectedAt = tracks.inspectedAt
-                )
-            )
         }
     }
 
     suspend fun resolveInfoHashToDirectHttp(infoHash: String, fileIdx: Int?): String? {
         val prefs = preferencesFlow.first()
         val configured = prefs.resolverStates.filter { it.apiKey.isNotBlank() }
-        for (state in configured) {
-            val resolved = resolverClient.resolveInfoHashWithDebrid(
-                provider = state.provider,
-                apiKey = state.apiKey,
-                infoHash = infoHash,
-                fileIdx = fileIdx
-            ).getOrNull()
-            if (!resolved.isNullOrBlank()) return resolved
+        if (configured.isEmpty()) return null
+
+        if (configured.size == 1) {
+            val state = configured.first()
+            return withTimeoutOrNull(2_500L) {
+                resolverClient.resolveInfoHashWithDebrid(
+                    provider = state.provider,
+                    apiKey = state.apiKey,
+                    infoHash = infoHash,
+                    fileIdx = fileIdx
+                ).getOrNull()?.takeIf { it.isNotBlank() }
+            }
         }
-        return null
+
+        // Race all configured Debrid providers concurrently with a strict 2.5s budget!
+        return withTimeoutOrNull(2_500L) {
+            val winner = CompletableDeferred<String?>()
+            coroutineScope {
+                val remaining = java.util.concurrent.atomic.AtomicInteger(configured.size)
+                val jobs = configured.map { state ->
+                    launch(Dispatchers.IO) {
+                        val resolved = runCatching {
+                            resolverClient.resolveInfoHashWithDebrid(
+                                provider = state.provider,
+                                apiKey = state.apiKey,
+                                infoHash = infoHash,
+                                fileIdx = fileIdx
+                            ).getOrNull()?.takeIf { it.isNotBlank() }
+                        }.getOrNull()
+                        if (resolved != null) {
+                            winner.complete(resolved)
+                        } else if (remaining.decrementAndGet() == 0) {
+                            winner.complete(null)
+                        }
+                    }
+                }
+                val result = winner.await()
+                jobs.forEach { it.cancel() }
+                result
+            }
+        }
     }
 
     private fun injectDebridIntoAddonBaseUrl(
@@ -842,7 +899,26 @@ class StreamerRepository(
         return baseUrl
     }
 
-    suspend fun fetchSubtitles(type: String, id: String): List<SubtitleTrack> {
+    fun getCachedSubtitles(type: String, id: String): List<SubtitleTrack>? {
+        val key = "${type.lowercase(Locale.US)}:$id"
+        val entry = subtitleCache[key] ?: return null
+        if (System.currentTimeMillis() - entry.first > SUBTITLE_CACHE_TTL_MS) {
+            subtitleCache.remove(key)
+            return null
+        }
+        return entry.second
+    }
+
+    suspend fun fetchSubtitles(
+        type: String,
+        id: String,
+        forceRefresh: Boolean = false
+    ): List<SubtitleTrack> {
+        val cacheKey = "${type.lowercase(Locale.US)}:$id"
+        if (!forceRefresh) {
+            getCachedSubtitles(type, id)?.let { return it }
+        }
+
         val enabled = dao.getEnabledAddons()
         val subtitleAddons = enabled.filter { addon ->
             val manifest = runCatching {
@@ -885,7 +961,7 @@ class StreamerRepository(
         }
 
         // Always pin Arabic and preferred language subtitles at the very top (SubSource + OpenSubtitles + SubDL)
-        return tracks
+        val sorted = tracks
             .distinctBy { it.url }
             .sortedWith(
                 compareByDescending<SubtitleTrack> { it.languageCode == preferredLang }
@@ -893,6 +969,14 @@ class StreamerRepository(
                     .thenByDescending { it.providerName.startsWith("SubSource", ignoreCase = true) }
                     .thenByDescending { it.languageCode == "eng" }
             )
+        if (sorted.isNotEmpty()) {
+            subtitleCache[cacheKey] = System.currentTimeMillis() to sorted
+        }
+        return sorted
+    }
+
+    companion object {
+        private const val SUBTITLE_CACHE_TTL_MS = 10 * 60 * 1000L
     }
 
     suspend fun toggleFavorite(item: MediaItem) {
@@ -1001,6 +1085,7 @@ class StreamerRepository(
     suspend fun setSeasonZeroMode(mode: String) =
         preferencesManager.setSeasonZeroMode(mode)
     suspend fun setHttpDownloadSegments(count: Int) = downloadEngine.setHttpDownloadSegments(count)
+    suspend fun setTorrentDownloadEngine(engine: String) = downloadEngine.setTorrentDownloadEngine(engine)
     suspend fun setTurboNetworkMode(mode: String) {
         preferencesManager.setTurboNetworkMode(mode)
         val profile = NetworkProfileHelper.resolveProfile(context, mode)
@@ -1008,13 +1093,45 @@ class StreamerRepository(
     }
     suspend fun setWarmDhtOnStartup(enabled: Boolean) {
         preferencesManager.setWarmDhtOnStartup(enabled)
-        if (enabled) {
-            val profile = getCurrentNetworkProfile()
-            torrentEngine.prewarmSession(profile)
-        }
     }
     suspend fun setAutoSmartInspectTopLinks(enabled: Boolean) =
-        preferencesManager.setAutoSmartInspectTopLinks(enabled)
+        preferencesManager.setAutoSmartInspectTopLinks(false)
+
+    val torrServerStatusFlow: StateFlow<com.streamer.android.data.torrent.TorrServerStatus>
+        get() = torrentRouter.torrServerStatus
+
+    suspend fun setTorrentEngineMode(mode: String) {
+        preferencesManager.setTorrentEngineMode(mode)
+        val parsed = com.streamer.android.data.torrent.TorrentEngineMode.fromKey(mode)
+        if (parsed != com.streamer.android.data.torrent.TorrentEngineMode.BUILTIN_ONLY) {
+            val prefs = preferencesFlow.first()
+            torrentRouter.refreshTorrServerAvailability(
+                customUrl = if (parsed == com.streamer.android.data.torrent.TorrentEngineMode.EXTERNAL_TORRSERVE) prefs.torrServeUrl else null,
+                applyAutoTune = prefs.torrServeAutoTune
+            )
+        }
+    }
+
+    suspend fun setTorrServeUrl(url: String) {
+        preferencesManager.setTorrServeUrl(url)
+    }
+
+    suspend fun setTorrServeAutoTune(enabled: Boolean) {
+        preferencesManager.setTorrServeAutoTune(enabled)
+    }
+
+    suspend fun testAndTuneTorrServer(
+        customUrl: String?,
+        applyAutoTune: Boolean
+    ): com.streamer.android.data.torrent.TorrServerStatus {
+        if (!customUrl.isNullOrBlank()) {
+            preferencesManager.setTorrServeUrl(customUrl)
+        }
+        return torrentRouter.refreshTorrServerAvailability(
+            customUrl = customUrl,
+            applyAutoTune = applyAutoTune
+        )
+    }
 
     suspend fun saveAndSyncTrakt(
         username: String,
@@ -1741,6 +1858,50 @@ class StreamerRepository(
     }
     suspend fun deleteDownload(id: String) = downloadEngine.deleteDownload(id)
     suspend fun setMaxConcurrentDownloads(count: Int) = downloadEngine.setMaxConcurrentDownloads(count)
+    suspend fun toggleBoostDownload(id: String): Boolean = downloadEngine.toggleBoostDownload(id)
+
+    fun buildShareableDownloadLink(item: DownloadItemEntity): Pair<String, String>? =
+        DownloadManagerEngine.buildShareableDownloadLink(item)
+
+    suspend fun prepareProgressiveWatchSession(item: DownloadItemEntity): Result<PlaybackSession> {
+        return downloadEngine.prepareProgressiveWatchUrl(item.id).map { (playbackUrl, latestItem) ->
+            val resumeMs = resolveSavedPositionMsForDownload(latestItem)
+            val epId = latestItem.episodeId.takeIf { it.isNotBlank() }
+                ?: if (latestItem.mediaType == "series" && latestItem.season != null && latestItem.episode != null) {
+                    "${latestItem.mediaId}:${latestItem.season}:${latestItem.episode}"
+                } else {
+                    ""
+                }
+            val epLabel = if (latestItem.season != null && latestItem.episode != null) {
+                "${latestItem.mediaTitle} • S${latestItem.season}E${latestItem.episode}"
+            } else {
+                latestItem.mediaTitle
+            }
+            val isDirectOfflineFile = playbackUrl.startsWith("content://", ignoreCase = true) ||
+                playbackUrl.startsWith("file://", ignoreCase = true)
+            PlaybackSession(
+                streamUrl = playbackUrl,
+                infoHash = null,
+                fileIdx = null,
+                magnetUrl = null,
+                title = latestItem.mediaTitle,
+                mediaId = latestItem.mediaId,
+                mediaType = latestItem.mediaType,
+                episodeId = epId,
+                season = latestItem.season,
+                episode = latestItem.episode,
+                subtitleLabel = epLabel,
+                posterUrl = latestItem.posterUrl,
+                startPositionMs = resumeMs.coerceAtLeast(0L),
+                addonName = latestItem.addonName,
+                qualityBadge = latestItem.qualityBadge,
+                codecTag = latestItem.codecTag,
+                releaseGroup = latestItem.releaseGroup,
+                downloadId = latestItem.id,
+                isLocalOffline = isDirectOfflineFile
+            )
+        }
+    }
 
     suspend fun setCustomDownloadFolder(treeUri: String, displayName: String) {
         preferencesManager.setCustomDownloadFolder(treeUri, displayName)

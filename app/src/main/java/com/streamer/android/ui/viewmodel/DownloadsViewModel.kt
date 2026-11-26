@@ -101,7 +101,8 @@ data class ActiveDownloadUiItem(
     val totalSegments: Int = 0,
     val segmentProgress: List<Float> = emptyList(),
     val exportProgressPercent: Int = 0,
-    val isWaitingForNetwork: Boolean = false
+    val isWaitingForNetwork: Boolean = false,
+    val isBoosted: Boolean = false
 ) {
     val progressFraction: Float
         get() = when {
@@ -144,6 +145,7 @@ data class DownloadsUiState(
     val telemetry: DownloadTelemetrySnapshot = DownloadTelemetrySnapshot(),
     val maxConcurrentDownloads: Int = 3,
     val httpDownloadSegments: Int = 8,
+    val torrentDownloadEngine: String = "GHOST_LIBTORRENT",
     val storageFolderLabel: String = "Downloads/Streamer",
     val isCustomFolder: Boolean = false,
     val storageAccessStatus: StorageAccessStatus = StorageAccessStatus.READY_DEFAULT_MEDIASTORE,
@@ -258,10 +260,12 @@ class DownloadsViewModel(
                 totalSegments = live?.totalSegments ?: 0,
                 segmentProgress = live?.segmentProgress.orEmpty(),
                 exportProgressPercent = live?.exportProgressPercent ?: 0,
-                isWaitingForNetwork = live?.isWaitingForNetwork ?: telemetry.isWaitingForNetwork
+                isWaitingForNetwork = live?.isWaitingForNetwork ?: telemetry.isWaitingForNetwork,
+                isBoosted = live?.isBoosted == true || telemetry.boostedDownloadId == entity.id
             )
         }.sortedWith(
             compareBy<ActiveDownloadUiItem>(
+                { if (it.isBoosted) 0 else 1 },
                 { statusSortRank(it.status) },
                 { it.entity.createdAt }
             )
@@ -280,6 +284,7 @@ class DownloadsViewModel(
             telemetry = telemetry,
             maxConcurrentDownloads = prefs.maxConcurrentDownloads,
             httpDownloadSegments = prefs.httpDownloadSegments,
+            torrentDownloadEngine = prefs.torrentDownloadEngine,
             storageFolderLabel = repository.downloadStorageManager.getFriendlyFolderLabel(
                 prefs.customDownloadTreeUri,
                 prefs.customDownloadDisplayName
@@ -359,12 +364,56 @@ class DownloadsViewModel(
         }
     }
 
+    fun toggleBoost(id: String) {
+        viewModelScope.launch {
+            val enabled = repository.toggleBoostDownload(id)
+            _toastMessage.value = if (enabled) {
+                "تم تفعيل وضع التركيز السريع 🚀 على هذا التنزيل"
+            } else {
+                "تم إلغاء وضع التركيز السريع"
+            }
+        }
+    }
+
+    fun buildShareableLink(item: DownloadItemEntity): Pair<String, String>? =
+        repository.buildShareableDownloadLink(item)
+
+    fun startWatchWhileDownloading(
+        item: DownloadItemEntity,
+        onReady: () -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = repository.prepareProgressiveWatchSession(item)
+            result.fold(
+                onSuccess = { session ->
+                    repository.startPlaybackSession(session)
+                    onReady()
+                },
+                onFailure = { err ->
+                    _toastMessage.value = err.localizedMessage
+                        ?: "تعذر فتح المشاهدة أثناء التنزيل حالياً — انتظر ثوانٍ لبدء التحميل."
+                }
+            )
+        }
+    }
+
     fun setMaxConcurrentDownloads(count: Int) {
         viewModelScope.launch { repository.setMaxConcurrentDownloads(count.coerceIn(1, 6)) }
     }
 
     fun setHttpDownloadSegments(count: Int) {
         viewModelScope.launch { repository.setHttpDownloadSegments(count.coerceIn(2, 16)) }
+    }
+
+    fun setTorrentDownloadEngine(engine: String) {
+        viewModelScope.launch {
+            repository.setTorrentDownloadEngine(engine)
+            _toastMessage.value = if (engine.equals("TORRSERVE_HTTP", ignoreCase = true)) {
+                "محرك تنزيل التورنت: TorrServer HTTP ⚡"
+            } else {
+                "محرك تنزيل التورنت: Ghost-Downloader-3 ⚡"
+            }
+        }
     }
 
     fun onCustomFolderSelected(treeUri: Uri) {

@@ -204,6 +204,9 @@ fun CinemaMpvPlayerSurface(
     var horizontalSwipeDeltaMs by remember { mutableLongStateOf(0L) }
     var smoothPosMs by remember(session) { mutableLongStateOf(session.startPositionMs) }
     var seekLockUntilMs by remember(session) { mutableLongStateOf(0L) }
+    var pendingRelativeSeekTargetMs by remember(session) { mutableStateOf<Long?>(null) }
+    var pendingRelativeSeekDeltaMs by remember(session) { mutableLongStateOf(0L) }
+    var relativeSeekCommitJob by remember(session) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var isLongPress2x by remember { mutableStateOf(false) }
     var centerPulseVisible by remember { mutableStateOf(false) }
     var centerPulseIsPlaying by remember { mutableStateOf(true) }
@@ -216,6 +219,37 @@ fun CinemaMpvPlayerSurface(
     var seekFeedbackText by remember { mutableStateOf<String?>(null) }
     var episodeSwitchFeedback by remember { mutableStateOf<String?>(null) }
     var isSwitchingEpisode by remember { mutableStateOf(false) }
+
+    val triggerDebouncedRelativeSeek: (Long) -> Unit = { stepMs ->
+        val dur = mpvView.getDurationMs()
+        val basePos = pendingRelativeSeekTargetMs ?: mpvView.getCurrentPositionMs()
+        val rawTarget = (basePos + stepMs).coerceAtLeast(0L)
+        val clampedTarget = if (dur > 0L) rawTarget.coerceAtMost(dur) else rawTarget
+        pendingRelativeSeekTargetMs = clampedTarget
+        pendingRelativeSeekDeltaMs += stepMs
+        val totalSec = pendingRelativeSeekDeltaMs / 1000L
+        seekLockUntilMs = System.currentTimeMillis() + 650L
+        smoothPosMs = clampedTarget
+        seekFeedbackText = if (totalSec >= 0L) "+${totalSec}s ⏩" else "⏪ ${totalSec}s"
+        relativeSeekCommitJob?.cancel()
+        val isLocal = session.isLocalOffline ||
+            streamUrl.startsWith("content://", ignoreCase = true) ||
+            streamUrl.startsWith("file://", ignoreCase = true)
+        if (isLocal) {
+            mpvView.seekToMs(clampedTarget)
+            pendingRelativeSeekTargetMs = null
+            pendingRelativeSeekDeltaMs = 0L
+        } else {
+            relativeSeekCommitJob = scope.launch {
+                delay(220L)
+                val commitTarget = pendingRelativeSeekTargetMs ?: return@launch
+                pendingRelativeSeekTargetMs = null
+                pendingRelativeSeekDeltaMs = 0L
+                seekLockUntilMs = System.currentTimeMillis() + 650L
+                mpvView.seekToMs(commitTarget)
+            }
+        }
+    }
 
     // Sheets & Dialogs
     var showSubtitleStudio by remember { mutableStateOf(false) }
@@ -263,6 +297,27 @@ fun CinemaMpvPlayerSurface(
         }
     }
 
+    // Track whether the current stream has rendered its first ready frame (separates initial load from seek rebuffering)
+    var hasEverReachedReady by remember(streamUrl) { mutableStateOf(false) }
+    var startupElapsedMs by remember(streamUrl) { mutableLongStateOf(0L) }
+
+    LaunchedEffect(mpvState.isBuffering, mpvState.durationMs, mpvState.positionMs, mpvState.isPlaying) {
+        if (!hasEverReachedReady &&
+            ((!mpvState.isBuffering && mpvState.durationMs > 0L) || mpvState.positionMs > 0L)
+        ) {
+            hasEverReachedReady = true
+        }
+    }
+
+    LaunchedEffect(streamUrl, hasEverReachedReady, mpvState.errorMessage) {
+        if (hasEverReachedReady || mpvState.errorMessage != null) return@LaunchedEffect
+        val t0 = System.currentTimeMillis()
+        while (!hasEverReachedReady && mpvState.errorMessage == null) {
+            startupElapsedMs = System.currentTimeMillis() - t0
+            delay(100L)
+        }
+    }
+
     // Load media into native libmpv whenever streamUrl changes
     LaunchedEffect(streamUrl) {
         smoothPosMs = session.startPositionMs
@@ -273,12 +328,17 @@ fun CinemaMpvPlayerSurface(
         )
     }
 
-    // Fallback chapter scan if container chapters not immediately surfaced
+    // Fallback chapter scan ONLY for local offline files (never send competing Range/EOF seeks over TorrServer/HTTP streams;
+    // libmpv natively reads MKV/MP4 chapters from the active stream without extra requests!)
     LaunchedEffect(streamUrl) {
         parsedFallbackChapters = emptyList()
-        val parsed = MediaChapterParser.extractChapters(context, streamUrl, session.proxyHeaders)
-        if (parsed.isNotEmpty()) {
-            parsedFallbackChapters = parsed
+        val isLocalFile = streamUrl.startsWith("file://", ignoreCase = true) ||
+            streamUrl.startsWith("content://", ignoreCase = true)
+        if (isLocalFile) {
+            val parsed = MediaChapterParser.extractChapters(context, streamUrl, session.proxyHeaders)
+            if (parsed.isNotEmpty()) {
+                parsedFallbackChapters = parsed
+            }
         }
     }
 
@@ -390,27 +450,48 @@ fun CinemaMpvPlayerSurface(
         }
 
         val targetSubId = session.episodeId.ifBlank { session.mediaId }
-        val fetchedOnline = runCatching {
-            if (targetSubId.isNotBlank()) repository.fetchSubtitles(session.mediaType, targetSubId) else emptyList()
-        }.getOrDefault(emptyList())
+        val cachedOnline = if (targetSubId.isNotBlank()) {
+            repository.getCachedSubtitles(session.mediaType, targetSubId)
+        } else {
+            null
+        }
+
+        // Never compete with libmpv Frame-1 network fetch: wait for ready frame (or 2.2s cap) if not already cached!
+        val fetchedOnline = if (cachedOnline != null) {
+            cachedOnline
+        } else {
+            val waitStart = System.currentTimeMillis()
+            while (!hasEverReachedReady && System.currentTimeMillis() - waitStart < 2_200L) {
+                delay(120L)
+            }
+            runCatching {
+                if (targetSubId.isNotBlank()) repository.fetchSubtitles(session.mediaType, targetSubId) else emptyList()
+            }.getOrDefault(emptyList())
+        }
 
         availableSubtitles = (savedLocalTracks + fetchedOnline).distinctBy { it.id }
 
         // Only auto-pick online subtitle if no saved subtitle AND no embedded Arabic track is already playing in libass
-        val hasEmbeddedArabicActive = mpvView.state.value.subtitleTracks.any {
-            it.isSelected && (it.lang.startsWith("ar", ignoreCase = true) || it.title.contains("arab", ignoreCase = true))
-        }
         val autoPick = fetchedOnline.firstOrNull { it.languageCode == prefs.preferredSubtitleLang }
             ?: fetchedOnline.firstOrNull { it.isArabic }
-        if (autoPick != null && activeSubtitleId == null && !hasEmbeddedArabicActive) {
-            isLoadingSub = true
-            repository.subtitleParser.fetchAndParseUrl(autoPick.url, autoPick.extraHeaders).onSuccess { cues ->
-                parsedExternalCues = cues
-                activeSubtitleId = autoPick.id
-                mpvView.disableSubtitles()
-                subStatusMsg = "${autoPick.languageName} • ${autoPick.providerName}"
+        if (autoPick != null && activeSubtitleId == null) {
+            val subWaitStart = System.currentTimeMillis()
+            while (!hasEverReachedReady && System.currentTimeMillis() - subWaitStart < 1_500L) {
+                delay(120L)
             }
-            isLoadingSub = false
+            val hasEmbeddedArabicActive = mpvView.state.value.subtitleTracks.any {
+                it.isSelected && (it.lang.startsWith("ar", ignoreCase = true) || it.title.contains("arab", ignoreCase = true))
+            }
+            if (!hasEmbeddedArabicActive && activeSubtitleId == null) {
+                isLoadingSub = true
+                repository.subtitleParser.fetchAndParseUrl(autoPick.url, autoPick.extraHeaders).onSuccess { cues ->
+                    parsedExternalCues = cues
+                    activeSubtitleId = autoPick.id
+                    mpvView.disableSubtitles()
+                    subStatusMsg = "${autoPick.languageName} • ${autoPick.providerName}"
+                }
+                isLoadingSub = false
+            }
         }
     }
 
@@ -421,7 +502,7 @@ fun CinemaMpvPlayerSurface(
                 isRefreshingOnlineSubs = true
                 val existingLocal = availableSubtitles.filter { it.isLocalFile }
                 val fetchedOnline = runCatching {
-                    repository.fetchSubtitles(session.mediaType, targetSubId)
+                    repository.fetchSubtitles(session.mediaType, targetSubId, forceRefresh = true)
                 }.getOrDefault(emptyList())
                 availableSubtitles = (existingLocal + fetchedOnline).distinctBy { it.id }
                 subStatusMsg = if (fetchedOnline.isNotEmpty()) {
@@ -701,14 +782,7 @@ fun CinemaMpvPlayerSurface(
                 centerPulseToken++
             },
             onSeekRelative10s = { isForward ->
-                val dur = mpvView.getDurationMs()
-                val delta = if (isForward) 10_000L else -10_000L
-                val rawTarget = (mpvView.getCurrentPositionMs() + delta).coerceAtLeast(0L)
-                val target = if (dur > 0L) rawTarget.coerceAtMost(dur) else rawTarget
-                seekLockUntilMs = System.currentTimeMillis() + 500L
-                smoothPosMs = target
-                mpvView.seekToMs(target)
-                seekFeedbackText = if (isForward) "+10s ⏩" else "⏪ -10s"
+                triggerDebouncedRelativeSeek(if (isForward) 10_000L else -10_000L)
             },
             onHorizontalSwipeUpdate = { active, targetMs, deltaMs ->
                 isHorizontalSwiping = active
@@ -791,12 +865,45 @@ fun CinemaMpvPlayerSurface(
             }
         }
 
-        // Buffering Indicator
+        // Live Startup Stage HUD before first frame; compact spinner during mid-playback seek rebuffering
         if (isBuffering && playbackError == null) {
-            CircularProgressIndicator(
-                modifier = Modifier.align(Alignment.Center),
-                color = MaterialTheme.colorScheme.primary
-            )
+            if (!hasEverReachedReady) {
+                val startupStage = when {
+                    durationMs > 0L -> 3
+                    startupElapsedMs >= 700L || torrentTelemetry != null -> 2
+                    else -> 1
+                }
+                val engineBadge = when {
+                    torrentTelemetry != null && torrentTelemetry.fileName.contains("TorrServ", ignoreCase = true) -> "MPV • TorrServer"
+                    torrentTelemetry != null -> "MPV • BitTorrent"
+                    session.isLocalOffline -> "MPV • Offline"
+                    else -> "MPV • Direct"
+                }
+                PlayerStartupStageHud(
+                    isArabic = isArabic,
+                    engineBadge = engineBadge,
+                    stageIndex = startupStage,
+                    elapsedMs = startupElapsedMs,
+                    torrentTelemetry = torrentTelemetry,
+                    alternateEngineLabel = if (isArabic) "التبديل إلى ExoPlayer" else "Switch to ExoPlayer",
+                    onSwitchEngine = {
+                        scope.launch { repository.setPlayerEngine("EXO") }
+                    },
+                    onReconnect = {
+                        mpvView.loadMedia(
+                            streamUrl = streamUrl,
+                            startPositionMs = smoothPosMs,
+                            headers = session.proxyHeaders
+                        )
+                    },
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            } else {
+                CircularProgressIndicator(
+                    modifier = Modifier.align(Alignment.Center),
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
 
         // Horizontal Swipe-to-Seek Center Preview HUD
@@ -1294,10 +1401,7 @@ fun CinemaMpvPlayerSurface(
                             size = 54.dp,
                             iconSize = 30.dp,
                             onClick = {
-                                val target = (mpvView.getCurrentPositionMs() - 10_000L).coerceAtLeast(0L)
-                                smoothPosMs = target
-                                mpvView.seekToMs(target)
-                                seekFeedbackText = "⏪ -10s"
+                                triggerDebouncedRelativeSeek(-10_000L)
                             },
                             modifier = Modifier.testTag("player_replay_10")
                         )
@@ -1327,10 +1431,7 @@ fun CinemaMpvPlayerSurface(
                             size = 54.dp,
                             iconSize = 30.dp,
                             onClick = {
-                                val target = (mpvView.getCurrentPositionMs() + 10_000L).coerceAtMost(durationMs.coerceAtLeast(1L))
-                                smoothPosMs = target
-                                mpvView.seekToMs(target)
-                                seekFeedbackText = "+10s ⏩"
+                                triggerDebouncedRelativeSeek(10_000L)
                             },
                             modifier = Modifier.testTag("player_forward_10")
                         )

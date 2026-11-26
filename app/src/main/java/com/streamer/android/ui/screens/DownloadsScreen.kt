@@ -10,6 +10,11 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -53,7 +58,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.RocketLaunch
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tv
@@ -398,11 +409,13 @@ fun DownloadsScreen(
                 pausedCount = state.telemetry.pausedCount,
                 maxConcurrent = state.maxConcurrentDownloads,
                 httpSegments = state.httpDownloadSegments,
+                torrentDownloadEngine = state.torrentDownloadEngine,
                 folderLabel = state.storageFolderLabel,
                 isCustomFolder = state.isCustomFolder,
                 storageAccessStatus = state.storageAccessStatus,
                 onChangeConcurrency = { viewModel.setMaxConcurrentDownloads(it) },
                 onChangeHttpSegments = { viewModel.setHttpDownloadSegments(it) },
+                onChangeTorrentDownloadEngine = { viewModel.setTorrentDownloadEngine(it) },
                 onPauseAll = { viewModel.pauseAll() },
                 onResumeAll = { viewModel.resumeAll() },
                 onPickFolder = { folderPickerLauncher.launch(null) },
@@ -410,7 +423,29 @@ fun DownloadsScreen(
                 onPauseItem = { viewModel.pauseDownload(it) },
                 onResumeItem = { viewModel.resumeDownload(it) },
                 onRetryItem = { viewModel.retryDownload(it) },
-                onDeleteItem = { viewModel.deleteDownload(it) }
+                onDeleteItem = { viewModel.deleteDownload(it) },
+                onToggleBoostItem = { viewModel.toggleBoost(it) },
+                onShareItem = { entity ->
+                    val sharePair = viewModel.buildShareableLink(entity)
+                    if (sharePair != null) {
+                        val (title, url) = sharePair
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, title)
+                            putExtra(Intent.EXTRA_TEXT, "$title\n$url")
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(shareIntent, "مشاركة رابط التنزيل"))
+                        }.onFailure {
+                            Toast.makeText(context, "تعذر فتح قائمة المشاركة", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        Toast.makeText(context, "لا يوجد رابط متاح للمشاركة لهذا التنزيل", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onWatchItem = { entity ->
+                    viewModel.startWatchWhileDownloading(entity, onReady = onOpenPlayer)
+                }
             )
         }
     }
@@ -836,11 +871,13 @@ private fun ActiveTransfersTab(
     pausedCount: Int,
     maxConcurrent: Int,
     httpSegments: Int,
+    torrentDownloadEngine: String,
     folderLabel: String,
     isCustomFolder: Boolean,
     storageAccessStatus: StorageAccessStatus,
     onChangeConcurrency: (Int) -> Unit,
     onChangeHttpSegments: (Int) -> Unit,
+    onChangeTorrentDownloadEngine: (String) -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
     onPickFolder: () -> Unit,
@@ -848,19 +885,27 @@ private fun ActiveTransfersTab(
     onPauseItem: (String) -> Unit,
     onResumeItem: (String) -> Unit,
     onRetryItem: (String) -> Unit,
-    onDeleteItem: (String) -> Unit
+    onDeleteItem: (String) -> Unit,
+    onToggleBoostItem: (String) -> Unit,
+    onShareItem: (DownloadItemEntity) -> Unit,
+    onWatchItem: (DownloadItemEntity) -> Unit
 ) {
+    val needsStorageAttention = storageAccessStatus == StorageAccessStatus.NEEDS_SETUP ||
+        storageAccessStatus == StorageAccessStatus.CUSTOM_PERMISSION_REVOKED
+    // Collapsed by default so active downloads immediately appear at top!
+    var showDownloadSettings by rememberSaveable { mutableStateOf(false) }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1) Live Global Speed + Concurrency + Pause/Resume All Card
-        item(key = "speed_dashboard") {
+        // 1) Compact 1-row Speed + Pause/Resume + Collapsible Settings Toggle
+        item(key = "compact_speed_bar") {
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(16.dp),
                 color = CinemaSurface,
-                border = BorderStroke(1.dp, CinemaIndigo.copy(alpha = 0.45f)),
+                border = BorderStroke(1.dp, CinemaIndigo.copy(alpha = 0.4f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -868,238 +913,399 @@ private fun ActiveTransfersTab(
                         .background(
                             Brush.horizontalGradient(
                                 listOf(
-                                    CinemaIndigo.copy(alpha = 0.16f),
-                                    CyanAccent.copy(alpha = 0.08f)
+                                    CinemaIndigo.copy(alpha = 0.14f),
+                                    CyanAccent.copy(alpha = 0.06f)
                                 )
                             )
                         )
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
-                            Text(
-                                text = "إجمالي سرعة التنزيل",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = SlateText
-                            )
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = formatSpeedBps(totalSpeedBps),
-                                style = MaterialTheme.typography.headlineSmall,
+                                style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.ExtraBold,
                                 color = if (totalSpeedBps > 0L) EmeraldVerified else Color.White
                             )
-                        }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                text = "نشط: $activeCount • انتظار: $queuedCount",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = CyanAccent,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            if (pausedCount > 0) {
-                                Text(
-                                    text = "متوقف مؤقتاً: $pausedCount",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = GoldRating
-                                )
+                            val engineShort = if (torrentDownloadEngine.equals("TORRSERVE_HTTP", ignoreCase = true)) {
+                                "TorrServer HTTP"
+                            } else {
+                                "Ghost-BT ⚡"
                             }
-                        }
-                    }
-
-                    HorizontalDivider(color = GlassBorder)
-
-                    // Concurrency stepper (1..6)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "التنزيلات المتزامنة",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                            Text(
-                                text = "عدد الملفات التي تنزل معاً في نفس الوقت",
+                                text = "نشط: $activeCount • انتظار: $queuedCount • $engineShort",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = SlateText
+                                color = CyanAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = CinemaSurfaceVariant,
-                                border = BorderStroke(1.dp, GlassBorder),
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = maxConcurrent > 1) {
-                                        onChangeConcurrency(maxConcurrent - 1)
-                                    }
-                                    .testTag("concurrency_minus_button")
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
+                            if (items.isNotEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = GoldRating.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, GoldRating.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(onClick = onPauseAll)
+                                        .testTag("pause_all_downloads_button")
+                                ) {
                                     Icon(
-                                        imageVector = Icons.Filled.Remove,
-                                        contentDescription = "تقليل التنزيلات المتزامنة",
-                                        tint = if (maxConcurrent > 1) Color.White else SlateText,
-                                        modifier = Modifier.size(18.dp)
+                                        imageVector = Icons.Filled.Pause,
+                                        contentDescription = "إيقاف الكل",
+                                        tint = GoldRating,
+                                        modifier = Modifier.padding(8.dp).size(18.dp)
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = CinemaIndigo.copy(alpha = 0.28f),
+                                    border = BorderStroke(1.dp, CinemaIndigo.copy(alpha = 0.65f)),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(onClick = onResumeAll)
+                                        .testTag("resume_all_downloads_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.PlayArrow,
+                                        contentDescription = "استئناف الكل",
+                                        tint = Color.White,
+                                        modifier = Modifier.padding(8.dp).size(18.dp)
                                     )
                                 }
                             }
-                            Text(
-                                text = "$maxConcurrent",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = CyanAccent,
-                                modifier = Modifier.padding(horizontal = 6.dp)
-                            )
                             Surface(
-                                shape = CircleShape,
-                                color = CinemaSurfaceVariant,
-                                border = BorderStroke(1.dp, GlassBorder),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (showDownloadSettings) CyanAccent.copy(alpha = 0.18f) else CinemaSurfaceVariant,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (showDownloadSettings) CyanAccent else GlassBorder
+                                ),
                                 modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = maxConcurrent < 6) {
-                                        onChangeConcurrency(maxConcurrent + 1)
-                                    }
-                                    .testTag("concurrency_plus_button")
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { showDownloadSettings = !showDownloadSettings }
+                                    .testTag("toggle_download_settings_button")
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     Icon(
-                                        imageVector = Icons.Filled.Add,
-                                        contentDescription = "زيادة التنزيلات المتزامنة",
-                                        tint = if (maxConcurrent < 6) Color.White else SlateText,
-                                        modifier = Modifier.size(18.dp)
+                                        imageVector = Icons.Filled.Settings,
+                                        contentDescription = null,
+                                        tint = if (showDownloadSettings) CyanAccent else Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "إعدادات",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (showDownloadSettings) CyanAccent else Color.White
+                                    )
+                                    Icon(
+                                        imageVector = if (showDownloadSettings) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                        contentDescription = null,
+                                        tint = if (showDownloadSettings) CyanAccent else SlateText,
+                                        modifier = Modifier.size(16.dp)
                                     )
                                 }
                             }
                         }
                     }
 
-                    // Parallel Segments Stepper (2..16)
-                    HorizontalDivider(color = GlassBorder.copy(alpha = 0.6f))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                    // Collapsible Download Settings Panel (Engine Toggle + Concurrency + Segments + Save Folder)
+                    AnimatedVisibility(
+                        visible = showDownloadSettings,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "أجزاء التحميل المتوازية",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                            Text(
-                                text = "تقسيم كل ملف لاستغلال أقصى سرعة إنترنت (2–16)",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = SlateText
-                            )
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = CinemaSurfaceVariant,
-                                border = BorderStroke(1.dp, GlassBorder),
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = httpSegments > 2) {
-                                        onChangeHttpSegments((httpSegments - 2).coerceAtLeast(2))
-                                    }
-                                    .testTag("segments_minus_button")
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Remove,
-                                        contentDescription = "تقليل أجزاء التحميل",
-                                        tint = if (httpSegments > 2) Color.White else SlateText,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                            Text(
-                                text = "$httpSegments",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = EmeraldVerified,
-                                modifier = Modifier.padding(horizontal = 6.dp)
-                            )
-                            Surface(
-                                shape = CircleShape,
-                                color = CinemaSurfaceVariant,
-                                border = BorderStroke(1.dp, GlassBorder),
-                                modifier = Modifier
-                                    .size(38.dp)
-                                    .clip(CircleShape)
-                                    .clickable(enabled = httpSegments < 16) {
-                                        onChangeHttpSegments((httpSegments + 2).coerceAtMost(16))
-                                    }
-                                    .testTag("segments_plus_button")
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Add,
-                                        contentDescription = "زيادة أجزاء التحميل",
-                                        tint = if (httpSegments < 16) Color.White else SlateText,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Global Pause All / Resume All buttons
-                    if (items.isNotEmpty()) {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            OutlinedButton(
-                                onClick = onPauseAll,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("pause_all_downloads_button"),
-                                border = BorderStroke(1.dp, GoldRating.copy(alpha = 0.6f))
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Pause,
-                                    contentDescription = null,
-                                    tint = GoldRating,
-                                    modifier = Modifier.size(18.dp)
+                            HorizontalDivider(color = GlassBorder)
+
+                            // A) Torrent Download Engine Toggle (Ghost-Downloader-3 vs TorrServer HTTP)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Bolt,
+                                        contentDescription = null,
+                                        tint = EmeraldVerified,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "محرك تنزيل التورنت",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                                Text(
+                                    text = "اختر بين خوارزمية Ghost-Downloader-3 المباشرة أو السحب السريع عبر TorrServer المدمج",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SlateText
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("إيقاف الكل", color = GoldRating, fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    val isGhost = !torrentDownloadEngine.equals("TORRSERVE_HTTP", ignoreCase = true)
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isGhost) EmeraldVerified.copy(alpha = 0.16f) else CinemaSurfaceVariant,
+                                        border = BorderStroke(1.dp, if (isGhost) EmeraldVerified else GlassBorder),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onChangeTorrentDownloadEngine("GHOST_LIBTORRENT") }
+                                            .testTag("download_engine_ghost_button")
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                                        ) {
+                                            Text(
+                                                text = "Ghost-Downloader-3 ⚡",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (isGhost) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (isGhost) EmeraldVerified else Color.White,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (!isGhost) CyanAccent.copy(alpha = 0.16f) else CinemaSurfaceVariant,
+                                        border = BorderStroke(1.dp, if (!isGhost) CyanAccent else GlassBorder),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onChangeTorrentDownloadEngine("TORRSERVE_HTTP") }
+                                            .testTag("download_engine_torrserve_button")
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                                        ) {
+                                            Text(
+                                                text = "TorrServer HTTP ⚡",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (!isGhost) FontWeight.Bold else FontWeight.Medium,
+                                                color = if (!isGhost) CyanAccent else Color.White,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                            Button(
-                                onClick = onResumeAll,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("resume_all_downloads_button"),
-                                colors = ButtonDefaults.buttonColors(containerColor = CinemaIndigo)
+
+                            HorizontalDivider(color = GlassBorder.copy(alpha = 0.6f))
+
+                            // B) Concurrency Stepper (1..6)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "التنزيلات المتزامنة",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = "عدد الملفات التي تنزل معاً (1–6)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = SlateText
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = CinemaSurfaceVariant,
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = maxConcurrent > 1) {
+                                                onChangeConcurrency(maxConcurrent - 1)
+                                            }
+                                            .testTag("concurrency_minus_button")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Remove,
+                                                contentDescription = "تقليل التنزيلات المتزامنة",
+                                                tint = if (maxConcurrent > 1) Color.White else SlateText,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "$maxConcurrent",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = CyanAccent,
+                                        modifier = Modifier.padding(horizontal = 6.dp)
+                                    )
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = CinemaSurfaceVariant,
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = maxConcurrent < 6) {
+                                                onChangeConcurrency(maxConcurrent + 1)
+                                            }
+                                            .testTag("concurrency_plus_button")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Add,
+                                                contentDescription = "زيادة التنزيلات المتزامنة",
+                                                tint = if (maxConcurrent < 6) Color.White else SlateText,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = GlassBorder.copy(alpha = 0.6f))
+
+                            // C) Parallel HTTP Segments Stepper (2..16)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "أجزاء التحميل المتوازية (HTTP)",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = "تقسيم ديناميكي بأسلوب Ghost-Downloader-3 (2–16)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = SlateText
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = CinemaSurfaceVariant,
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = httpSegments > 2) {
+                                                onChangeHttpSegments((httpSegments - 2).coerceAtLeast(2))
+                                            }
+                                            .testTag("segments_minus_button")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Remove,
+                                                contentDescription = "تقليل أجزاء التحميل",
+                                                tint = if (httpSegments > 2) Color.White else SlateText,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "$httpSegments",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = EmeraldVerified,
+                                        modifier = Modifier.padding(horizontal = 6.dp)
+                                    )
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = CinemaSurfaceVariant,
+                                        border = BorderStroke(1.dp, GlassBorder),
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = httpSegments < 16) {
+                                                onChangeHttpSegments((httpSegments + 2).coerceAtMost(16))
+                                            }
+                                            .testTag("segments_plus_button")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Add,
+                                                contentDescription = "زيادة أجزاء التحميل",
+                                                tint = if (httpSegments < 16) Color.White else SlateText,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider(color = GlassBorder.copy(alpha = 0.6f))
+
+                            // D) Save Folder Picker
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.PlayArrow,
+                                    imageVector = Icons.Filled.FolderOpen,
                                     contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
+                                    tint = CyanAccent,
+                                    modifier = Modifier.size(20.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("استئناف الكل", fontWeight = FontWeight.Bold)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "مجلد الحفظ: $folderLabel",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isCustomFolder) {
+                                    TextButton(onClick = onResetFolder) {
+                                        Text("افتراضي", color = SlateText, fontSize = 12.sp)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onPickFolder,
+                                    modifier = Modifier.testTag("change_download_folder_button"),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    border = BorderStroke(1.dp, GlassBorder)
+                                ) {
+                                    Text("تغيير", color = Color.White, fontSize = 12.sp)
+                                }
                             }
                         }
                     }
@@ -1107,88 +1313,51 @@ private fun ActiveTransfersTab(
             }
         }
 
-        // 2) Storage Folder Picker Card with live Write-Access Status
-        item(key = "storage_folder_card") {
-            val needsAttention = storageAccessStatus == StorageAccessStatus.NEEDS_SETUP ||
-                storageAccessStatus == StorageAccessStatus.CUSTOM_PERMISSION_REVOKED
-            val statusTint = if (needsAttention) AmberWarning else EmeraldVerified
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = CinemaSurface,
-                border = BorderStroke(1.dp, if (needsAttention) AmberWarning.copy(alpha = 0.6f) else GlassBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+        // Urgent Storage Permission Warning ONLY if folder access is missing/revoked
+        if (needsStorageAttention) {
+            item(key = "storage_warning_banner") {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = AmberWarning.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.6f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = if (needsAttention) Icons.Filled.Warning else Icons.Filled.FolderOpen,
-                        contentDescription = null,
-                        tint = if (needsAttention) AmberWarning else CyanAccent,
-                        modifier = Modifier.size(24.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "مجلد حفظ التنزيلات",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = SlateText
-                        )
-                        Text(
-                            text = folderLabel,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = when (storageAccessStatus) {
-                                StorageAccessStatus.CUSTOM_PERMISSION_REVOKED ->
-                                    "صلاحية الكتابة ملغاة — اضغط لمنح الصلاحية ومنع توقف الحفظ عند 95%"
-                                StorageAccessStatus.NEEDS_SETUP ->
-                                    "يرجى تأكيد مجلد الحفظ ومنح صلاحية الكتابة قبل التنزيل"
-                                StorageAccessStatus.READY_CUSTOM_SAF ->
-                                    "✓ مجلد مخصص مُصرّح له بالحفظ والكتابة"
-                                StorageAccessStatus.READY_DEFAULT_MEDIASTORE ->
-                                    "✓ مُعتمد • يعمل تلقائياً بدون صلاحية إضافية"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = statusTint.copy(alpha = 0.92f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (isCustomFolder) {
-                        TextButton(onClick = onResetFolder) {
-                            Text("افتراضي", color = SlateText, fontSize = 12.sp)
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = onPickFolder,
-                        modifier = Modifier.testTag("change_download_folder_button"),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        border = BorderStroke(1.dp, if (needsAttention) AmberWarning else GlassBorder)
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text(
-                            text = if (needsAttention) "منح الصلاحية" else "تغيير المجلد",
-                            color = if (needsAttention) AmberWarning else Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = if (needsAttention) FontWeight.Bold else FontWeight.Medium
+                        Icon(
+                            imageVector = Icons.Filled.Warning,
+                            contentDescription = null,
+                            tint = AmberWarning,
+                            modifier = Modifier.size(22.dp)
                         )
+                        Text(
+                            text = "يرجى منح صلاحية الكتابة لمجلد الحفظ لإكمال التنزيل",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = onPickFolder,
+                            colors = ButtonDefaults.buttonColors(containerColor = AmberWarning, contentColor = Color.Black),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("منح الصلاحية", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
         }
 
-        // 3) Active / Queued / Paused Transfer Cards
+        // 2) Active / Queued / Paused / Failed Transfer Cards IMMEDIATELY at top!
         if (items.isEmpty()) {
             item(key = "empty_active") {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 36.dp),
+                        .padding(vertical = 44.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
@@ -1199,7 +1368,7 @@ private fun ActiveTransfersTab(
                             imageVector = Icons.Filled.Download,
                             contentDescription = null,
                             tint = SlateText,
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier.size(42.dp)
                         )
                         Text(
                             text = "لا توجد تنزيلات جارية حالياً",
@@ -1208,7 +1377,7 @@ private fun ActiveTransfersTab(
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "أي فيلم أو حلقة تبدأ تنزيلها ستظهر هنا بالسرعة والتقدم المباشر.",
+                            text = "أي فيلم أو حلقة تبدأ تنزيلها ستظهر هنا فوراً بالسرعة والتقدم المباشر.",
                             style = MaterialTheme.typography.bodySmall,
                             color = SlateText
                         )
@@ -1222,7 +1391,10 @@ private fun ActiveTransfersTab(
                     onPause = { onPauseItem(activeItem.entity.id) },
                     onResume = { onResumeItem(activeItem.entity.id) },
                     onRetry = { onRetryItem(activeItem.entity.id) },
-                    onDelete = { onDeleteItem(activeItem.entity.id) }
+                    onDelete = { onDeleteItem(activeItem.entity.id) },
+                    onToggleBoost = { onToggleBoostItem(activeItem.entity.id) },
+                    onShare = { onShareItem(activeItem.entity) },
+                    onWatch = { onWatchItem(activeItem.entity) }
                 )
             }
         }
@@ -1237,7 +1409,10 @@ private fun ActiveTransferCard(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onRetry: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onToggleBoost: () -> Unit,
+    onShare: () -> Unit,
+    onWatch: () -> Unit
 ) {
     val entity = item.entity
     val isWaitingNet = item.isWaitingForNetwork && item.status == DownloadStatus.DOWNLOADING
@@ -1267,10 +1442,13 @@ private fun ActiveTransferCard(
         String.format(Locale.US, " • S%02dE%02d", entity.season, entity.episode)
     } else ""
 
+    val cardBorderWidth = if (item.isBoosted) 1.5.dp else 1.dp
+    val cardBorderColor = if (item.isBoosted) GoldRating.copy(alpha = 0.85f) else statusColor.copy(alpha = 0.35f)
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = CinemaSurface,
-        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f)),
+        border = BorderStroke(cardBorderWidth, cardBorderColor),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("active_download_card_${entity.id}")
@@ -1302,30 +1480,62 @@ private fun ActiveTransferCard(
                     )
                 }
 
-                // Shared Swarm indicator when sister episodes share ONE live torrent connection!
-                if (item.isSharedSwarm) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = CyanAccent.copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.5f))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (item.isBoosted) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = GoldRating.copy(alpha = 0.2f),
+                            border = BorderStroke(1.dp, GoldRating.copy(alpha = 0.8f))
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Hub,
-                                contentDescription = null,
-                                tint = CyanAccent,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = "حزمة مشتركة",
-                                color = CyanAccent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.RocketLaunch,
+                                    contentDescription = null,
+                                    tint = GoldRating,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "وضع التركيز",
+                                    color = GoldRating,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                        }
+                    }
+
+                    // Shared Swarm indicator when sister episodes share ONE live torrent connection!
+                    if (item.isSharedSwarm) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = CyanAccent.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Hub,
+                                    contentDescription = null,
+                                    tint = CyanAccent,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "حزمة مشتركة",
+                                    color = CyanAccent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
                 }
@@ -1421,6 +1631,125 @@ private fun ActiveTransferCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = CrimsonError
                 )
+            }
+
+            // Smart Quick-Actions Row: Watch While Downloading | Boost Focus | Share Link
+            if (item.status != DownloadStatus.EXPORTING) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // 1) Watch While Downloading (plays downloaded portion immediately)
+                    if (item.status != DownloadStatus.FAILED) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = EmeraldVerified.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, EmeraldVerified.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .weight(1.15f)
+                                .heightIn(min = 42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onWatch)
+                                .testTag("watch_downloading_${entity.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = "مشاهدة أثناء التنزيل",
+                                    tint = EmeraldVerified,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "مشاهدة الآن",
+                                    color = EmeraldVerified,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        // 2) Boost / Focus Mode toggle
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (item.isBoosted) GoldRating else GoldRating.copy(alpha = 0.14f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (item.isBoosted) GoldRating else GoldRating.copy(alpha = 0.5f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = onToggleBoost)
+                                .testTag("boost_download_${entity.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.RocketLaunch,
+                                    contentDescription = if (item.isBoosted) "إلغاء التركيز" else "تفعيل التركيز السريع",
+                                    tint = if (item.isBoosted) Color.Black else GoldRating,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (item.isBoosted) "مُركّز" else "تركيز",
+                                    color = if (item.isBoosted) Color.Black else GoldRating,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+
+                    // 3) Share Download Link (direct HTTP URL or enriched magnet)
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = CyanAccent.copy(alpha = 0.13f),
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .heightIn(min = 42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onShare)
+                            .testTag("share_download_${entity.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Share,
+                                contentDescription = "مشاركة رابط التنزيل",
+                                tint = CyanAccent,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            if (item.status == DownloadStatus.FAILED) {
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "مشاركة الرابط",
+                                    color = CyanAccent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // Controls Row

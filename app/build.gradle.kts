@@ -21,8 +21,8 @@ android {
         applicationId = "com.aistudio.streamer.ynkzpv"
         minSdk = 26
         targetSdk = 36
-        versionCode = 310
-        versionName = "3.1.0"
+        versionCode = 440
+        versionName = "4.4.0"
     }
 
     signingConfigs {
@@ -60,8 +60,13 @@ android {
 
     packaging {
         jniLibs {
+            useLegacyPackaging = true
             pickFirsts += "lib/*/libc++_shared.so"
         }
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 
@@ -92,6 +97,7 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.exoplayer.dash)
+    implementation(libs.androidx.media3.datasource.okhttp)
     implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.common)
     implementation(libs.jellyfin.media3.ffmpeg.decoder)
@@ -102,8 +108,12 @@ dependencies {
     implementation(libs.libtorrent4j.android.arm)
     implementation(libs.libtorrent4j.android.x8664)
     implementation(libs.libtorrent4j.android.x86)
+    implementation(files("libs/webtor-engine.aar"))
 
     debugImplementation(libs.androidx.ui.tooling)
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }
 
 val copySignedApkToRepo by tasks.registering {
@@ -112,7 +122,7 @@ val copySignedApkToRepo by tasks.registering {
         if (!builtApk.exists()) {
             throw GradleException("Built APK not found at: ${builtApk.absolutePath}")
         }
-        val versionTag = "v3.1.0"
+        val versionTag = "v4.4.0"
 
         // A) Export full uncompressed signed APK directly into app-apk-full/ for direct AI Studio download
         val fullDir = rootProject.file("app-apk-full")
@@ -174,11 +184,12 @@ val copySignedApkToRepo by tasks.registering {
             """
             Streamer Android $versionTag (النسخة الكاملة $fullApkMb MB)
             ================================================
-            الجديد في هذا التحديث ($versionTag):
-            - تسريع بدء المشاهدة الفوري (Instant Startup & Warm-Handle Handoff): تسخين شبكة DHT تلقائياً عند فتح التطبيق، إلغاء إسقاط الأقران (Zero Peer-Drop)، وإبقاء أفضل روابط التورنت المفحوصة دافئة للانتقال المباشر للتشغيل في ثوانٍ مع تخزين مؤقت تكيّفي ذكي (2.2 MB) وتمرير روابط 302 CDN النهائية.
-            - تسريع التحميل الفائق (Adaptive Turbo Downloads): وضع تيربو تكيّفي يضاعف الاتصالات (حتى 400 اتصال و16 جزء HTTP متوازي على الواي فاي) ويتكيف تلقائياً لتوفير البطارية والبيانات على بيانات الهاتف، مع كاش مشترك لمعلومات التورنت وتمرير روابط CDN المباشرة.
-            - كشف شبه مضمون للترجمات المدمجة (4-Tier Cascade): مسح فوري لملفات الترجمة الجانبية (.srt/.ass) بدون تحميل فيديو، ودعم Real-Debrid mediaInfos، وإلغاء مهلة فشل 98% عبر قراءة جراحية للقطعة الأولى من التورنت دون إسقاط الأقران، ومحلل MKV/MP4 مطوّر (Chained SeekHead + FlagEnabled/SDH + elng/tx3g) مع استنتاج ذكي للغة النص من الحوار الفعلي (Cluster Sniffer) وفلتر سريع «عربي مدمج».
-            - تصنيف أسرع الروابط بدقة عالية (TOPSIS Speed-First + Qiu–Srikant + Peak EWMA): فحص تدريجي ذكي تلقائي لأفضل 3–5 روابط (5 على الواي فاي و3 على بيانات الهاتف) مع قياس Server TTFB الحقيقي واستبعاد مرحلة الإحماء وحفظ سمعة الخوادم في قاعدة البيانات.
+            الجديد في هذا التحديث ($versionTag) — تسريع التنزيل التوربو + ميزات التنزيل الذكي:
+            - تسريع بداية التنزيل وصعود التدفق: حفظ جدول DHT بين الجلسات، سباق جلب .torrent عبر HTTPS بالتوازي مع بدء الجلسة، رفع الخيوط الأولية للـ HTTP المتعدد إلى 8 مع إيقاظ فوري وتجاوز قفل الاختناق المؤقت، وتوحيد فحص Range لطلب واحد.
+            - المشاهدة أثناء التنزيل (مشاهدة الآن ▶): تشغيل الجزء الذي تم تنزيله فوراً داخل المشغّل بينما يواصل التطبيق التنزيل مع إعطاء أولوية للقطع القادمة أمام موضع المشاهدة (للتورنت و HTTP معاً دون تحميل مزدوج).
+            - وضع التركيز السريع (تركيز 🚀): توجيه كامل أولوية الشبكة وسرعة الحزمة المشتركة نحو حلقة أو فيلم واحد محدد لإكماله بأسرع وقت أثناء تنزيل مجموعة حلقات.
+            - مشاركة رابط التنزيل (مشاركة 🔗): مشاركة الرابط المباشر أو رابط Magnet غني بالتراكرز لأي تنزيل جارٍ أو متوقف أو في الانتظار لفتحه أو تنزيله في أي مكان آخر.
+            - بالإضافة إلى محرك Webtor-Core المدمج (المستوى 2) وترقية libtorrent4j و MPV من v4.3.0.
 
             ملاحظة: النسخة الكاملة غير المضغوطة موجودة أيضاً في مجلد app-apk-full/Streamer-${versionTag}-signed.apk عند تنزيل المشروع مباشرة من AI Studio.
 

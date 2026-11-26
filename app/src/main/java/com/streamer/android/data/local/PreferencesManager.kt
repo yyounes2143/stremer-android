@@ -48,9 +48,13 @@ data class UserPreferences(
     val downloadStorageConfirmed: Boolean = false,
     val continueWatchingAutoAdvance: Boolean = true,
     val seasonZeroMode: String = "HIDE", // HIDE (default) or SPECIALS_END
-    val turboNetworkMode: String = "ADAPTIVE", // ADAPTIVE (Wi-Fi Turbo / Mobile Lite), ALWAYS, SAVER
+    val turboNetworkMode: String = "ADAPTIVE", // ADAPTIVE (Wi-Fi Turbo / Mobile Lite), ALWAYS_TURBO, DATA_SAVER
     val warmDhtOnStartup: Boolean = true,
-    val autoSmartInspectTopLinks: Boolean = true,
+    val autoSmartInspectTopLinks: Boolean = false,
+    val torrentEngineMode: String = "EMBEDDED_TORRSERVE", // EMBEDDED_TORRSERVE, EXTERNAL_TORRSERVE, BUILTIN_ONLY
+    val torrServeUrl: String = "http://127.0.0.1:8090",
+    val torrServeAutoTune: Boolean = true,
+    val torrentDownloadEngine: String = "GHOST_LIBTORRENT", // GHOST_LIBTORRENT or TORRSERVE_HTTP
     val resolverStates: List<ResolverState> = emptyList()
 )
 
@@ -89,6 +93,10 @@ class PreferencesManager(private val context: Context) {
         val TURBO_NETWORK_MODE = stringPreferencesKey("turbo_network_mode")
         val WARM_DHT_ON_STARTUP = booleanPreferencesKey("warm_dht_on_startup")
         val AUTO_SMART_INSPECT_TOP_LINKS = booleanPreferencesKey("auto_smart_inspect_top_links")
+        val TORRENT_ENGINE_MODE = stringPreferencesKey("torrent_engine_mode")
+        val TORRSERVE_URL = stringPreferencesKey("torrserve_url")
+        val TORRSERVE_AUTO_TUNE = booleanPreferencesKey("torrserve_auto_tune")
+        val TORRENT_DOWNLOAD_ENGINE = stringPreferencesKey("torrent_download_engine")
 
         fun resolverKey(provider: ResolverProvider) = stringPreferencesKey("resolver_key_${provider.id}")
         fun resolverVerified(provider: ResolverProvider) = booleanPreferencesKey("resolver_verified_${provider.id}")
@@ -136,7 +144,11 @@ class PreferencesManager(private val context: Context) {
             seasonZeroMode = prefs[Keys.SEASON_ZERO_MODE] ?: "HIDE",
             turboNetworkMode = prefs[Keys.TURBO_NETWORK_MODE] ?: "ADAPTIVE",
             warmDhtOnStartup = prefs[Keys.WARM_DHT_ON_STARTUP] ?: true,
-            autoSmartInspectTopLinks = prefs[Keys.AUTO_SMART_INSPECT_TOP_LINKS] ?: true,
+            autoSmartInspectTopLinks = false,
+            torrentEngineMode = prefs[Keys.TORRENT_ENGINE_MODE] ?: "EMBEDDED_TORRSERVE",
+            torrServeUrl = prefs[Keys.TORRSERVE_URL]?.takeIf { it.isNotBlank() } ?: "http://127.0.0.1:8090",
+            torrServeAutoTune = prefs[Keys.TORRSERVE_AUTO_TUNE] ?: true,
+            torrentDownloadEngine = prefs[Keys.TORRENT_DOWNLOAD_ENGINE] ?: "GHOST_LIBTORRENT",
             resolverStates = resolvers
         )
     }
@@ -340,9 +352,9 @@ class PreferencesManager(private val context: Context) {
     }
 
     suspend fun setTurboNetworkMode(mode: String) {
-        val clean = when (mode.uppercase()) {
-            "ALWAYS" -> "ALWAYS"
-            "SAVER" -> "SAVER"
+        val clean = when (mode.trim().uppercase()) {
+            "ALWAYS", "ALWAYS_TURBO" -> "ALWAYS_TURBO"
+            "SAVER", "DATA_SAVER" -> "DATA_SAVER"
             else -> "ADAPTIVE"
         }
         context.streamerDataStore.edit { prefs ->
@@ -359,6 +371,40 @@ class PreferencesManager(private val context: Context) {
     suspend fun setAutoSmartInspectTopLinks(enabled: Boolean) {
         context.streamerDataStore.edit { prefs ->
             prefs[Keys.AUTO_SMART_INSPECT_TOP_LINKS] = enabled
+        }
+    }
+
+    suspend fun setTorrentEngineMode(mode: String) {
+        val clean = when (mode.trim().uppercase()) {
+            "BUILTIN_ONLY", "BUILTIN" -> "BUILTIN_ONLY"
+            "EXTERNAL_TORRSERVE", "TORRSERVE_ONLY", "TORRSERVE" -> "EXTERNAL_TORRSERVE"
+            else -> "EMBEDDED_TORRSERVE"
+        }
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.TORRENT_ENGINE_MODE] = clean
+        }
+    }
+
+    suspend fun setTorrentDownloadEngine(engine: String) {
+        val clean = when (engine.trim().uppercase()) {
+            "TORRSERVE_HTTP", "TORRSERVE" -> "TORRSERVE_HTTP"
+            else -> "GHOST_LIBTORRENT"
+        }
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.TORRENT_DOWNLOAD_ENGINE] = clean
+        }
+    }
+
+    suspend fun setTorrServeUrl(url: String) {
+        val clean = url.trim().ifBlank { "http://127.0.0.1:8090" }
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.TORRSERVE_URL] = clean
+        }
+    }
+
+    suspend fun setTorrServeAutoTune(enabled: Boolean) {
+        context.streamerDataStore.edit { prefs ->
+            prefs[Keys.TORRSERVE_AUTO_TUNE] = enabled
         }
     }
 }

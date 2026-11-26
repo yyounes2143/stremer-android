@@ -120,7 +120,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
@@ -182,7 +182,7 @@ fun PlayerScreen(
     val scope = rememberCoroutineScope()
 
     val prefs by repository.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
-    val torrentState by repository.torrentEngine.state.collectAsStateWithLifecycle()
+    val torrentState by repository.torrentRouter.state.collectAsStateWithLifecycle()
 
     // Auto-landscape + immersive fullscreen while watching, cleanly restored on exit
     var isLandscape by remember { mutableStateOf(true) }
@@ -233,7 +233,13 @@ fun PlayerScreen(
     LaunchedEffect(session) {
         resolutionError = null
         playableHttpUrl = null
-        staleReadyUrl = (repository.torrentEngine.state.value as? TorrentStreamState.Ready)?.localHttpUrl
+        val sameStreamAlreadyActive = extractedHash != null &&
+            repository.torrentRouter.isSameStreamActive(extractedHash, session.fileIdx)
+        staleReadyUrl = if (sameStreamAlreadyActive) {
+            null
+        } else {
+            (repository.torrentRouter.state.value as? TorrentStreamState.Ready)?.localHttpUrl
+        }
 
         if (isLocalOfflineStream) {
             if (session.streamUrl.isNotBlank()) {
@@ -249,21 +255,36 @@ fun PlayerScreen(
         }
 
         if (session.mediaType == "series") {
-            repository.savePreferredSourceFromSession(session, isManualPin = false)
+            scope.launch { repository.savePreferredSourceFromSession(session, isManualPin = false) }
         }
 
         if (!isTorrentMode && session.streamUrl.startsWith("http", ignoreCase = true)) {
-            playableHttpUrl = session.streamUrl
+            // Instant 0ms handoff using any already-resolved post-302 CDN URL while OkHttp pool stays warm
+            playableHttpUrl = repository.getCachedFinalCdnUrl(session.streamUrl) ?: session.streamUrl
         } else if (extractedHash != null) {
+            // If tap-time warmup already reached Ready for THIS exact torrent, attach in 0ms!
+            if (sameStreamAlreadyActive) {
+                val curReady = repository.torrentRouter.state.value as? TorrentStreamState.Ready
+                if (curReady != null) {
+                    playableHttpUrl = curReady.localHttpUrl
+                    return@LaunchedEffect
+                }
+            }
+
             isResolvingDebrid = true
-            val debridUrl = repository.resolveInfoHashToDirectHttp(extractedHash, session.fileIdx)
+            val warmedUrl = repository.awaitWarmupDirectUrl(session, timeoutMs = 2_600L)
+                ?: if (!repository.torrentRouter.isSameStreamActive(extractedHash, session.fileIdx)) {
+                    repository.resolveInfoHashToDirectHttp(extractedHash, session.fileIdx)
+                } else {
+                    null
+                }
             isResolvingDebrid = false
-            if (!debridUrl.isNullOrBlank()) {
-                playableHttpUrl = debridUrl
+
+            if (!warmedUrl.isNullOrBlank()) {
+                playableHttpUrl = warmedUrl
             } else {
-                // Start real embedded libtorrent4j P2P sequential streaming engine!
-                // Reuses live swarm & peers automatically when switching fileIdx in the same Season Pack!
-                repository.torrentEngine.startTorrentStream(
+                // Deduplicated: attaches seamlessly if tap-time warmup already started this stream!
+                repository.torrentRouter.startTorrentStream(
                     infoHash = extractedHash,
                     magnetUri = session.magnetUrl ?: session.streamUrl,
                     fileIdx = session.fileIdx,
@@ -295,7 +316,7 @@ fun PlayerScreen(
 
     DisposableEffect(Unit) {
         onDispose {
-            repository.torrentEngine.stopAndCleanup()
+            repository.torrentRouter.stopAndCleanup()
         }
     }
 
@@ -583,6 +604,9 @@ private fun CinemaExoPlayerSurface(
     var isHorizontalSwiping by remember { mutableStateOf(false) }
     var horizontalSwipeTargetMs by remember { mutableLongStateOf(0L) }
     var horizontalSwipeDeltaMs by remember { mutableLongStateOf(0L) }
+    var pendingExoSeekTargetMs by remember(session) { mutableStateOf<Long?>(null) }
+    var pendingExoSeekDeltaMs by remember(session) { mutableLongStateOf(0L) }
+    var exoSeekCommitJob by remember(session) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var isLongPress2x by remember { mutableStateOf(false) }
     var centerPulseVisible by remember { mutableStateOf(false) }
     var centerPulseIsPlaying by remember { mutableStateOf(true) }
@@ -630,7 +654,7 @@ private fun CinemaExoPlayerSurface(
                 isRefreshingOnlineSubs = true
                 val existingLocal = availableSubtitles.filter { it.isLocalFile }
                 val fetchedOnline = runCatching {
-                    repository.fetchSubtitles(session.mediaType, targetSubId)
+                    repository.fetchSubtitles(session.mediaType, targetSubId, forceRefresh = true)
                 }.getOrDefault(emptyList())
                 availableSubtitles = (existingLocal + fetchedOnline).distinctBy { it.id }
                 subStatusMsg = if (fetchedOnline.isNotEmpty()) {
@@ -766,12 +790,17 @@ private fun CinemaExoPlayerSurface(
         }
     }
 
-    // Extract MKV / MP4 Chapters asynchronously without delaying playback startup
+    // Extract MKV / MP4 Chapters ONLY for local offline files — never issue competing HTTP Range/EOF
+    // requests against TorrServer or live streams while ExoPlayer is parsing headers and duration!
     LaunchedEffect(streamUrl) {
         chapters = emptyList()
-        val parsed = MediaChapterParser.extractChapters(context, streamUrl, session.proxyHeaders)
-        if (parsed.isNotEmpty()) {
-            chapters = parsed
+        val isLocalFile = streamUrl.startsWith("file://", ignoreCase = true) ||
+            streamUrl.startsWith("content://", ignoreCase = true)
+        if (isLocalFile) {
+            val parsed = MediaChapterParser.extractChapters(context, streamUrl, session.proxyHeaders)
+            if (parsed.isNotEmpty()) {
+                chapters = parsed
+            }
         }
     }
 
@@ -785,11 +814,9 @@ private fun CinemaExoPlayerSurface(
             ?: session.proxyHeaders["user-agent"]
             ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+        // Shared OkHttp HTTP/2 + TLS pooled DataSource: reuses pre-warmed CDN sockets!
+        val httpDataSourceFactory = OkHttpDataSource.Factory(repository.streamingOkHttpClient)
             .setUserAgent(userAgent)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(20_000)
-            .setReadTimeoutMs(30_000)
             .setDefaultRequestProperties(headers)
 
         val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
@@ -828,11 +855,12 @@ private fun CinemaExoPlayerSurface(
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                20_000, // minBufferMs (steady 20s cushion for smooth P2P streaming)
-                60_000, // maxBufferMs (deep 60s buffer absorbs internet fluctuations)
-                2_000,  // bufferForPlaybackMs (snappy start once pre-buffered)
-                4_000   // bufferForPlaybackAfterRebufferMs (prevents rapid stop-start stuttering)
+                12_000, // minBufferMs (steady cushion for smooth P2P/HTTP streaming)
+                45_000, // maxBufferMs (absorbs internet fluctuations without wasting RAM)
+                250,    // bufferForPlaybackMs (250ms instant Frame-1 launch!)
+                1_000   // bufferForPlaybackAfterRebufferMs (snappy rebuffer recovery)
             )
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         ExoPlayer.Builder(context, renderersFactory)
@@ -851,6 +879,17 @@ private fun CinemaExoPlayerSurface(
             }
     }
 
+    // Track elapsed startup latency until first ready frame so Live Startup Stage HUD stays transparent
+    var startupElapsedMs by remember(streamUrl, decoderMode) { mutableLongStateOf(0L) }
+    LaunchedEffect(streamUrl, decoderMode, hasEverReachedReady, playbackError) {
+        if (hasEverReachedReady || playbackError != null) return@LaunchedEffect
+        val t0 = System.currentTimeMillis()
+        while (!hasEverReachedReady && playbackError == null) {
+            startupElapsedMs = System.currentTimeMillis() - t0
+            delay(100L)
+        }
+    }
+
     // Load ExoPlayer stream cleanly (preserves exact position when switching DecoderMode live!)
     LaunchedEffect(exoPlayer, streamUrl) {
         playbackError = null
@@ -865,7 +904,8 @@ private fun CinemaExoPlayerSurface(
         exoPlayer.prepare()
     }
 
-    // Load saved local offline subtitles FIRST (works with 0 internet!), then fetch online addons if available
+    // Load saved local offline subtitles & cached online subtitles immediately (0 network contention!),
+    // deferring any uncached online addon HTTP calls until Frame 1 is ready (capped at 2.2s).
     LaunchedEffect(session.mediaId, session.episodeId, session.downloadId) {
         val savedLocalTracks = if (!session.downloadId.isNullOrBlank()) {
             repository.getSubtitlesForDownload(session.downloadId).map { sub ->
@@ -897,18 +937,36 @@ private fun CinemaExoPlayerSurface(
             }
         }
 
-        // Fetch online subtitles when streaming or when internet is available
         val targetSubId = session.episodeId.ifBlank { session.mediaId }
-        val fetchedOnline = runCatching {
-            if (targetSubId.isNotBlank()) repository.fetchSubtitles(session.mediaType, targetSubId) else emptyList()
-        }.getOrDefault(emptyList())
+        val cachedOnline = if (targetSubId.isNotBlank()) {
+            repository.getCachedSubtitles(session.mediaType, targetSubId)
+        } else {
+            null
+        }
+
+        // Wait until first frame renders (or 2.2s max) before hitting online subtitle servers!
+        val fetchedOnline = if (cachedOnline != null) {
+            cachedOnline
+        } else {
+            val waitStart = System.currentTimeMillis()
+            while (!hasEverReachedReady && System.currentTimeMillis() - waitStart < 2_200L) {
+                delay(120L)
+            }
+            runCatching {
+                if (targetSubId.isNotBlank()) repository.fetchSubtitles(session.mediaType, targetSubId) else emptyList()
+            }.getOrDefault(emptyList())
+        }
 
         availableSubtitles = (savedLocalTracks + fetchedOnline).distinctBy { it.id }
 
-        // Auto-select preferred online subtitle if no local offline subtitle was already loaded
+        // Auto-select preferred online subtitle ONLY after first frame (or 1.5s cap) so SRT download never slows Frame 1
         val autoPick = fetchedOnline.firstOrNull { it.languageCode == prefs.preferredSubtitleLang }
             ?: fetchedOnline.firstOrNull { it.isArabic }
         if (autoPick != null && activeSubtitleId == null && activeEmbeddedKey == null) {
+            val subWaitStart = System.currentTimeMillis()
+            while (!hasEverReachedReady && System.currentTimeMillis() - subWaitStart < 1_500L) {
+                delay(120L)
+            }
             isLoadingSub = true
             repository.subtitleParser.fetchAndParseUrl(autoPick.url, autoPick.extraHeaders).onSuccess { cues ->
                 parsedExternalCues = cues
@@ -1363,11 +1421,28 @@ private fun CinemaExoPlayerSurface(
             onSeekRelative10s = { isForward ->
                 val dur = exoPlayer.duration.coerceAtLeast(0L)
                 val delta = if (isForward) 10_000L else -10_000L
-                val rawTarget = (exoPlayer.currentPosition + delta).coerceAtLeast(0L)
+                val basePos = pendingExoSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+                val rawTarget = (basePos + delta).coerceAtLeast(0L)
                 val target = if (dur > 0L) rawTarget.coerceAtMost(dur) else rawTarget
+                pendingExoSeekTargetMs = target
+                pendingExoSeekDeltaMs += delta
+                val totalSec = pendingExoSeekDeltaMs / 1000L
                 currentPosMs = target
-                exoPlayer.seekTo(target)
-                seekFeedbackText = if (isForward) "+10s ⏩" else "⏪ -10s"
+                seekFeedbackText = if (totalSec >= 0L) "+${totalSec}s ⏩" else "⏪ ${totalSec}s"
+                exoSeekCommitJob?.cancel()
+                if (session.isLocalOffline) {
+                    exoPlayer.seekTo(target)
+                    pendingExoSeekTargetMs = null
+                    pendingExoSeekDeltaMs = 0L
+                } else {
+                    exoSeekCommitJob = scope.launch {
+                        delay(220L)
+                        val commitTarget = pendingExoSeekTargetMs ?: return@launch
+                        pendingExoSeekTargetMs = null
+                        pendingExoSeekDeltaMs = 0L
+                        exoPlayer.seekTo(commitTarget)
+                    }
+                }
             },
             onHorizontalSwipeUpdate = { active, targetMs, deltaMs ->
                 isHorizontalSwiping = active
@@ -1449,12 +1524,45 @@ private fun CinemaExoPlayerSurface(
             }
         }
 
-        // Buffering Indicator
+        // Live Startup Stage HUD before first frame; compact spinner for mid-playback seeks
         if (isBuffering && playbackError == null) {
-            CircularProgressIndicator(
-                modifier = Modifier.align(Alignment.Center),
-                color = MaterialTheme.colorScheme.primary
-            )
+            if (!hasEverReachedReady) {
+                val startupStage = when {
+                    durationMs > 0L -> 3
+                    startupElapsedMs >= 700L || torrentTelemetry != null -> 2
+                    else -> 1
+                }
+                val engineBadge = when {
+                    torrentTelemetry != null && torrentTelemetry.fileName.contains("TorrServ", ignoreCase = true) -> "Exo • TorrServer"
+                    torrentTelemetry != null -> "Exo • BitTorrent"
+                    session.isLocalOffline -> "Exo • Offline"
+                    else -> "Exo • HTTP/2"
+                }
+                PlayerStartupStageHud(
+                    isArabic = isArabic,
+                    engineBadge = engineBadge,
+                    stageIndex = startupStage,
+                    elapsedMs = startupElapsedMs,
+                    torrentTelemetry = torrentTelemetry,
+                    alternateEngineLabel = if (isArabic) "التبديل إلى MPV" else "Switch to MPV",
+                    onSwitchEngine = {
+                        scope.launch { repository.setPlayerEngine("MPV") }
+                    },
+                    onReconnect = {
+                        runCatching {
+                            exoPlayer.stop()
+                            exoPlayer.prepare()
+                            exoPlayer.play()
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            } else {
+                CircularProgressIndicator(
+                    modifier = Modifier.align(Alignment.Center),
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
         }
 
         // Horizontal Swipe-to-Seek Center Preview HUD
@@ -1947,9 +2055,27 @@ private fun CinemaExoPlayerSurface(
                         size = 54.dp,
                         iconSize = 30.dp,
                         onClick = {
-                            val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                            exoPlayer.seekTo(target)
-                            seekFeedbackText = "⏪ -10s"
+                            val basePos = pendingExoSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+                            val target = (basePos - 10_000L).coerceAtLeast(0L)
+                            pendingExoSeekTargetMs = target
+                            pendingExoSeekDeltaMs -= 10_000L
+                            val totalSec = pendingExoSeekDeltaMs / 1000L
+                            currentPosMs = target
+                            seekFeedbackText = if (totalSec >= 0L) "+${totalSec}s ⏩" else "⏪ ${totalSec}s"
+                            exoSeekCommitJob?.cancel()
+                            if (session.isLocalOffline) {
+                                exoPlayer.seekTo(target)
+                                pendingExoSeekTargetMs = null
+                                pendingExoSeekDeltaMs = 0L
+                            } else {
+                                exoSeekCommitJob = scope.launch {
+                                    delay(220L)
+                                    val commitTarget = pendingExoSeekTargetMs ?: return@launch
+                                    pendingExoSeekTargetMs = null
+                                    pendingExoSeekDeltaMs = 0L
+                                    exoPlayer.seekTo(commitTarget)
+                                }
+                            }
                         },
                         modifier = Modifier.testTag("player_replay_10")
                     )
@@ -1981,9 +2107,28 @@ private fun CinemaExoPlayerSurface(
                         size = 54.dp,
                         iconSize = 30.dp,
                         onClick = {
-                            val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(durationMs.coerceAtLeast(1L))
-                            exoPlayer.seekTo(target)
-                            seekFeedbackText = "+10s ⏩"
+                            val dur = exoPlayer.duration.coerceAtLeast(durationMs).coerceAtLeast(1L)
+                            val basePos = pendingExoSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+                            val target = (basePos + 10_000L).coerceAtMost(dur)
+                            pendingExoSeekTargetMs = target
+                            pendingExoSeekDeltaMs += 10_000L
+                            val totalSec = pendingExoSeekDeltaMs / 1000L
+                            currentPosMs = target
+                            seekFeedbackText = if (totalSec >= 0L) "+${totalSec}s ⏩" else "⏪ ${totalSec}s"
+                            exoSeekCommitJob?.cancel()
+                            if (session.isLocalOffline) {
+                                exoPlayer.seekTo(target)
+                                pendingExoSeekTargetMs = null
+                                pendingExoSeekDeltaMs = 0L
+                            } else {
+                                exoSeekCommitJob = scope.launch {
+                                    delay(220L)
+                                    val commitTarget = pendingExoSeekTargetMs ?: return@launch
+                                    pendingExoSeekTargetMs = null
+                                    pendingExoSeekDeltaMs = 0L
+                                    exoPlayer.seekTo(commitTarget)
+                                }
+                            }
                         },
                         modifier = Modifier.testTag("player_forward_10")
                     )

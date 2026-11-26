@@ -45,6 +45,14 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
     private val _isVerifyingSubsource = MutableStateFlow(false)
     val isVerifyingSubsource: StateFlow<Boolean> = _isVerifyingSubsource.asStateFlow()
 
+    val torrServerStatus = repository.torrServerStatusFlow
+
+    private val _isTestingTorrServer = MutableStateFlow(false)
+    val isTestingTorrServer: StateFlow<Boolean> = _isTestingTorrServer.asStateFlow()
+
+    private val _torrServerMessage = MutableStateFlow<String?>(null)
+    val torrServerMessage: StateFlow<String?> = _torrServerMessage.asStateFlow()
+
     init {
         viewModelScope.launch {
             repository.initializeDefaults()
@@ -139,6 +147,10 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
         viewModelScope.launch { repository.setHttpDownloadSegments(count.coerceIn(2, 16)) }
     }
 
+    fun setTorrentDownloadEngine(engine: String) {
+        viewModelScope.launch { repository.setTorrentDownloadEngine(engine) }
+    }
+
     fun setMaxConcurrentDownloads(count: Int) {
         viewModelScope.launch { repository.setMaxConcurrentDownloads(count.coerceIn(1, 6)) }
     }
@@ -151,8 +163,40 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
         viewModelScope.launch { repository.setWarmDhtOnStartup(enabled) }
     }
 
-    fun setAutoSmartInspectTopLinks(enabled: Boolean) {
-        viewModelScope.launch { repository.setAutoSmartInspectTopLinks(enabled) }
+    fun setTorrentEngineMode(mode: String) {
+        viewModelScope.launch { repository.setTorrentEngineMode(mode) }
+    }
+
+    fun setTorrServeUrl(url: String) {
+        viewModelScope.launch { repository.setTorrServeUrl(url) }
+    }
+
+    fun setTorrServeAutoTune(enabled: Boolean) {
+        viewModelScope.launch { repository.setTorrServeAutoTune(enabled) }
+    }
+
+    fun testAndTuneTorrServer(url: String?, applyAutoTune: Boolean) {
+        viewModelScope.launch {
+            _isTestingTorrServer.value = true
+            _torrServerMessage.value = null
+            val status = repository.testAndTuneTorrServer(url, applyAutoTune)
+            _torrServerMessage.value = if (status.isAvailable) {
+                val tunedSuffix = if (status.tunedForInstantStart) " • مضبوط للبث الفوري ✓" else ""
+                val kind = when {
+                    !url.isNullOrBlank() -> "TorrServe الخارجي"
+                    status.version.contains("Webtor", ignoreCase = true) -> "Webtor-Core المدمج"
+                    else -> "TorrServer المدمج"
+                }
+                "متصل بـ $kind (${status.version}) خلال ${status.latencyMs}ms$tunedSuffix"
+            } else {
+                if (url.isNullOrBlank()) {
+                    "تعذّر تشغيل المحرك المدمج حالياً — سيُستخدم محرك libtorrent المطوّر تلقائياً"
+                } else {
+                    "خادم TorrServe غير متصل على ${status.baseUrl}"
+                }
+            }
+            _isTestingTorrServer.value = false
+        }
     }
 
     fun onCustomDownloadFolderSelected(treeUri: Uri) {

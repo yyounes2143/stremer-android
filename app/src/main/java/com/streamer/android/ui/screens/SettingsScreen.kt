@@ -99,6 +99,9 @@ fun SettingsScreen(
     val traktMessage by viewModel.traktMessage.collectAsStateWithLifecycle()
     val subsourceMessage by viewModel.subsourceMessage.collectAsStateWithLifecycle()
     val isVerifyingSubsource by viewModel.isVerifyingSubsource.collectAsStateWithLifecycle()
+    val torrServerStatus by viewModel.torrServerStatus.collectAsStateWithLifecycle()
+    val isTestingTorrServer by viewModel.isTestingTorrServer.collectAsStateWithLifecycle()
+    val torrServerMessage by viewModel.torrServerMessage.collectAsStateWithLifecycle()
 
     var showSubtitleLangDialog by remember { mutableStateOf(false) }
     var showSubsourceDialog by remember { mutableStateOf(false) }
@@ -430,66 +433,248 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = GlassBorder.copy(alpha = 0.5f))
 
-                    // 1C) Warm Persistent DHT on App Launch
-                    Row(
+                    // 1C) Embedded TorrServer MatriX.151 (Default) vs External TorrServe vs Fallback
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        val activeEngineMode = com.streamer.android.data.torrent.TorrentEngineMode.fromKey(preferences.torrentEngineMode)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(
-                                text = if (isAr) "تسخين شبكة التورنت (DHT) عند فتح التطبيق" else "Pre-warm BitTorrent DHT on launch",
+                                text = if (isAr) "محرك بث التورنت (Webtor-Core المدمج)" else "Torrent Stream Engine (Embedded Webtor-Core)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
                             )
-                            Text(
-                                text = if (isAr) {
-                                    "يجهّز جدول العقد في الخلفية ليبدأ تشغيل وفحص التورنت خلال ثانيتين"
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (torrServerStatus.isAvailable) {
+                                    EmeraldVerified.copy(alpha = 0.16f)
                                 } else {
-                                    "Warms DHT routing table in background for 1-2s instant P2P startup"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                                    CinemaSurfaceVariant
+                                }
+                            ) {
+                                Text(
+                                    text = if (torrServerStatus.isAvailable) {
+                                        val isWebtor = torrServerStatus.version.contains("Webtor", ignoreCase = true)
+                                        if (isWebtor) {
+                                            if (isAr) "Webtor-Core متصل ✓" else "Webtor-Core Online ✓"
+                                        } else {
+                                            if (isAr) "TorrServer متصل ✓" else "TorrServer Online ✓"
+                                        }
+                                    } else {
+                                        if (isAr) "وضع libtorrent المطوّر" else "Enhanced Fallback"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = if (torrServerStatus.isAvailable) EmeraldVerified else SlateText,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Switch(
-                            checked = preferences.warmDhtOnStartup,
-                            onCheckedChange = viewModel::setWarmDhtOnStartup,
-                            modifier = Modifier.testTag("settings_warm_dht_switch")
+
+                        Text(
+                            text = if (isAr) {
+                                "محرك Webtor-Core مدمج (anacrolix/torrent + Responsive + Linger + Warmup) يعمل داخل ذاكرة RAM لتشغيل فوري وتقديم خاطف بدون أي تطبيق خارجي، مع محرك libtorrent المطوّر كاحتياط."
+                            } else {
+                                "Embedded Webtor-Core (anacrolix/torrent + Responsive + Linger + Warmup) runs in RAM for instant start and sub-2s seeking with zero external apps, backed by enhanced libtorrent fallback."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val engineModes = listOf(
+                                "EMBEDDED_TORRSERVE" to (if (isAr) "Webtor مدمج ⚡" else "Webtor ⚡"),
+                                "EXTERNAL_TORRSERVE" to (if (isAr) "خارجي" else "External"),
+                                "BUILTIN_ONLY" to (if (isAr) "libtorrent ⚡" else "libtorrent")
+                            )
+                            engineModes.forEach { (key, label) ->
+                                val selected = activeEngineMode.key.equals(key, ignoreCase = true)
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) EmeraldVerified.copy(alpha = 0.16f) else CinemaSurfaceVariant,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) EmeraldVerified else GlassBorder
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { viewModel.setTorrentEngineMode(key) }
+                                        .testTag("settings_engine_mode_${key.lowercase()}")
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                            ),
+                                            color = if (selected) EmeraldVerified else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (activeEngineMode != com.streamer.android.data.torrent.TorrentEngineMode.BUILTIN_ONLY) {
+                            var torrUrlDraft by remember(preferences.torrServeUrl) {
+                                mutableStateOf(preferences.torrServeUrl)
+                            }
+                            if (activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.EXTERNAL_TORRSERVE) {
+                                OutlinedTextField(
+                                    value = torrUrlDraft,
+                                    onValueChange = { torrUrlDraft = it },
+                                    label = {
+                                        Text(if (isAr) "عنوان خادم TorrServe الخارجي" else "External TorrServe URL")
+                                    },
+                                    placeholder = { Text("http://127.0.0.1:8090") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_torrserve_url_input")
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    val urlToTest = if (activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.EXTERNAL_TORRSERVE) {
+                                        torrUrlDraft
+                                    } else {
+                                        null
+                                    }
+                                    viewModel.testAndTuneTorrServer(
+                                        url = urlToTest,
+                                        applyAutoTune = preferences.torrServeAutoTune
+                                    )
+                                },
+                                enabled = !isTestingTorrServer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_torrserve_test_button")
+                            ) {
+                                if (isTestingTorrServer) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Bolt,
+                                        contentDescription = null,
+                                        tint = EmeraldVerified,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = if (activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.EMBEDDED_TORRSERVE) {
+                                        if (isAr) "فحص جاهزية Webtor-Core المدمج" else "Check Embedded Webtor-Core"
+                                    } else {
+                                        if (isAr) "اختبار الاتصال وضبط السرعة" else "Test Connection & Apply Fast Tuning"
+                                    },
+                                    color = EmeraldVerified
+                                )
+                            }
+
+                            torrServerMessage?.let { msg ->
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (torrServerStatus.isAvailable) EmeraldVerified else AmberWarning
+                                )
+                            }
+                        }
                     }
 
                     HorizontalDivider(color = GlassBorder.copy(alpha = 0.5f))
 
-                    // 1D) Auto Smart-Inspect top 3-5 links on Episode Open
-                    Row(
+                    // 1D) Torrent Download Engine Selector (Ghost-Downloader-3 vs TorrServer HTTP)
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (isAr) "الفحص الذكي التلقائي لأفضل 3–5 روابط" else "Auto Smart-Inspect top 3–5 links",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = if (isAr) {
-                                    "يرتّب الروابط حسب الأسرع (TOPSIS) ويكشف الترجمات المدمجة ويجهّز أفضل رابطين للتشغيل الفوري تلقائياً"
-                                } else {
-                                    "Auto-ranks by TOPSIS speed, detects embedded subs & pre-warms top 2 links"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Switch(
-                            checked = preferences.autoSmartInspectTopLinks,
-                            onCheckedChange = viewModel::setAutoSmartInspectTopLinks,
-                            modifier = Modifier.testTag("settings_auto_smart_inspect_switch")
+                        Text(
+                            text = if (isAr) "محرك تنزيل التورنت" else "Torrent Download Engine",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
+                        Text(
+                            text = if (isAr) {
+                                "اختر بين أسلوب Ghost-Downloader-3 المباشر بدون قيود (الافتراضي) أو السحب عبر TorrServer HTTP"
+                            } else {
+                                "Switch between Ghost-Downloader-3 pure libtorrent (Default) or TorrServer HTTP stream downloading"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            val isGhost = !preferences.torrentDownloadEngine.equals("TORRSERVE_HTTP", ignoreCase = true)
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isGhost) EmeraldVerified.copy(alpha = 0.16f) else CinemaSurfaceVariant,
+                                border = BorderStroke(1.dp, if (isGhost) EmeraldVerified else GlassBorder),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { viewModel.setTorrentDownloadEngine("GHOST_LIBTORRENT") }
+                                    .testTag("settings_dl_engine_ghost")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = "Ghost-Downloader-3 ⚡",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (isGhost) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (isGhost) EmeraldVerified else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (!isGhost) CyanAccent.copy(alpha = 0.16f) else CinemaSurfaceVariant,
+                                border = BorderStroke(1.dp, if (!isGhost) CyanAccent else GlassBorder),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { viewModel.setTorrentDownloadEngine("TORRSERVE_HTTP") }
+                                    .testTag("settings_dl_engine_torrserve")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = "TorrServer HTTP ⚡",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (!isGhost) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (!isGhost) CyanAccent else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     HorizontalDivider(color = GlassBorder.copy(alpha = 0.5f))

@@ -13,7 +13,6 @@ import com.streamer.android.data.model.StremioMetaResponse
 import com.streamer.android.data.model.StremioStreamsResponse
 import com.streamer.android.data.model.StremioSubtitlesResponse
 import com.streamer.android.data.model.SubtitleTrack
-import com.streamer.android.data.probe.MediaContainerHeaderParser
 import com.streamer.android.data.torrent.EpisodeFilenameParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -274,12 +273,6 @@ class StremioApiClient(
                     streamDescription = stream.description,
                     filename = stream.behaviorHints?.filename
                 )
-                val hintedLangs = MediaContainerHeaderParser.extractHintedLanguagesFromText(
-                    title = stream.title ?: stream.name,
-                    description = stream.description,
-                    filename = stream.behaviorHints?.filename
-                )
-
                 ResolvedStream(
                     id = "${addonName}_${id}_${hash ?: idx}_$idx",
                     addonName = addonName,
@@ -306,7 +299,7 @@ class StremioApiClient(
                     sources = stream.sources,
                     proxyHeaders = proxyHeaders,
                     isSeasonPack = isPack,
-                    hintedSubtitleLangs = hintedLangs
+                    hintedSubtitleLangs = emptyList()
                 )
             }
         }

@@ -204,13 +204,20 @@ class AdaptiveTelemetryAndTopsis(
 
         val liveMeasuredBitsPerSec = measuredProbeSpeedBps.toDouble() * 8.0
         val blendedBitsPerSec = when {
-            liveMeasuredBitsPerSec > 500_000.0 && piece0Verified ->
-                maxOf(liveMeasuredBitsPerSec * 1.15, estimatedSwarmBitsPerSec * 0.65 + liveMeasuredBitsPerSec * 0.55)
+            // Stage 2 actually measured real live transfer speed -> TRUST REALITY!
+            // Never let fake/stale tracker seeder counts inflate a slow 100 KB/s swarm into "EXCELLENT"!
+            piece0Verified && liveMeasuredBitsPerSec > 0.0 -> {
+                val realPlusRamp = liveMeasuredBitsPerSec * 1.25
+                val cappedEstimate = minOf(estimatedSwarmBitsPerSec, liveMeasuredBitsPerSec * 1.45)
+                maxOf(liveMeasuredBitsPerSec, realPlusRamp * 0.75 + cappedEstimate * 0.25)
+            }
+            // Stage 2 ran and verified Piece 0, but libtorrent reported 0 B/s payload rate (very slow burst)
             piece0Verified && verifiedLivePeers > 0 ->
-                estimatedSwarmBitsPerSec * 1.12
+                minOf(estimatedSwarmBitsPerSec * 0.55, 4_500_000.0)
+            // Stage 1 only (tracker scrape before live deep probe)
             verifiedLivePeers == 0 && measuredProbeSpeedBps == 0L && seeders > 0 ->
                 estimatedSwarmBitsPerSec
-            else -> estimatedSwarmBitsPerSec * 0.85
+            else -> estimatedSwarmBitsPerSec * 0.70
         }
 
         return (blendedBitsPerSec / requiredBitrateBps.coerceAtLeast(800_000.0)).coerceIn(0.0, 15.0)

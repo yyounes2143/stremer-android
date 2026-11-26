@@ -52,10 +52,10 @@ object NetworkProfileHelper {
                 autoProbeTopCount = 5,
                 httpProbeBytes = 1_048_576, // 1 MB single-request joint probe (256 KB warmup + 768 KB tail goodput)
                 httpWarmupDiscardBytes = 262_144, // Discard first 256 KB TCP Slow Start
-                streamingMaxConnections = 320,
-                streamingConnectionSpeed = 100,
-                bulkDownloadMaxConnections = 400,
-                bulkDownloadConnectionSpeed = 120,
+                streamingMaxConnections = 360,
+                streamingConnectionSpeed = 120,
+                bulkDownloadMaxConnections = 500,
+                bulkDownloadConnectionSpeed = 160,
                 maxHttpSegmentsCap = 16
             )
         } else {
