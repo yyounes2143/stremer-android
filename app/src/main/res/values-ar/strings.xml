@@ -4,4 +4,15 @@
     <string name="nav_discover">استكشاف</string>
     <string name="nav_library">المكتبة</string>
     <string name="nav_settings">الإعدادات</string>
+    <string name="search_placeholder">ابحث عن أفلام، مسلسلات، إضافات…</string>
+    <string name="continue_watching">متابعة المشاهدة</string>
+    <string name="popular_movies">الأفلام الرائجة</string>
+    <string name="popular_series">المسلسلات الرائجة</string>
+    <string name="stremio_addons">إضافات Stremio</string>
+    <string name="universal_resolvers">المحللات الشاملة</string>
+    <string name="trakt_sync">مزامنة Trakt</string>
+    <string name="subtitles_title">الترجمة</string>
+    <string name="resolve_streams">جلب الروابط</string>
+    <string name="open_external_player">مشغّل خارجي</string>
+    <string name="cast_stream">البث على الشاشة</string>
 </resources>

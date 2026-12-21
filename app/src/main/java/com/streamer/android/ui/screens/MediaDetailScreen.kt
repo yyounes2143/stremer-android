@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -159,6 +160,7 @@ fun MediaDetailScreen(
             is DetailUiState.Success -> {
                 val detail = state.detail
                 val item = detail.item
+                val streamLookupMediaId = item.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) } ?: item.id
                 val seasons = remember(detail.episodes, preferences.seasonZeroMode) {
                     val allRaw = detail.episodes.map { it.season }.distinct().sorted()
                     val regular = allRaw.filter { it > 0 }
@@ -170,13 +172,15 @@ fun MediaDetailScreen(
                         else -> regular // Default HIDE: Season 0 completely hidden, always starts at Season 1!
                     }
                 }
-                val defaultInitialSeason = remember(seasons) {
-                    seasons.firstOrNull { it > 0 } ?: seasons.firstOrNull() ?: 1
+                val defaultInitialSeason = remember(seasons, detail.initialSelectedSeason) {
+                    val preferred = detail.initialSelectedSeason
+                    if (preferred != null && preferred in seasons) preferred
+                    else seasons.firstOrNull { it > 0 } ?: seasons.firstOrNull() ?: 1
                 }
-                var selectedSeason by rememberSaveable(seasons) {
+                var selectedSeason by rememberSaveable(seasons, defaultInitialSeason) {
                     mutableIntStateOf(defaultInitialSeason)
                 }
-                LaunchedEffect(seasons) {
+                LaunchedEffect(seasons, defaultInitialSeason) {
                     if (seasons.isNotEmpty() && selectedSeason !in seasons) {
                         selectedSeason = defaultInitialSeason
                     }
@@ -320,8 +324,10 @@ fun MediaDetailScreen(
 
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        val isEpisodicMedia = item.type.equals("series", ignoreCase = true) ||
+                                            item.type.equals("anime", ignoreCase = true)
                                         BadgePill(
-                                            text = if (item.type == "series") strings.seriesBadge else strings.movieBadge,
+                                            text = if (isEpisodicMedia) strings.seriesBadge else strings.movieBadge,
                                             containerColor = MaterialTheme.colorScheme.primary,
                                             contentColor = MaterialTheme.colorScheme.onPrimary
                                         )
@@ -376,14 +382,16 @@ fun MediaDetailScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (item.type != "series" || detail.episodes.isEmpty()) {
+                                val isEpisodic = item.type.equals("series", ignoreCase = true) ||
+                                    item.type.equals("anime", ignoreCase = true)
+                                if (!isEpisodic || detail.episodes.isEmpty()) {
                                     Button(
                                         onClick = {
                                             onOpenStreams(
                                                 StreamsRoute(
                                                     mediaType = item.type,
-                                                    mediaId = item.id,
-                                                    targetId = item.id,
+                                                    mediaId = streamLookupMediaId,
+                                                    targetId = streamLookupMediaId,
                                                     mediaTitle = item.title,
                                                     targetTitle = item.title,
                                                     episodeId = "",
@@ -533,10 +541,10 @@ fun MediaDetailScreen(
                                     contentPadding = PaddingValues(horizontal = 20.dp),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    items(
+                                    itemsIndexed(
                                         peopleCredits,
-                                        key = { "${it.role}_${it.name}" }
-                                    ) { person ->
+                                        key = { idx, person -> "person_${idx}_${person.role}_${person.name}" }
+                                    ) { _, person ->
                                         PersonCreditCard(
                                             person = person,
                                             isArabic = isAr,
@@ -681,7 +689,7 @@ fun MediaDetailScreen(
                                             onOpenStreams(
                                                 StreamsRoute(
                                                     mediaType = item.type,
-                                                    mediaId = item.id,
+                                                    mediaId = streamLookupMediaId,
                                                     targetId = firstEp.id,
                                                     mediaTitle = item.title,
                                                     targetTitle = packHeaderTitle,
@@ -753,7 +761,10 @@ fun MediaDetailScreen(
 
                         val seasonEpisodes = detail.episodes.filter { it.season == selectedSeason }
                         val epArabicMap = localizedContent?.episodeOverviewsArabic.orEmpty()
-                        items(seasonEpisodes, key = { "ep_${it.id}_${it.season}_${it.episode}" }) { ep ->
+                        itemsIndexed(
+                            items = seasonEpisodes,
+                            key = { idx, ep -> "ep_${idx}_${ep.season}_${ep.episode}_${ep.id}" }
+                        ) { _, ep ->
                             val epOverview = if (showArabicDetails) {
                                 epArabicMap[ep.id]
                                     ?: epArabicMap["S${ep.season}E${ep.episode}"]
@@ -768,7 +779,7 @@ fun MediaDetailScreen(
                                     onOpenStreams(
                                         StreamsRoute(
                                             mediaType = item.type,
-                                            mediaId = item.id,
+                                            mediaId = streamLookupMediaId,
                                             targetId = ep.id,
                                             mediaTitle = item.title,
                                             targetTitle = "${item.title} • S${ep.season}E${ep.episode}",
@@ -815,7 +826,10 @@ fun MediaDetailScreen(
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         modifier = Modifier.testTag("detail_similar_row")
                                     ) {
-                                        items(similarItems, key = { "sim_${it.id}" }) { similar ->
+                                        itemsIndexed(
+                                            items = similarItems,
+                                            key = { idx, similar -> "sim_${idx}_${similar.type}_${similar.id}" }
+                                        ) { _, similar ->
                                             MediaPosterCard(
                                                 item = similar,
                                                 onClick = { onMediaClick(similar) }

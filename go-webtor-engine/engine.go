@@ -1,7 +1,9 @@
 package webtorengine
 
 import (
+	"bytes"
 	"context"
+	"encoding/base32"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -21,10 +24,13 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 )
 
-const engineVersionStr = "WebtorCore-anacrolix/1.0"
+const engineVersionStr = "WebtorCore-anacrolix/3.0"
 
 var (
-	hexHashRegex = regexp.MustCompile(`(?i)([0-9a-f]{40})`)
+	hexHashRegex    = regexp.MustCompile(`(?i)(?:btih:|^)([0-9a-f]{40})(?:[^0-9a-f]|$)`)
+	anyHexHashRegex = regexp.MustCompile(`(?i)([0-9a-f]{40})`)
+	base32HashRegex = regexp.MustCompile(`(?i)(?:btih:|^)([a-z2-7]{32})(?:[^a-z2-7]|$)`)
+	rawTrParamRegex = regexp.MustCompile(`(?i)(?:^|[?&])tr=([^&\s]+)`)
 
 	verifiedTrackers = [][]string{
 		{
@@ -76,24 +82,24 @@ type engineSettings struct {
 
 func defaultEngineSettings() engineSettings {
 	return engineSettings{
-		CacheSize:                64 * 1024 * 1024,
+		CacheSize:                160 * 1024 * 1024,
 		ReaderReadAHead:          95,
 		PreloadCache:             2,
 		PreloadBuffer:            false,
 		ResponsiveMode:           true,
 		UseDisk:                  false,
-		ConnectionsLimit:         100,
+		ConnectionsLimit:         200,
 		RetrackersMode:           1,
 		DownloadRateLimit:        0,
-		UploadRateLimit:          0,
+		UploadRateLimit:          512,
 		DisableTCP:               false,
 		DisableUTP:               false,
 		DisableDHT:               false,
 		DisablePEX:               false,
-		DisableUPNP:              false,
+		DisableUPNP:              true,
 		ForceEncrypt:             false,
 		EnableIPv6:               false,
-		TorrentDisconnectTimeout: 30,
+		TorrentDisconnectTimeout: 45,
 	}
 }
 
@@ -172,14 +178,18 @@ func StartServer(port int, cacheDir string) error {
 	cfg.ListenPort = 0 // random ephemeral port avoids conflicts on Android
 	cfg.NoUpload = false
 	cfg.Seed = false
-	cfg.DisableIPv6 = true
+	cfg.DisableIPv6 = !sets.EnableIPv6
+	cfg.NoDefaultPortForwarding = true
 	cfg.DisableWebtorrent = true
 	cfg.DisableWebseeds = false
+	cfg.DisableTrackers = false
 	cfg.NoDHT = false
 	cfg.DisablePEX = false
 	cfg.EstablishedConnsPerTorrent = sets.ConnectionsLimit
-	cfg.HalfOpenConnsPerTorrent = 45
-	cfg.NominalDialTimeout = 10 * time.Second
+	cfg.HalfOpenConnsPerTorrent = 160
+	cfg.NominalDialTimeout = 1500 * time.Millisecond
+	cfg.DropMutuallyCompletePeers = true
+	cfg.AcceptPeerConnections = true
 	cfg.Logger = log.Default.FilterLevel(log.Critical)
 
 	btClient, err := torrent.NewClient(cfg)
@@ -208,10 +218,22 @@ func StartServer(port int, cacheDir string) error {
 		entries:  make(map[metainfo.Hash]*torrentEntry),
 	}
 
+	// Notify anacrolix/torrent whenever a piece is evicted from the RAM ring cache
+	// so rewind/seek re-downloads cleanly instead of hitting io.EOF!
+	ramStore.SetOnEvict(func(ih metainfo.Hash, pieceIdx int) {
+		srv.entriesMu.RLock()
+		entry := srv.entries[ih]
+		srv.entriesMu.RUnlock()
+		if entry != nil && entry.t != nil && entry.t.Info() != nil && pieceIdx >= 0 && pieceIdx < entry.t.NumPieces() {
+			entry.t.Piece(pieceIdx).UpdateCompletion()
+		}
+	})
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/echo", srv.handleEcho)
 	mux.HandleFunc("/settings", srv.handleSettings)
 	mux.HandleFunc("/torrents", srv.handleTorrents)
+	mux.HandleFunc("/torrent/upload", srv.handleTorrentUpload)
 	mux.HandleFunc("/stream/", srv.handleStream)
 	mux.HandleFunc("/stream", srv.handleStream)
 
@@ -301,11 +323,14 @@ func (s *coreServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if updated.CacheSize < 32*1024*1024 {
 			updated.CacheSize = 64 * 1024 * 1024
 		}
-		if updated.CacheSize > 192*1024*1024 {
-			updated.CacheSize = 192 * 1024 * 1024
+		if updated.CacheSize > 256*1024*1024 {
+			updated.CacheSize = 256 * 1024 * 1024
 		}
 		if updated.ConnectionsLimit < 40 {
 			updated.ConnectionsLimit = 100
+		}
+		if updated.ConnectionsLimit > 300 {
+			updated.ConnectionsLimit = 300
 		}
 		s.settings = updated
 		s.storage.SetCapacity(updated.CacheSize)
@@ -365,6 +390,113 @@ func (s *coreServer) handleTorrents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *coreServer) handleTorrentUpload(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if r.Method != http.MethodPost {
+		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		return
+	}
+
+	var rawBytes []byte
+	var title string
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.Contains(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			http.Error(w, `{"error":"invalid multipart form"}`, http.StatusBadRequest)
+			return
+		}
+		title = strings.TrimSpace(r.FormValue("title"))
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, `{"error":"missing file field"}`, http.StatusBadRequest)
+			return
+		}
+		defer f.Close()
+		rawBytes, err = io.ReadAll(io.LimitReader(f, maxTorrentMetaBytes))
+		if err != nil || len(rawBytes) < 32 {
+			http.Error(w, `{"error":"invalid torrent payload"}`, http.StatusBadRequest)
+			return
+		}
+	} else {
+		var err error
+		rawBytes, err = io.ReadAll(io.LimitReader(r.Body, maxTorrentMetaBytes))
+		if err != nil || len(rawBytes) < 32 {
+			http.Error(w, `{"error":"invalid torrent payload"}`, http.StatusBadRequest)
+			return
+		}
+	}
+
+	mi, err := metainfo.Load(bytes.NewReader(rawBytes))
+	if err != nil || mi == nil {
+		http.Error(w, `{"error":"failed to decode torrent"}`, http.StatusBadRequest)
+		return
+	}
+
+	entry, err := s.addOrGetMetainfo(mi, title)
+	if err != nil {
+		http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(s.buildTorrentJSON(entry))
+}
+
+func (s *coreServer) addOrGetMetainfo(mi *metainfo.MetaInfo, title string) (*torrentEntry, error) {
+	ih := mi.HashInfoBytes()
+	s.entriesMu.RLock()
+	if existing := s.entries[ih]; existing != nil {
+		s.entriesMu.RUnlock()
+		return existing, nil
+	}
+	s.entriesMu.RUnlock()
+
+	t, err := s.client.AddTorrent(mi)
+	if err != nil {
+		return nil, err
+	}
+	t.AddTrackers(verifiedTrackers)
+
+	initStats := t.Stats()
+	entry := &torrentEntry{
+		t:     t,
+		title: strings.TrimSpace(title),
+		lastSpeed: speedSample{
+			bytes: (&initStats.BytesReadUsefulData).Int64(),
+			at:    time.Now(),
+		},
+	}
+
+	s.entriesMu.Lock()
+	if prev, exists := s.entries[ih]; exists {
+		s.entriesMu.Unlock()
+		return prev, nil
+	}
+	s.entries[ih] = entry
+	s.entriesMu.Unlock()
+	return entry, nil
+}
+
+func (s *coreServer) tryLoadDiskCachedMetainfo(ih metainfo.Hash) *metainfo.MetaInfo {
+	if s.cacheDir == "" {
+		return nil
+	}
+	hexLower := strings.ToLower(ih.HexString())
+	candidates := []string{
+		filepath.Join(filepath.Dir(s.cacheDir), "torrent_files_v1", hexLower+".torrent"),
+		filepath.Join(s.cacheDir, hexLower+".torrent"),
+	}
+	for _, p := range candidates {
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) < 32 {
+			continue
+		}
+		mi, err := metainfo.Load(bytes.NewReader(raw))
+		if err == nil && mi != nil && mi.HashInfoBytes() == ih {
+			return mi
+		}
+	}
+	return nil
+}
+
 func (s *coreServer) addOrGetTorrent(ctx context.Context, rawLink string, title string) (*torrentEntry, error) {
 	link := strings.TrimSpace(rawLink)
 	if link == "" {
@@ -379,35 +511,74 @@ func (s *coreServer) addOrGetTorrent(ctx context.Context, rawLink string, title 
 			return existing, nil
 		}
 		s.entriesMu.RUnlock()
+
+		// Tier-0 0ms disk cache hit from shared Kotlin TorrentFileCacheStore!
+		if cachedMi := s.tryLoadDiskCachedMetainfo(ih); cachedMi != nil {
+			entry, err := s.addOrGetMetainfo(cachedMi, title)
+			if err == nil {
+				if extraTrackers := extractMagnetTrackers(link); len(extraTrackers) > 0 {
+					entry.t.AddTrackers([][]string{extraTrackers})
+				}
+				return entry, nil
+			}
+		}
 	}
 
 	var t *torrent.Torrent
 	var err error
 
-	// Fast-Path: race public HTTPS .torrent metadata caches (~250ms vs 20s DHT!)
-	if hasHash {
-		if mi := fetchFastMetainfo(ctx, ih.HexString()); mi != nil {
-			t, err = s.client.AddTorrent(mi)
+	// Zero-delay instant magnet registration: NEVER block waiting on public HTTPS .torrent mirrors
+	// before connecting to trackers & DHT! Instead add the magnet immediately AND race HTTPS mirrors in parallel!
+	magnetURI := link
+	if !strings.HasPrefix(strings.ToLower(magnetURI), "magnet:") {
+		if !hasHash {
+			return nil, errors.New("invalid magnet or infohash")
 		}
+		magnetURI = "magnet:?xt=urn:btih:" + ih.HexString()
 	}
-
-	if t == nil {
-		magnetURI := link
-		if !strings.HasPrefix(strings.ToLower(magnetURI), "magnet:") {
-			if !hasHash {
-				return nil, errors.New("invalid magnet or infohash")
-			}
-			magnetURI = "magnet:?xt=urn:btih:" + ih.HexString()
-		}
-		t, err = s.client.AddMagnet(magnetURI)
-		if err != nil {
-			return nil, err
-		}
+	t, err = s.client.AddMagnet(magnetURI)
+	if err != nil && hasHash {
+		// Sanitized fallback for magnets with unescaped spaces, brackets, or hybrid v2 params
+		cleanMagnet := "magnet:?xt=urn:btih:" + strings.ToLower(ih.HexString())
+		t, err = s.client.AddMagnet(cleanMagnet)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	t.AddTrackers(verifiedTrackers)
 	if extraTrackers := extractMagnetTrackers(link); len(extraTrackers) > 0 {
 		t.AddTrackers([][]string{extraTrackers})
+	}
+
+	// Parallel HTTPS `.torrent` fast-cache race + peer ut_metadata write-back into shared disk cache
+	if hasHash && t.Info() == nil {
+		hashHex := strings.ToLower(ih.HexString())
+		go func(target *torrent.Torrent, hexStr string) {
+			raceCtx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+			defer cancel()
+			if fetched := fetchFastMetainfo(raceCtx, hexStr); fetched != nil {
+				if target.Info() == nil {
+					_, _ = s.client.AddTorrent(fetched.mi)
+				}
+				s.saveDiskCachedMetainfo(hexStr, fetched.raw)
+			}
+		}(t, hashHex)
+		// Also persist peer-discovered ut_metadata to shared disk cache for 0ms future starts!
+		go func(target *torrent.Torrent, hexStr string) {
+			timer := time.NewTimer(90 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-target.GotInfo():
+				mi := target.Metainfo()
+				var buf bytes.Buffer
+				if err := mi.Write(&buf); err == nil && buf.Len() >= 32 {
+					s.saveDiskCachedMetainfo(hexStr, buf.Bytes())
+				}
+			case <-target.Closed():
+			case <-timer.C:
+			}
+		}(t, hashHex)
 	}
 
 	resolvedHash := t.InfoHash()
@@ -544,7 +715,7 @@ func (s *coreServer) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	// Wait for metadata (GotInfo) respecting client disconnect / context cancellation
 	if t.Info() == nil {
-		waitCtx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+		waitCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		defer cancel()
 		select {
 		case <-t.GotInfo():
@@ -595,33 +766,20 @@ func (s *coreServer) handleWarmupPreload(w http.ResponseWriter, r *http.Request,
 		lastPiece = numPieces - 1
 	}
 
-	headSpanPieces := int((2*1024*1024 + pieceLen - 1) / pieceLen)
-	if headSpanPieces < 1 {
-		headSpanPieces = 1
-	}
-	if headSpanPieces > 4 {
-		headSpanPieces = 4
-	}
-	tailSpanPieces := int((1*1024*1024 + pieceLen - 1) / pieceLen)
-	if tailSpanPieces < 1 {
-		tailSpanPieces = 1
-	}
-	if tailSpanPieces > 2 {
-		tailSpanPieces = 2
-	}
-
+	// Laser-focused Piece-0 warmup: give Piece 0 PiecePriorityNow so 100% of peer bandwidth blasts Piece 0
+	// first instead of splitting slots equally across 6 head+tail pieces!
 	var pinned []int
-	for i := firstPiece; i < firstPiece+headSpanPieces && i <= lastPiece; i++ {
-		if p := t.Piece(i); p != nil {
-			p.SetPriority(torrent.PiecePriorityHigh)
-			pinned = append(pinned, i)
-		}
+	if firstPiece >= 0 && firstPiece < numPieces {
+		t.Piece(firstPiece).SetPriority(torrent.PiecePriorityNow)
+		pinned = append(pinned, firstPiece)
 	}
-	for i := lastPiece; i > lastPiece-tailSpanPieces && i >= firstPiece; i-- {
-		if p := t.Piece(i); p != nil {
-			p.SetPriority(torrent.PiecePriorityHigh)
-			pinned = append(pinned, i)
-		}
+	if firstPiece+1 <= lastPiece && firstPiece+1 < numPieces {
+		t.Piece(firstPiece + 1).SetPriority(torrent.PiecePriorityNext)
+		pinned = append(pinned, firstPiece+1)
+	}
+	if lastPiece > firstPiece && lastPiece < numPieces {
+		t.Piece(lastPiece).SetPriority(torrent.PiecePriorityReadahead)
+		pinned = append(pinned, lastPiece)
 	}
 	s.storage.PinPieces(t.InfoHash(), pinned)
 
@@ -629,25 +787,8 @@ func (s *coreServer) handleWarmupPreload(w http.ResponseWriter, r *http.Request,
 	entry.preloadSize = int64(len(pinned)) * pieceLen
 	entry.mu.Unlock()
 
-	// Briefly wait (max 850ms) for the very first chunk to hit RAM so playback starts on frame 1!
-	warmReader := f.NewReader()
-	warmReader.SetResponsive()
-	warmReader.SetReadahead(2 * 1024 * 1024)
-	defer warmReader.Close()
-
-	warmCtx, cancel := context.WithTimeout(r.Context(), 850*time.Millisecond)
-	defer cancel()
-
-	probeBuf := make([]byte, 64*1024)
-	n, _ := warmReader.ReadContext(warmCtx, probeBuf)
-	if n > 0 {
-		entry.mu.Lock()
-		if int64(n) > entry.preloadBytes {
-			entry.preloadBytes = int64(n)
-		}
-		entry.mu.Unlock()
-	}
-
+	// Non-competing warmup: Piece 0/1/Tail are already marked with PiecePriorityNow/Next/Readahead
+	// and pinned in RAM LRU. Avoid opening a competing temporary reader that contends with the player!
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("OK"))
@@ -661,54 +802,91 @@ func (s *coreServer) handleResponsiveRangeStream(w http.ResponseWriter, r *http.
 		pieceLen = info.PieceLength
 	}
 
+	isDownloadMode := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true"
+
 	// Inspect incoming Range start offset to cancel distant Linger windows immediately!
 	reqStartOffset := parseRangeStartOffset(r.Header.Get("Range"), f.Length())
 	reqStartPiece := int((f.Offset() + reqStartOffset) / pieceLen)
 	s.linger.CancelIfDistant(t.InfoHash(), reqStartPiece, 4)
+	s.storage.UpdatePlayhead(t.InfoHash(), reqStartPiece)
+
+	// Auto-pin Piece 0 + Piece 1 + Tail on offset-0 playback starts so MKV Cues / MP4 moov
+	// stay resident in RAM LRU even if the player opens /stream directly without /preload.
+	if !isDownloadMode && reqStartOffset == 0 && info != nil && t.NumPieces() > 0 {
+		numPieces := t.NumPieces()
+		firstPiece := int(f.Offset() / pieceLen)
+		lastPiece := int((f.Offset() + f.Length() - 1) / pieceLen)
+		if firstPiece >= 0 && firstPiece < numPieces {
+			var pinned []int
+			pinned = append(pinned, firstPiece)
+			if firstPiece+1 <= lastPiece && firstPiece+1 < numPieces {
+				pinned = append(pinned, firstPiece+1)
+			}
+			if lastPiece > firstPiece && lastPiece < numPieces {
+				pinned = append(pinned, lastPiece)
+			}
+			s.storage.PinPieces(t.InfoHash(), pinned)
+		}
+	}
 
 	reader := f.NewReader()
-	reader.SetResponsive()
+	if !isDownloadMode {
+		reader.SetResponsive()
+	}
 
-	// Webtor-style dynamic SetReadaheadFunc:
-	// Starts tight (3 MB) immediately after a seek so 100% of peer bandwidth converges on the seek
-	// target piece first, then smoothly scales up to 20 MB (max 35% of RAM cache) during playback!
 	maxCache := s.storage.Capacity()
-	maxReadahead := maxCache * 35 / 100
-	if maxReadahead < 6*1024*1024 {
-		maxReadahead = 6 * 1024 * 1024
+	maxReadahead := maxCache * 50 / 100
+	if maxReadahead < 12*1024*1024 {
+		maxReadahead = 12 * 1024 * 1024
 	}
-	if maxReadahead > 24*1024*1024 {
-		maxReadahead = 24 * 1024 * 1024
+	if maxReadahead > 64*1024*1024 {
+		maxReadahead = 64 * 1024 * 1024
 	}
-	reader.SetReadaheadFunc(func(rc torrent.ReadaheadContext) int64 {
-		contiguous := rc.CurrentPos - rc.ContiguousReadStartPos
-		if contiguous < 0 {
-			contiguous = 0
+	if isDownloadMode {
+		// Bulk download mode (&download=1): immediate wide sequential pipeline (24..64 MB)
+		// to saturate all seeders from byte 0 without tiny seek-throttled readahead!
+		dlReadahead := maxReadahead
+		if dlReadahead < 24*1024*1024 {
+			dlReadahead = 24 * 1024 * 1024
 		}
-		switch {
-		case contiguous < 256*1024:
-			return 3 * 1024 * 1024
-		case contiguous < 2*1024*1024:
-			return 6 * 1024 * 1024
-		case contiguous < 8*1024*1024:
-			return 12 * 1024 * 1024
-		default:
-			return maxReadahead
-		}
-	})
+		reader.SetReadahead(dlReadahead)
+	} else {
+		// Ultra-responsive post-seek dynamic SetReadaheadFunc:
+		// Starts focused (4 MB) immediately after a seek/start, then ramps rapidly to 64 MB!
+		reader.SetReadaheadFunc(func(rc torrent.ReadaheadContext) int64 {
+			contiguous := rc.CurrentPos - rc.ContiguousReadStartPos
+			if contiguous < 0 {
+				contiguous = 0
+			}
+			switch {
+			case contiguous < 256*1024:
+				return 4 * 1024 * 1024
+			case contiguous < 2*1024*1024:
+				return 12 * 1024 * 1024
+			case contiguous < 8*1024*1024:
+				return 24 * 1024 * 1024
+			default:
+				return maxReadahead
+			}
+		})
+	}
 
 	tracked := &trackedReadSeeker{
-		ctx:    r.Context(),
-		reader: reader,
-		pos:    reqStartOffset,
+		ctx:        r.Context(),
+		reader:     reader,
+		pos:        reqStartOffset,
+		fileOffset: f.Offset(),
+		pieceLen:   pieceLen,
+		ih:         t.InfoHash(),
+		storage:    s.storage,
 	}
 
 	defer func() {
 		lastPos := tracked.lastPos()
 		_ = reader.Close()
 		// Activate Webtor Linger grace window (20s) on the active playback neighborhood
-		// unless this was a tiny EOF metadata probe!
-		if lastPos >= 0 && lastPos < f.Length()-256*1024 {
+		// (skipped in bulk download mode or tiny EOF metadata probes).
+		if !isDownloadMode && lastPos >= 0 && lastPos < f.Length()-256*1024 {
 			startP := int((f.Offset() + lastPos) / pieceLen)
 			spanP := int((4*1024*1024 + pieceLen - 1) / pieceLen)
 			if spanP < 2 {
@@ -727,10 +905,14 @@ func (s *coreServer) handleResponsiveRangeStream(w http.ResponseWriter, r *http.
 }
 
 type trackedReadSeeker struct {
-	ctx    context.Context
-	reader torrent.Reader
-	mu     sync.Mutex
-	pos    int64
+	ctx        context.Context
+	reader     torrent.Reader
+	mu         sync.Mutex
+	pos        int64
+	fileOffset int64
+	pieceLen   int64
+	ih         metainfo.Hash
+	storage    *ramStorage
 }
 
 func (tr *trackedReadSeeker) Read(p []byte) (int, error) {
@@ -738,7 +920,11 @@ func (tr *trackedReadSeeker) Read(p []byte) (int, error) {
 	if n > 0 {
 		tr.mu.Lock()
 		tr.pos += int64(n)
+		curPos := tr.pos
 		tr.mu.Unlock()
+		if tr.storage != nil && tr.pieceLen > 0 {
+			tr.storage.UpdatePlayhead(tr.ih, int((tr.fileOffset+curPos)/tr.pieceLen))
+		}
 	}
 	return n, err
 }
@@ -749,6 +935,9 @@ func (tr *trackedReadSeeker) Seek(offset int64, whence int) (int64, error) {
 		tr.mu.Lock()
 		tr.pos = pos
 		tr.mu.Unlock()
+		if tr.storage != nil && tr.pieceLen > 0 {
+			tr.storage.UpdatePlayhead(tr.ih, int((tr.fileOffset+pos)/tr.pieceLen))
+		}
 	}
 	return pos, err
 }
@@ -790,27 +979,82 @@ func selectTorrentFile(t *torrent.Torrent, indexOneBased int) *torrent.File {
 	return best
 }
 
+func (s *coreServer) saveDiskCachedMetainfo(hexLower string, raw []byte) {
+	if s.cacheDir == "" || len(raw) < 32 || len(hexLower) != 40 {
+		return
+	}
+	targets := []string{
+		s.cacheDir,
+		filepath.Join(filepath.Dir(s.cacheDir), "torrent_files_v1"),
+	}
+	for _, dir := range targets {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			continue
+		}
+		dst := filepath.Join(dir, hexLower+".torrent")
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, raw, 0o644); err == nil {
+			_ = os.Rename(tmp, dst)
+		}
+	}
+}
+
 func parseInfoHash(raw string) (metainfo.Hash, bool) {
-	m := hexHashRegex.FindString(strings.TrimSpace(raw))
-	if len(m) != 40 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
 		return metainfo.Hash{}, false
 	}
-	return metainfo.NewHashFromHex(strings.ToLower(m)), true
+	// 1) Prefer explicit btih:<40-hex> or exact 40-hex hash
+	if m := hexHashRegex.FindStringSubmatch(s); len(m) >= 2 && len(m[1]) == 40 {
+		return metainfo.NewHashFromHex(strings.ToLower(m[1])), true
+	}
+	// 2) Support 32-char Base32 magnet hashes (urn:btih:<32 base32 chars>)
+	if m := base32HashRegex.FindStringSubmatch(s); len(m) >= 2 && len(m[1]) == 32 {
+		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(m[1]))
+		if err == nil && len(decoded) == 20 {
+			var h metainfo.Hash
+			copy(h[:], decoded)
+			return h, true
+		}
+	}
+	// 3) Fallback: any 40-char hex substring
+	if m := anyHexHashRegex.FindString(s); len(m) == 40 {
+		return metainfo.NewHashFromHex(strings.ToLower(m)), true
+	}
+	return metainfo.Hash{}, false
 }
 
 func extractMagnetTrackers(raw string) []string {
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "magnet:") {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(trimmed), "magnet:") {
 		return nil
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil
-	}
+	seen := make(map[string]bool)
 	var out []string
-	for _, tr := range u.Query()["tr"] {
+	addUnique := func(tr string) {
 		tr = strings.TrimSpace(tr)
-		if tr != "" {
+		if tr == "" || seen[tr] {
+			return
+		}
+		lower := strings.ToLower(tr)
+		if strings.HasPrefix(lower, "udp://") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+			seen[tr] = true
 			out = append(out, tr)
+		}
+	}
+	if u, err := url.Parse(trimmed); err == nil {
+		for _, tr := range u.Query()["tr"] {
+			addUnique(tr)
+		}
+	}
+	// Fallback regex scan for malformed/unescaped magnet URIs where url.Parse failed or skipped params
+	for _, m := range rawTrParamRegex.FindAllStringSubmatch(trimmed, -1) {
+		if len(m) >= 2 {
+			if unesc, err := url.QueryUnescape(m[1]); err == nil {
+				addUnique(unesc)
+			} else {
+				addUnique(m[1])
+			}
 		}
 	}
 	return out

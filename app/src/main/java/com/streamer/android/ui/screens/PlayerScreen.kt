@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -78,6 +79,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -97,17 +99,22 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -137,6 +144,7 @@ import com.streamer.android.data.local.UserPreferences
 import com.streamer.android.data.model.PlaybackSession
 import com.streamer.android.data.model.SubtitleTrack
 import com.streamer.android.data.model.TorrentPackFile
+import com.streamer.android.data.nas.DownloadStorageTarget
 import com.streamer.android.data.player.ActiveCodecInfo
 import com.streamer.android.data.player.DecoderMode
 import com.streamer.android.data.player.MediaChapter
@@ -147,6 +155,8 @@ import com.streamer.android.data.subtitle.SubtitleCue
 import com.streamer.android.data.torrent.EpisodeFilenameParser
 import com.streamer.android.data.torrent.TorrentStreamState
 import com.streamer.android.ui.components.BadgePill
+import com.streamer.android.ui.components.DownloadDestinationSheet
+import com.streamer.android.ui.components.RouterDestinationSummary
 import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.theme.CyanAccent
 import com.streamer.android.ui.theme.EmeraldContainer
@@ -181,8 +191,15 @@ fun PlayerScreen(
     val isArabic = strings.isArabic
     val scope = rememberCoroutineScope()
 
-    val prefs by repository.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
+    val loadedPrefs by repository.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
+    val prefs = loadedPrefs ?: run {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black))
+        return
+    }
     val torrentState by repository.torrentRouter.state.collectAsStateWithLifecycle()
+    val activeTorrentEngineId by repository.torrentRouter.activeEngineId.collectAsStateWithLifecycle()
+    val torrentFallbackReason by repository.torrentRouter.lastFallbackReason.collectAsStateWithLifecycle()
+    var resolutionRetryToken by remember(session) { mutableIntStateOf(0) }
 
     // Auto-landscape + immersive fullscreen while watching, cleanly restored on exit
     var isLandscape by remember { mutableStateOf(true) }
@@ -230,10 +247,11 @@ fun PlayerScreen(
             session.streamUrl.startsWith("file://", ignoreCase = true)
     }
 
-    LaunchedEffect(session) {
+    LaunchedEffect(session, resolutionRetryToken) {
         resolutionError = null
         playableHttpUrl = null
-        val sameStreamAlreadyActive = extractedHash != null &&
+        val sameStreamAlreadyActive = resolutionRetryToken == 0 &&
+            extractedHash != null &&
             repository.torrentRouter.isSameStreamActive(extractedHash, session.fileIdx)
         staleReadyUrl = if (sameStreamAlreadyActive) {
             null
@@ -271,18 +289,29 @@ fun PlayerScreen(
                 }
             }
 
-            isResolvingDebrid = true
-            val warmedUrl = repository.awaitWarmupDirectUrl(session, timeoutMs = 2_600L)
-                ?: if (!repository.torrentRouter.isSameStreamActive(extractedHash, session.fileIdx)) {
-                    repository.resolveInfoHashToDirectHttp(extractedHash, session.fileIdx)
-                } else {
-                    null
-                }
-            isResolvingDebrid = false
+            // Skip Debrid network wait completely in 0ms when no Debrid API key is configured!
+            val hasDebridConfigured = prefs.resolverStates.any { it.apiKey.isNotBlank() }
+            val warmedUrl = if (hasDebridConfigured) {
+                isResolvingDebrid = true
+                val resolved = repository.awaitWarmupDirectUrl(session, timeoutMs = 2_600L)
+                    ?: if (!repository.torrentRouter.isSameStreamActive(extractedHash, session.fileIdx)) {
+                        repository.resolveInfoHashToDirectHttp(extractedHash, session.fileIdx)
+                    } else {
+                        null
+                    }
+                isResolvingDebrid = false
+                resolved
+            } else {
+                isResolvingDebrid = false
+                null
+            }
 
             if (!warmedUrl.isNullOrBlank()) {
                 playableHttpUrl = warmedUrl
             } else {
+                if (resolutionRetryToken > 0) {
+                    repository.torrentRouter.stopAndCleanup()
+                }
                 // Deduplicated: attaches seamlessly if tap-time warmup already started this stream!
                 repository.torrentRouter.startTorrentStream(
                     infoHash = extractedHash,
@@ -306,7 +335,7 @@ fun PlayerScreen(
         }
     }
 
-    // Bind local HTTP 206 Range stream URL once torrent engine buffers initial pieces (ignore stale URL from prior episode)
+    // Bind local HTTP 206 Range stream URL immediately once torrent router emits Ready (ignore stale URL from prior episode)
     LaunchedEffect(torrentState, session) {
         val ready = torrentState as? TorrentStreamState.Ready
         if (ready != null && ready.localHttpUrl != staleReadyUrl && playableHttpUrl != ready.localHttpUrl) {
@@ -314,27 +343,33 @@ fun PlayerScreen(
         }
     }
 
+    // Notify ResourceGovernor when watching a downloaded local file so idle torrent engines sleep
+    // and RAM caches trim for maximum battery/RAM savings, restoring full speed immediately on exit!
+    DisposableEffect(isLocalOfflineStream) {
+        if (isLocalOfflineStream) {
+            repository.setOfflinePlaybackActive(true)
+        }
+        onDispose {
+            if (isLocalOfflineStream) {
+                repository.setOfflinePlaybackActive(false)
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             repository.torrentRouter.stopAndCleanup()
+            repository.routerStreamServer.stopActiveMedia()
         }
     }
 
     val activeStreamUrl = playableHttpUrl
-    if (activeStreamUrl == null) {
-        TorrentOrPrepLoadingOverlay(
-            title = session.title,
-            subtitleLabel = session.subtitleLabel,
-            isResolvingDebrid = isResolvingDebrid,
-            torrentState = torrentState,
-            errorMessage = resolutionError,
-            externalUri = session.magnetUrl ?: session.streamUrl,
-            onToggleRotate = { isLandscape = !isLandscape },
-            onBack = onBack
-        )
-        return
+    val activeReadyTelemetry = (torrentState as? TorrentStreamState.Ready)?.takeIf {
+        it.localHttpUrl != staleReadyUrl
     }
 
+    // Single Stremio-style instant player screen: mount MPV or ExoPlayer IMMEDIATELY so the GPU surface
+    // & native engine warm up in parallel while torrent metadata resolves (zero 2-screen reload flash!).
     if (prefs.playerEngine.equals("EXO", ignoreCase = true)) {
         CinemaExoPlayerSurface(
             repository = repository,
@@ -342,7 +377,13 @@ fun PlayerScreen(
             extractedHash = extractedHash,
             streamUrl = activeStreamUrl,
             prefs = prefs,
-            torrentTelemetry = torrentState as? TorrentStreamState.Ready,
+            torrentState = torrentState,
+            torrentTelemetry = activeReadyTelemetry,
+            activeTorrentEngineId = activeTorrentEngineId,
+            torrentFallbackReason = torrentFallbackReason,
+            isResolvingDebrid = isResolvingDebrid,
+            resolutionError = resolutionError,
+            onRetryResolution = { resolutionRetryToken++ },
             onToggleRotate = { isLandscape = !isLandscape },
             onBack = onBack
         )
@@ -353,184 +394,16 @@ fun PlayerScreen(
             extractedHash = extractedHash,
             streamUrl = activeStreamUrl,
             prefs = prefs,
-            torrentTelemetry = torrentState as? TorrentStreamState.Ready,
+            torrentState = torrentState,
+            torrentTelemetry = activeReadyTelemetry,
+            activeTorrentEngineId = activeTorrentEngineId,
+            torrentFallbackReason = torrentFallbackReason,
+            isResolvingDebrid = isResolvingDebrid,
+            resolutionError = resolutionError,
+            onRetryResolution = { resolutionRetryToken++ },
             onToggleRotate = { isLandscape = !isLandscape },
             onBack = onBack
         )
-    }
-}
-
-@Composable
-private fun TorrentOrPrepLoadingOverlay(
-    title: String,
-    subtitleLabel: String,
-    isResolvingDebrid: Boolean,
-    torrentState: TorrentStreamState,
-    errorMessage: String?,
-    externalUri: String,
-    onToggleRotate: () -> Unit,
-    onBack: () -> Unit
-) {
-    val context = LocalContext.current
-    val isArabic = LocalAppStrings.current.isArabic
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.radialGradient(
-                    colors = listOf(Color(0xFF15192B), Color(0xFF06070C))
-                )
-            )
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .testTag("torrent_buffering_screen")
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .align(Alignment.TopCenter),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("player_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (subtitleLabel.isNotBlank()) {
-                    Text(
-                        text = subtitleLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.72f),
-                        maxLines = 1
-                    )
-                }
-            }
-            IconButton(onClick = onToggleRotate, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Filled.ScreenRotation, contentDescription = "Rotate", tint = Color.White)
-            }
-        }
-
-        val err = errorMessage ?: (torrentState as? TorrentStreamState.Error)?.message
-        Surface(
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-            shape = RoundedCornerShape(24.dp),
-            modifier = Modifier
-                .align(Alignment.Center)
-                .padding(horizontal = 24.dp)
-                .border(1.dp, GlassBorder, RoundedCornerShape(24.dp))
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (err != null) {
-                    Text(
-                        text = if (isArabic) "تعذّر بدء البث" else "Unable to Start Stream",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    Text(
-                        text = err,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Button(onClick = onBack) {
-                            Text(if (isArabic) "اختيار رابط آخر" else "Pick Another Stream")
-                        }
-                        if (externalUri.isNotBlank()) {
-                            OutlinedButton(
-                                onClick = { ExternalPlayerHelper.launchExternalPlayer(context, externalUri, title) }
-                            ) {
-                                Text(if (isArabic) "تطبيق خارجي" else "External App")
-                            }
-                        }
-                    }
-                } else {
-                    CircularProgressIndicator(
-                        color = MaterialTheme.colorScheme.primary,
-                        strokeWidth = 3.5.dp,
-                        modifier = Modifier.size(44.dp)
-                    )
-
-                    when (torrentState) {
-                        is TorrentStreamState.Buffering -> {
-                            Text(
-                                text = if (isArabic) "جاري تخزين التورنت للبث السلس..." else "Buffering Torrent Stream...",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = Color.White
-                            )
-                            Text(
-                                text = torrentState.fileName,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            LinearProgressIndicator(
-                                progress = { (torrentState.bufferedPercent / 100f).coerceIn(0.05f, 1f) },
-                                modifier = Modifier
-                                    .width(240.dp)
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = MaterialTheme.colorScheme.primary,
-                                trackColor = Color.White.copy(alpha = 0.16f)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                BadgePill(
-                                    text = "${torrentState.bufferedPercent}%",
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.primary
-                                )
-                                BadgePill(
-                                    text = formatSpeed(torrentState.downloadSpeedBps),
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.secondary
-                                )
-                                BadgePill(
-                                    text = "👤 ${torrentState.seeds}/${torrentState.peers}",
-                                    containerColor = EmeraldContainer,
-                                    contentColor = EmeraldVerified
-                                )
-                            }
-                        }
-
-                        else -> {
-                            Text(
-                                text = when {
-                                    isResolvingDebrid -> if (isArabic) "جاري فك الرابط عبر Debrid..." else "Resolving Debrid link..."
-                                    torrentState is TorrentStreamState.Connecting -> torrentState.message
-                                    else -> if (isArabic) "جاري الاتصال بالمتتبعات وجلب ملف التورنت..." else "Connecting to BitTorrent swarm..."
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                color = Color.White,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -540,17 +413,37 @@ private fun CinemaExoPlayerSurface(
     repository: StreamerRepository,
     session: PlaybackSession,
     extractedHash: String?,
-    streamUrl: String,
+    streamUrl: String?,
     prefs: UserPreferences,
+    torrentState: TorrentStreamState,
     torrentTelemetry: TorrentStreamState.Ready?,
+    activeTorrentEngineId: String,
+    torrentFallbackReason: String?,
+    isResolvingDebrid: Boolean,
+    resolutionError: String?,
+    onRetryResolution: () -> Unit,
     onToggleRotate: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
     val strings = LocalAppStrings.current
     val isArabic = strings.isArabic
     val scope = rememberCoroutineScope()
+    val routerDestination = remember(prefs) {
+        RouterDestinationSummary.fromPreferences(prefs)
+    }
+    var pendingDownloadLabel by remember { mutableStateOf("") }
+    var pendingDownloadDispatch by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    val requestDownload: (String, (String) -> Unit) -> Unit = { label, dispatch ->
+        if (routerDestination.isReady) {
+            pendingDownloadLabel = label
+            pendingDownloadDispatch = dispatch
+        } else {
+            dispatch(DownloadStorageTarget.PHONE)
+        }
+    }
 
     val packFiles by remember(extractedHash) {
         if (extractedHash != null) repository.observePackVideoFiles(extractedHash) else flowOf(emptyList())
@@ -573,21 +466,21 @@ private fun CinemaExoPlayerSurface(
     }.collectAsStateWithLifecycle(initialValue = null)
 
     val decoderMode = remember(prefs.playerDecoderMode) { DecoderMode.fromId(prefs.playerDecoderMode) }
-    var activeCodecInfo by remember(streamUrl) { mutableStateOf(ActiveCodecInfo()) }
+    var activeCodecInfo by remember(session) { mutableStateOf(ActiveCodecInfo()) }
     var controlsVisible by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var isEnded by remember(session) { mutableStateOf(false) }
     var dismissedUpNext by remember(session) { mutableStateOf(false) }
-    var playbackError by remember(streamUrl, decoderMode) { mutableStateOf<String?>(null) }
-    var playbackErrorDetail by remember(streamUrl, decoderMode) { mutableStateOf<String?>(null) }
-    var isCodecUnsupportedError by remember(streamUrl, decoderMode) { mutableStateOf(false) }
-    var compatAttempt by remember(streamUrl, decoderMode) { mutableIntStateOf(0) }
-    var failedDecoderName by remember(streamUrl, decoderMode) { mutableStateOf<String?>(null) }
-    var hasEverReachedReady by remember(streamUrl, decoderMode) { mutableStateOf(false) }
-    var seekRecoveryCount by remember(streamUrl, decoderMode) { mutableIntStateOf(0) }
-    var lastErrorPosMs by remember(streamUrl, decoderMode) { mutableLongStateOf(-1L) }
+    var playbackError by remember(session, decoderMode) { mutableStateOf<String?>(null) }
+    var playbackErrorDetail by remember(session, decoderMode) { mutableStateOf<String?>(null) }
+    var isCodecUnsupportedError by remember(session, decoderMode) { mutableStateOf(false) }
+    var compatAttempt by remember(session, decoderMode) { mutableIntStateOf(0) }
+    var failedDecoderName by remember(session, decoderMode) { mutableStateOf<String?>(null) }
+    var hasEverReachedReady by remember(session, decoderMode) { mutableStateOf(false) }
+    var seekRecoveryCount by remember(session, decoderMode) { mutableIntStateOf(0) }
+    var lastErrorPosMs by remember(session, decoderMode) { mutableLongStateOf(-1L) }
     var currentPosMs by remember(session) { mutableLongStateOf(session.startPositionMs) }
     var bufferedPosMs by remember(session) { mutableLongStateOf(0L) }
     var durationMs by remember(session) { mutableLongStateOf(0L) }
@@ -595,8 +488,8 @@ private fun CinemaExoPlayerSurface(
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
 
     // Video Chapters state (auto-extracted from MKV EBML / MP4 chpl / Media3 metadata)
-    var chapters by remember(streamUrl) { mutableStateOf<List<MediaChapter>>(emptyList()) }
-    var dismissedSkipChapterIdx by remember(streamUrl) { mutableIntStateOf(-1) }
+    var chapters by remember(session) { mutableStateOf<List<MediaChapter>>(emptyList()) }
+    var dismissedSkipChapterIdx by remember(session) { mutableIntStateOf(-1) }
 
     // Timeline scrubbing, Horizontal Swipe-to-Seek, 2x Hold & Center Double-Tap Pulse
     var isScrubbing by remember { mutableStateOf(false) }
@@ -604,9 +497,24 @@ private fun CinemaExoPlayerSurface(
     var isHorizontalSwiping by remember { mutableStateOf(false) }
     var horizontalSwipeTargetMs by remember { mutableLongStateOf(0L) }
     var horizontalSwipeDeltaMs by remember { mutableLongStateOf(0L) }
-    var pendingExoSeekTargetMs by remember(session) { mutableStateOf<Long?>(null) }
-    var pendingExoSeekDeltaMs by remember(session) { mutableLongStateOf(0L) }
+    val seekAccumulator = remember(session) { RelativeSeekAccumulator() }
     var exoSeekCommitJob by remember(session) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var directionalSeekDeltaSec by remember(session) { mutableLongStateOf(0L) }
+    var directionalSeekToken by remember(session) { mutableIntStateOf(0) }
+    var controlsInteractionToken by remember(session) { mutableIntStateOf(0) }
+    val isLocalMedia = remember(session, streamUrl) {
+        session.isLocalOffline ||
+            streamUrl?.startsWith("file://", ignoreCase = true) == true ||
+            streamUrl?.startsWith("content://", ignoreCase = true) == true
+    }
+    val isLoopbackTorrentSession = remember(session, extractedHash, streamUrl) {
+        !session.isRouterNasStream && (
+            extractedHash != null ||
+                streamUrl?.startsWith("http://127.0.0.1:", ignoreCase = true) == true ||
+                streamUrl?.startsWith("http://localhost:", ignoreCase = true) == true
+            )
+    }
+    val effectiveError = resolutionError ?: (torrentState as? TorrentStreamState.Error)?.message ?: playbackError
     var isLongPress2x by remember { mutableStateOf(false) }
     var centerPulseVisible by remember { mutableStateOf(false) }
     var centerPulseIsPlaying by remember { mutableStateOf(true) }
@@ -708,19 +616,19 @@ private fun CinemaExoPlayerSurface(
     }
 
     val triggerNextEpisode: () -> Unit = {
-        if (!isSwitchingEpisode && session.mediaType == "series") {
+        if (!isSwitchingEpisode && (session.mediaType == "series" || session.isRouterNasStream)) {
             scope.launch {
                 isSwitchingEpisode = true
                 saveCurrentProgressBeforeSwitch()
-                episodeSwitchFeedback = if (session.isLocalOffline) {
-                    if (isArabic) "جاري فتح الحلقة المحمّلة التالية..." else "Loading next downloaded episode..."
-                } else {
-                    if (isArabic) "جاري تجهيز الحلقة التالية من نفس المصدر..." else "Loading next episode from same source..."
+                episodeSwitchFeedback = when {
+                    session.isRouterNasStream -> if (isArabic) "جاري فتح الفيديو التالي من القرص..." else "Loading next video from Router HDD..."
+                    session.isLocalOffline -> if (isArabic) "جاري فتح الحلقة المحمّلة التالية..." else "Loading next downloaded episode..."
+                    else -> if (isArabic) "جاري تجهيز الحلقة التالية من نفس المصدر..." else "Loading next episode from same source..."
                 }
-                val result = if (session.isLocalOffline) {
-                    repository.resolveNextOfflineEpisodeSession(session)
-                } else {
-                    repository.resolveNextEpisodeSession(session)
+                val result = when {
+                    session.isRouterNasStream -> repository.resolveAdjacentRouterEpisodeSession(session, +1)
+                    session.isLocalOffline -> repository.resolveNextOfflineEpisodeSession(session)
+                    else -> repository.resolveNextEpisodeSession(session)
                 }
                 result.fold(
                     onSuccess = { nextSession ->
@@ -738,19 +646,19 @@ private fun CinemaExoPlayerSurface(
     }
 
     val triggerPreviousEpisode: () -> Unit = {
-        if (!isSwitchingEpisode && session.mediaType == "series") {
+        if (!isSwitchingEpisode && (session.mediaType == "series" || session.isRouterNasStream)) {
             scope.launch {
                 isSwitchingEpisode = true
                 saveCurrentProgressBeforeSwitch()
-                episodeSwitchFeedback = if (session.isLocalOffline) {
-                    if (isArabic) "جاري فتح الحلقة المحمّلة السابقة..." else "Loading previous downloaded episode..."
-                } else {
-                    if (isArabic) "جاري تجهيز الحلقة السابقة من نفس المصدر..." else "Loading previous episode..."
+                episodeSwitchFeedback = when {
+                    session.isRouterNasStream -> if (isArabic) "جاري فتح الفيديو السابق من القرص..." else "Loading previous video from Router HDD..."
+                    session.isLocalOffline -> if (isArabic) "جاري فتح الحلقة المحمّلة السابقة..." else "Loading previous downloaded episode..."
+                    else -> if (isArabic) "جاري تجهيز الحلقة السابقة من نفس المصدر..." else "Loading previous episode..."
                 }
-                val result = if (session.isLocalOffline) {
-                    repository.resolvePreviousOfflineEpisodeSession(session)
-                } else {
-                    repository.resolvePreviousEpisodeSession(session)
+                val result = when {
+                    session.isRouterNasStream -> repository.resolveAdjacentRouterEpisodeSession(session, -1)
+                    session.isLocalOffline -> repository.resolvePreviousOfflineEpisodeSession(session)
+                    else -> repository.resolvePreviousEpisodeSession(session)
                 }
                 result.fold(
                     onSuccess = { prevSession ->
@@ -794,17 +702,20 @@ private fun CinemaExoPlayerSurface(
     // requests against TorrServer or live streams while ExoPlayer is parsing headers and duration!
     LaunchedEffect(streamUrl) {
         chapters = emptyList()
-        val isLocalFile = streamUrl.startsWith("file://", ignoreCase = true) ||
-            streamUrl.startsWith("content://", ignoreCase = true)
+        val url = streamUrl ?: return@LaunchedEffect
+        val isLocalFile = url.startsWith("file://", ignoreCase = true) ||
+            url.startsWith("content://", ignoreCase = true)
         if (isLocalFile) {
-            val parsed = MediaChapterParser.extractChapters(context, streamUrl, session.proxyHeaders)
+            val parsed = MediaChapterParser.extractChapters(context, url, session.proxyHeaders)
             if (parsed.isNotEmpty()) {
                 chapters = parsed
             }
         }
     }
 
-    val exoPlayer = remember(streamUrl, decoderMode, compatAttempt) {
+    // Pre-initialize ExoPlayer immediately on session mount so decoders & HTTP pool are ALREADY warm
+    // the exact millisecond the local torrent URL becomes available (zero cold-init stall!).
+    val exoPlayer = remember(session, decoderMode, compatAttempt) {
         val headers = buildMap {
             put("Accept", "*/*")
             put("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
@@ -855,10 +766,28 @@ private fun CinemaExoPlayerSurface(
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                12_000, // minBufferMs (steady cushion for smooth P2P/HTTP streaming)
-                45_000, // maxBufferMs (absorbs internet fluctuations without wasting RAM)
-                250,    // bufferForPlaybackMs (250ms instant Frame-1 launch!)
-                1_000   // bufferForPlaybackAfterRebufferMs (snappy rebuffer recovery)
+                when {
+                    isLocalMedia -> 4_000
+                    session.isRouterNasStream -> 8_000
+                    isLoopbackTorrentSession -> 15_000
+                    else -> 20_000
+                },
+                when {
+                    isLocalMedia -> 12_000
+                    session.isRouterNasStream -> 30_000
+                    isLoopbackTorrentSession -> 60_000
+                    else -> 75_000
+                },
+                when {
+                    session.isRouterNasStream -> 100
+                    isLocalMedia || isLoopbackTorrentSession -> 150
+                    else -> 200
+                },
+                when {
+                    isLocalMedia || session.isRouterNasStream -> 250
+                    isLoopbackTorrentSession -> 400
+                    else -> 500
+                }
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -879,23 +808,24 @@ private fun CinemaExoPlayerSurface(
             }
     }
 
-    // Track elapsed startup latency until first ready frame so Live Startup Stage HUD stays transparent
-    var startupElapsedMs by remember(streamUrl, decoderMode) { mutableLongStateOf(0L) }
-    LaunchedEffect(streamUrl, decoderMode, hasEverReachedReady, playbackError) {
-        if (hasEverReachedReady || playbackError != null) return@LaunchedEffect
+    // Track single continuous elapsed startup latency until first ready frame
+    var startupElapsedMs by remember(session, decoderMode) { mutableLongStateOf(0L) }
+    LaunchedEffect(session, decoderMode, hasEverReachedReady, effectiveError) {
+        if (hasEverReachedReady || effectiveError != null) return@LaunchedEffect
         val t0 = System.currentTimeMillis()
-        while (!hasEverReachedReady && playbackError == null) {
+        while (!hasEverReachedReady && effectiveError == null) {
             startupElapsedMs = System.currentTimeMillis() - t0
             delay(100L)
         }
     }
 
-    // Load ExoPlayer stream cleanly (preserves exact position when switching DecoderMode live!)
+    // Load ExoPlayer stream cleanly once URL is ready (preserves exact position when switching DecoderMode live!)
     LaunchedEffect(exoPlayer, streamUrl) {
+        val url = streamUrl ?: return@LaunchedEffect
         playbackError = null
         playbackErrorDetail = null
         isCodecUnsupportedError = false
-        val mediaItem = MediaItem.Builder().setUri(streamUrl).build()
+        val mediaItem = MediaItem.Builder().setUri(url).build()
         exoPlayer.setMediaItem(mediaItem)
         val resumePos = currentPosMs.takeIf { it > 0L } ?: session.startPositionMs
         if (resumePos > 0L) {
@@ -908,13 +838,15 @@ private fun CinemaExoPlayerSurface(
     // deferring any uncached online addon HTTP calls until Frame 1 is ready (capped at 2.2s).
     LaunchedEffect(session.mediaId, session.episodeId, session.downloadId) {
         val savedLocalTracks = if (!session.downloadId.isNullOrBlank()) {
-            repository.getSubtitlesForDownload(session.downloadId).map { sub ->
+            val savedList = repository.getSubtitlesForDownload(session.downloadId)
+            savedList.mapIndexed { idx, sub ->
+                val numTag = if (savedList.size > 1) "#${idx + 1} • " else ""
                 SubtitleTrack(
                     id = "offline_sub_${sub.id}",
                     languageCode = sub.languageCode,
                     languageName = sub.languageName,
                     url = sub.savedUri,
-                    providerName = if (isArabic) "محفوظة (${sub.providerName})" else "Saved (${sub.providerName})",
+                    providerName = if (isArabic) "محفوظة ($numTag${sub.providerName})" else "Saved ($numTag${sub.providerName})",
                     isArabic = sub.languageCode.startsWith("ar", ignoreCase = true) || sub.languageName.contains("عرب"),
                     isLocalFile = true
                 )
@@ -923,12 +855,30 @@ private fun CinemaExoPlayerSurface(
             emptyList()
         }
 
-        if (savedLocalTracks.isNotEmpty()) {
-            availableSubtitles = savedLocalTracks
-            val defaultLocal = savedLocalTracks.first()
+        val routerSidecars = session.routerSidecarSubtitles
+        val combinedInitialTracks = (savedLocalTracks + routerSidecars).distinctBy { it.id }
+
+        if (combinedInitialTracks.isNotEmpty()) {
+            availableSubtitles = combinedInitialTracks
+            val defaultLocal = combinedInitialTracks.firstOrNull { it.isArabic } ?: combinedInitialTracks.first()
             if (activeSubtitleId == null && activeEmbeddedKey == null) {
+                if (!defaultLocal.isLocalFile && session.isRouterNasStream) {
+                    val waitStart = System.currentTimeMillis()
+                    while (!hasEverReachedReady && System.currentTimeMillis() - waitStart < 700L) {
+                        delay(60L)
+                    }
+                }
                 isLoadingSub = true
-                repository.subtitleParser.loadAndParseLocalUri(context, Uri.parse(defaultLocal.url)).onSuccess { cues ->
+                val parsedRes = if (defaultLocal.isLocalFile) {
+                    repository.subtitleParser.loadAndParseLocalUri(context, Uri.parse(defaultLocal.url))
+                } else {
+                    repository.subtitleParser.fetchAndParseUrl(
+                        url = defaultLocal.url,
+                        extraHeaders = defaultLocal.extraHeaders,
+                        videoFileName = session.title
+                    )
+                }
+                parsedRes.onSuccess { cues ->
                     parsedExternalCues = cues
                     activeSubtitleId = defaultLocal.id
                     subStatusMsg = "${defaultLocal.languageName} • ${defaultLocal.providerName}"
@@ -938,15 +888,18 @@ private fun CinemaExoPlayerSurface(
         }
 
         val targetSubId = session.episodeId.ifBlank { session.mediaId }
-        val cachedOnline = if (targetSubId.isNotBlank()) {
+        val cachedOnline = if (!session.isRouterNasStream && targetSubId.isNotBlank()) {
             repository.getCachedSubtitles(session.mediaType, targetSubId)
         } else {
             null
         }
 
-        // Wait until first frame renders (or 2.2s max) before hitting online subtitle servers!
+        // Never wake up Wi-Fi/cellular radio during offline downloaded playback (manual refresh button still works!)
+        // For online streams, wait until first frame renders (or 2.2s max) before hitting online subtitle servers.
         val fetchedOnline = if (cachedOnline != null) {
             cachedOnline
+        } else if (session.isLocalOffline || session.isRouterNasStream) {
+            emptyList()
         } else {
             val waitStart = System.currentTimeMillis()
             while (!hasEverReachedReady && System.currentTimeMillis() - waitStart < 2_200L) {
@@ -957,7 +910,7 @@ private fun CinemaExoPlayerSurface(
             }.getOrDefault(emptyList())
         }
 
-        availableSubtitles = (savedLocalTracks + fetchedOnline).distinctBy { it.id }
+        availableSubtitles = (combinedInitialTracks + fetchedOnline).distinctBy { it.id }
 
         // Auto-select preferred online subtitle ONLY after first frame (or 1.5s cap) so SRT download never slows Frame 1
         val autoPick = fetchedOnline.firstOrNull { it.languageCode == prefs.preferredSubtitleLang }
@@ -968,7 +921,13 @@ private fun CinemaExoPlayerSurface(
                 delay(120L)
             }
             isLoadingSub = true
-            repository.subtitleParser.fetchAndParseUrl(autoPick.url, autoPick.extraHeaders).onSuccess { cues ->
+            repository.subtitleParser.fetchAndParseUrl(
+                url = autoPick.url,
+                extraHeaders = autoPick.extraHeaders,
+                targetSeason = session.season,
+                targetEpisode = session.episode,
+                videoFileName = session.title
+            ).onSuccess { cues ->
                 parsedExternalCues = cues
                 activeSubtitleId = autoPick.id
                 subStatusMsg = "${autoPick.languageName} • ${autoPick.providerName}"
@@ -1098,15 +1057,18 @@ private fun CinemaExoPlayerSurface(
                     activeEmbeddedKey = null
                     embeddedCueText = ""
                     val resumeAt = currentPosMs.coerceAtLeast(0L)
+                    val activeUrl = streamUrl
                     runCatching {
                         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
                             .buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                             .build()
-                        exoPlayer.stop()
-                        exoPlayer.setMediaItem(MediaItem.Builder().setUri(streamUrl).build(), resumeAt)
-                        exoPlayer.prepare()
-                        exoPlayer.playWhenReady = true
+                        if (!activeUrl.isNullOrBlank()) {
+                            exoPlayer.stop()
+                            exoPlayer.setMediaItem(MediaItem.Builder().setUri(activeUrl).build(), resumeAt)
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = true
+                        }
                     }
                     episodeSwitchFeedback = if (isArabic) {
                         "تم إيقاف الترجمة المدمجة التالفة ومواصلة التشغيل"
@@ -1145,15 +1107,18 @@ private fun CinemaExoPlayerSurface(
                     isBuffering = true
                     playbackError = null
                     playbackErrorDetail = null
+                    val activeUrl = streamUrl
                     runCatching {
-                        exoPlayer.setSeekParameters(
-                            if (isSameSpotRepeat) SeekParameters.NEXT_SYNC else SeekParameters.CLOSEST_SYNC
-                        )
-                        exoPlayer.stop()
-                        exoPlayer.setMediaItem(MediaItem.Builder().setUri(streamUrl).build(), targetPos)
-                        exoPlayer.prepare()
-                        exoPlayer.playWhenReady = true
-                        exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                        if (!activeUrl.isNullOrBlank()) {
+                            exoPlayer.setSeekParameters(
+                                if (isSameSpotRepeat) SeekParameters.NEXT_SYNC else SeekParameters.CLOSEST_SYNC
+                            )
+                            exoPlayer.stop()
+                            exoPlayer.setMediaItem(MediaItem.Builder().setUri(activeUrl).build(), targetPos)
+                            exoPlayer.prepare()
+                            exoPlayer.playWhenReady = true
+                            exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                        }
                     }
                     if (isSameSpotRepeat) {
                         currentPosMs = targetPos
@@ -1251,34 +1216,79 @@ private fun CinemaExoPlayerSurface(
         }
     }
 
-    // Smooth 120ms ticker for accurate real-time subtitle sync, buffer bar & watch progress save
+    // Auto-pause & save watch progress when app goes to background or screen locks
+    DisposableEffect(lifecycleOwner, exoPlayer, session) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                val pos = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
+                val dur = runCatching { exoPlayer.duration.coerceAtLeast(0L) }.getOrDefault(0L)
+                if (exoPlayer.isPlaying || exoPlayer.playWhenReady) {
+                    runCatching { exoPlayer.pause() }
+                }
+                if (dur > 0L) {
+                    scope.launch {
+                        repository.saveWatchProgress(
+                            mediaId = session.mediaId,
+                            episodeId = session.episodeId.ifBlank { null },
+                            type = session.mediaType,
+                            title = session.title,
+                            subtitle = session.subtitleLabel.ifBlank { null },
+                            posterUrl = session.posterUrl.ifBlank { null },
+                            streamUrl = session.magnetUrl ?: session.streamUrl,
+                            positionMs = pos,
+                            durationMs = dur
+                        )
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Smooth 120ms ticker while playing/scrubbing; relaxed 650ms while paused to save battery & CPU
     LaunchedEffect(exoPlayer) {
         var tick = 0
+        var lastSavedPosMs = -1L
         while (true) {
-            currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-            bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
-            durationMs = exoPlayer.duration.coerceAtLeast(0L)
-            tick++
-            if (tick % 45 == 0 && durationMs > 0L) {
-                repository.saveWatchProgress(
-                    mediaId = session.mediaId,
-                    episodeId = session.episodeId.ifBlank { null },
-                    type = session.mediaType,
-                    title = session.title,
-                    subtitle = session.subtitleLabel.ifBlank { null },
-                    posterUrl = session.posterUrl.ifBlank { null },
-                    streamUrl = session.magnetUrl ?: session.streamUrl,
-                    positionMs = currentPosMs,
-                    durationMs = durationMs
-                )
+            val activeNow = isPlaying || isScrubbing || isHorizontalSwiping
+            val livePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val liveBuf = exoPlayer.bufferedPosition.coerceAtLeast(0L)
+            val liveDur = exoPlayer.duration.coerceAtLeast(0L)
+            if (!isScrubbing && !isHorizontalSwiping && !seekAccumulator.isLocked(System.currentTimeMillis())) {
+                if (currentPosMs != livePos) currentPosMs = livePos
             }
-            delay(120L)
+            if (bufferedPosMs != liveBuf) bufferedPosMs = liveBuf
+            if (durationMs != liveDur) durationMs = liveDur
+            if (activeNow) {
+                tick++
+                if (tick % 45 == 0 && liveDur > 0L && livePos != lastSavedPosMs) {
+                    lastSavedPosMs = livePos
+                    repository.saveWatchProgress(
+                        mediaId = session.mediaId,
+                        episodeId = session.episodeId.ifBlank { null },
+                        type = session.mediaType,
+                        title = session.title,
+                        subtitle = session.subtitleLabel.ifBlank { null },
+                        posterUrl = session.posterUrl.ifBlank { null },
+                        streamUrl = session.magnetUrl ?: session.streamUrl,
+                        positionMs = livePos,
+                        durationMs = liveDur
+                    )
+                }
+                delay(120L)
+            } else {
+                delay(650L)
+            }
         }
     }
 
     // Auto-hide controls after 4.5s while playing (pause timer while scrubbing, holding 2x, or any sheet/HUD is open)
     LaunchedEffect(
         controlsVisible,
+        controlsInteractionToken,
         isPlaying,
         isScrubbing,
         isLongPress2x,
@@ -1306,6 +1316,13 @@ private fun CinemaExoPlayerSurface(
         ) {
             delay(4500L)
             controlsVisible = false
+        }
+    }
+
+    LaunchedEffect(directionalSeekToken) {
+        if (directionalSeekToken > 0) {
+            delay(1_050L)
+            directionalSeekDeltaSec = 0L
         }
     }
 
@@ -1365,6 +1382,33 @@ private fun CinemaExoPlayerSurface(
         chapters.getOrNull(idx + 1)
     }
 
+    val triggerDebouncedRelativeSeek: (Long) -> Unit = { stepMs ->
+        val now = System.currentTimeMillis()
+        val dur = exoPlayer.duration.coerceAtLeast(durationMs).coerceAtLeast(0L)
+        val (clampedTarget, totalDeltaMs) = seekAccumulator.accumulateStep(
+            stepMs = stepMs,
+            livePositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+            durationMs = dur,
+            nowMs = now
+        )
+        currentPosMs = clampedTarget
+        directionalSeekDeltaSec = totalDeltaMs / 1000L
+        directionalSeekToken++
+        controlsInteractionToken++
+        exoSeekCommitJob?.cancel()
+        if (isLocalMedia) {
+            val commitTarget = seekAccumulator.consumeCommitTarget(now) ?: clampedTarget
+            exoPlayer.seekTo(commitTarget)
+        } else {
+            exoSeekCommitJob = scope.launch {
+                delay(380L)
+                val commitNow = System.currentTimeMillis()
+                val commitTarget = seekAccumulator.consumeCommitTarget(commitNow) ?: return@launch
+                exoPlayer.seekTo(commitTarget)
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1379,7 +1423,7 @@ private fun CinemaExoPlayerSurface(
             AndroidView(
                 factory = { ctx ->
                     val view = if (useTextureSurface) {
-                        LayoutInflater.from(ctx).inflate(R.layout.view_player_texture, null) as PlayerView
+                        LayoutInflater.from(ctx).inflate(R.layout.view_player_texture, FrameLayout(ctx), false) as PlayerView
                     } else {
                         PlayerView(ctx)
                     }
@@ -1396,6 +1440,7 @@ private fun CinemaExoPlayerSurface(
                 update = { view ->
                     view.player = exoPlayer
                     view.resizeMode = resizeMode
+                    view.keepScreenOn = isPlaying && !isEnded
                     view.subtitleView?.visibility = android.view.View.GONE
                 },
                 modifier = Modifier.fillMaxSize()
@@ -1419,30 +1464,7 @@ private fun CinemaExoPlayerSurface(
                 centerPulseToken++
             },
             onSeekRelative10s = { isForward ->
-                val dur = exoPlayer.duration.coerceAtLeast(0L)
-                val delta = if (isForward) 10_000L else -10_000L
-                val basePos = pendingExoSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
-                val rawTarget = (basePos + delta).coerceAtLeast(0L)
-                val target = if (dur > 0L) rawTarget.coerceAtMost(dur) else rawTarget
-                pendingExoSeekTargetMs = target
-                pendingExoSeekDeltaMs += delta
-                val totalSec = pendingExoSeekDeltaMs / 1000L
-                currentPosMs = target
-                seekFeedbackText = if (totalSec >= 0L) "+${totalSec}s ⏩" else "⏪ ${totalSec}s"
-                exoSeekCommitJob?.cancel()
-                if (session.isLocalOffline) {
-                    exoPlayer.seekTo(target)
-                    pendingExoSeekTargetMs = null
-                    pendingExoSeekDeltaMs = 0L
-                } else {
-                    exoSeekCommitJob = scope.launch {
-                        delay(220L)
-                        val commitTarget = pendingExoSeekTargetMs ?: return@launch
-                        pendingExoSeekTargetMs = null
-                        pendingExoSeekDeltaMs = 0L
-                        exoPlayer.seekTo(commitTarget)
-                    }
-                }
+                triggerDebouncedRelativeSeek(if (isForward) 10_000L else -10_000L)
             },
             onHorizontalSwipeUpdate = { active, targetMs, deltaMs ->
                 isHorizontalSwiping = active
@@ -1450,6 +1472,8 @@ private fun CinemaExoPlayerSurface(
                 horizontalSwipeDeltaMs = deltaMs
             },
             onHorizontalSwipeCommit = { finalTarget ->
+                exoSeekCommitJob?.cancel()
+                seekAccumulator.lockExplicitSeek(finalTarget, System.currentTimeMillis())
                 currentPosMs = finalTarget
                 exoPlayer.seekTo(finalTarget)
                 isHorizontalSwiping = false
@@ -1467,6 +1491,19 @@ private fun CinemaExoPlayerSurface(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Directional Left/Right Multi-Tap ±10s Seek Feedback (forced LTR so +10s is always Right and -10s always Left)
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                DirectionalSeekFeedbackBadge(
+                    deltaSec = directionalSeekDeltaSec,
+                    visible = directionalSeekDeltaSec != 0L && !isLocked && !isHorizontalSwiping,
+                    modifier = Modifier
+                        .align(if (directionalSeekDeltaSec >= 0L) Alignment.CenterEnd else Alignment.CenterStart)
+                        .padding(horizontal = 44.dp)
+                )
+            }
+        }
 
         // Subtle Center Double-Tap Play/Pause Pulse (shown only when controls are hidden)
         InstantCenterPlayPausePulse(
@@ -1524,19 +1561,30 @@ private fun CinemaExoPlayerSurface(
             }
         }
 
-        // Live Startup Stage HUD before first frame; compact spinner for mid-playback seeks
-        if (isBuffering && playbackError == null) {
+        // Single Unified Live Startup Stage HUD before first frame; compact spinner for mid-playback seeks
+        if ((streamUrl == null || isBuffering) && effectiveError == null) {
             if (!hasEverReachedReady) {
                 val startupStage = when {
                     durationMs > 0L -> 3
-                    startupElapsedMs >= 700L || torrentTelemetry != null -> 2
+                    streamUrl != null || torrentTelemetry != null -> 2
                     else -> 1
                 }
-                val engineBadge = when {
-                    torrentTelemetry != null && torrentTelemetry.fileName.contains("TorrServ", ignoreCase = true) -> "Exo • TorrServer"
-                    torrentTelemetry != null -> "Exo • BitTorrent"
-                    session.isLocalOffline -> "Exo • Offline"
-                    else -> "Exo • HTTP/2"
+                val engineBadge = resolvePlayerEngineBadge(
+                    playerLabel = "Exo",
+                    isLocalOffline = session.isLocalOffline,
+                    isRouterNasStream = session.isRouterNasStream,
+                    isTorrentMode = extractedHash != null,
+                    activeTorrentEngineId = activeTorrentEngineId,
+                    torrentTelemetry = torrentTelemetry
+                )
+                val statusDetail = when {
+                    isResolvingDebrid -> if (isArabic) "جاري فك الرابط عبر Debrid..." else "Resolving Debrid link..."
+                    streamUrl == null && torrentState is TorrentStreamState.Connecting -> torrentState.message
+                    streamUrl == null && torrentState is TorrentStreamState.Buffering -> torrentState.fileName
+                    else -> null
+                }
+                val fallbackNotice = torrentFallbackReason?.takeIf { extractedHash != null }?.let { reason ->
+                    if (isArabic) "التشغيل عبر البديل: $reason" else "Fallback: $reason"
                 }
                 PlayerStartupStageHud(
                     isArabic = isArabic,
@@ -1544,15 +1592,21 @@ private fun CinemaExoPlayerSurface(
                     stageIndex = startupStage,
                     elapsedMs = startupElapsedMs,
                     torrentTelemetry = torrentTelemetry,
+                    statusDetail = statusDetail,
+                    fallbackNotice = fallbackNotice,
                     alternateEngineLabel = if (isArabic) "التبديل إلى MPV" else "Switch to MPV",
                     onSwitchEngine = {
                         scope.launch { repository.setPlayerEngine("MPV") }
                     },
                     onReconnect = {
-                        runCatching {
-                            exoPlayer.stop()
-                            exoPlayer.prepare()
-                            exoPlayer.play()
+                        if (streamUrl.isNullOrBlank()) {
+                            onRetryResolution()
+                        } else {
+                            runCatching {
+                                exoPlayer.stop()
+                                exoPlayer.prepare()
+                                exoPlayer.play()
+                            }
                         }
                     },
                     modifier = Modifier.align(Alignment.Center)
@@ -1709,7 +1763,7 @@ private fun CinemaExoPlayerSurface(
         val showUpNextPill = session.mediaType == "series" &&
             !dismissedUpNext &&
             !isLocked &&
-            playbackError == null &&
+            effectiveError == null &&
             (isEnded || (durationMs > 60_000L && (durationMs - currentPosMs) in 1L..45_000L))
         AnimatedVisibility(
             visible = showUpNextPill,
@@ -1783,7 +1837,7 @@ private fun CinemaExoPlayerSurface(
             nextChapterAfterActive != null &&
             dismissedSkipChapterIdx != activeChapter.index &&
             !isLocked &&
-            playbackError == null &&
+            effectiveError == null &&
             !showUpNextPill
         AnimatedVisibility(
             visible = showSkipChapterPill,
@@ -1798,6 +1852,8 @@ private fun CinemaExoPlayerSurface(
             if (targetNext != null && activeChapter != null) {
                 Surface(
                     onClick = {
+                        exoSeekCommitJob?.cancel()
+                        seekAccumulator.lockExplicitSeek(targetNext.startMs, System.currentTimeMillis())
                         currentPosMs = targetNext.startMs
                         exoPlayer.seekTo(targetNext.startMs)
                         seekFeedbackText = "⏭ ${targetNext.title}"
@@ -1933,7 +1989,18 @@ private fun CinemaExoPlayerSurface(
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
                             }
-                            if (session.isLocalOffline) {
+                            val nasStats by repository.routerStreamStatsFlow.collectAsStateWithLifecycle()
+                            if (session.isRouterNasStream) {
+                                val speedPart = if (nasStats.currentReadSpeedBps > 0L) {
+                                    " • ${formatSpeed(nasStats.currentReadSpeedBps)}"
+                                } else ""
+                                val bufMb = (nasStats.bufferFillBytes / (1024L * 1024L)).coerceAtLeast(0L)
+                                BadgePill(
+                                    text = "HDD ${nasStats.protocol.key}$speedPart • ${bufMb}MB",
+                                    containerColor = EmeraldContainer.copy(alpha = 0.85f),
+                                    contentColor = EmeraldVerified
+                                )
+                            } else if (session.isLocalOffline) {
                                 BadgePill(
                                     text = if (isArabic) "محمّل" else "Offline",
                                     containerColor = EmeraldContainer.copy(alpha = 0.85f),
@@ -1944,6 +2011,43 @@ private fun CinemaExoPlayerSurface(
                                     text = "P2P • ${torrentTelemetry.seeds} • ${formatSpeed(torrentTelemetry.downloadSpeedBps)}",
                                     containerColor = EmeraldContainer.copy(alpha = 0.85f),
                                     contentColor = EmeraldVerified
+                                )
+                            }
+                        }
+                    }
+
+                    // Active Chapter Pill in Top Bar (keeps center video & subtitles completely clear!)
+                    if (activeChapter != null && chapters.isNotEmpty()) {
+                        Surface(
+                            onClick = {
+                                controlsInteractionToken++
+                                showChaptersSheet = true
+                            },
+                            color = Color(0x88101626),
+                            shape = RoundedCornerShape(21.dp),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                            modifier = Modifier
+                                .height(40.dp)
+                                .widthIn(max = 136.dp)
+                                .testTag("player_current_chapter_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Bookmarks,
+                                    contentDescription = if (isArabic) "الفصل الحالي" else "Current chapter",
+                                    tint = CyanAccent,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = activeChapter.title,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -2022,135 +2126,103 @@ private fun CinemaExoPlayerSurface(
                     )
                 }
 
-                // Modern Frosted-Glass Center Transport Controls (hidden while Error Card is displayed)
-                if (playbackError == null) {
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(22.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                    if (chapters.size > 1) {
-                        val prevCh = activeChapter?.let { ch -> chapters.getOrNull(ch.index - 1) }
-                        GlassCircleIconButton(
-                            icon = Icons.Filled.SkipPrevious,
-                            contentDescription = if (isArabic) "الفصل السابق" else "Previous chapter",
-                            size = 44.dp,
-                            iconSize = 22.dp,
-                            tint = if (prevCh != null) Color.White else Color.White.copy(alpha = 0.35f),
-                            onClick = {
-                                val target = prevCh ?: activeChapter
-                                if (target != null) {
-                                    currentPosMs = target.startMs
-                                    exoPlayer.seekTo(target.startMs)
-                                    seekFeedbackText = "⏮ ${target.title}"
-                                }
-                            },
-                            modifier = Modifier.testTag("player_prev_chapter_button")
-                        )
-                    }
-
-                    GlassCircleIconButton(
-                        icon = Icons.Filled.Replay10,
-                        contentDescription = "Rewind 10s",
-                        size = 54.dp,
-                        iconSize = 30.dp,
-                        onClick = {
-                            val basePos = pendingExoSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
-                            val target = (basePos - 10_000L).coerceAtLeast(0L)
-                            pendingExoSeekTargetMs = target
-                            pendingExoSeekDeltaMs -= 10_000L
-                            val totalSec = pendingExoSeekDeltaMs / 1000L
-                            currentPosMs = target
-                            seekFeedbackText = if (totalSec >= 0L) "+${totalSec}s ⏩" else "⏪ ${totalSec}s"
-                            exoSeekCommitJob?.cancel()
-                            if (session.isLocalOffline) {
-                                exoPlayer.seekTo(target)
-                                pendingExoSeekTargetMs = null
-                                pendingExoSeekDeltaMs = 0L
-                            } else {
-                                exoSeekCommitJob = scope.launch {
-                                    delay(220L)
-                                    val commitTarget = pendingExoSeekTargetMs ?: return@launch
-                                    pendingExoSeekTargetMs = null
-                                    pendingExoSeekDeltaMs = 0L
-                                    exoPlayer.seekTo(commitTarget)
-                                }
+                // Modern Frosted-Glass Center Transport Controls (hidden behind Startup HUD until Frame 1 renders)
+                if (effectiveError == null && hasEverReachedReady) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalArrangement = Arrangement.spacedBy(22.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (chapters.size > 1) {
+                                val prevCh = activeChapter?.let { ch -> chapters.getOrNull(ch.index - 1) }
+                                GlassCircleIconButton(
+                                    icon = Icons.Filled.SkipPrevious,
+                                    contentDescription = if (isArabic) "الفصل السابق" else "Previous chapter",
+                                    size = 44.dp,
+                                    iconSize = 22.dp,
+                                    tint = if (prevCh != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                    onClick = {
+                                        val target = prevCh ?: activeChapter
+                                        if (target != null) {
+                                            controlsInteractionToken++
+                                            exoSeekCommitJob?.cancel()
+                                            seekAccumulator.lockExplicitSeek(target.startMs, System.currentTimeMillis())
+                                            currentPosMs = target.startMs
+                                            exoPlayer.seekTo(target.startMs)
+                                            seekFeedbackText = "⏮ ${target.title}"
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("player_prev_chapter_button")
+                                )
                             }
-                        },
-                        modifier = Modifier.testTag("player_replay_10")
-                    )
 
-                    Surface(
-                        onClick = {
-                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                        },
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primary,
-                        border = BorderStroke(2.dp, Color.White.copy(alpha = 0.32f)),
-                        modifier = Modifier
-                            .size(72.dp)
-                            .testTag("player_play_pause")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (isPlaying) "Pause" else "Play",
-                                tint = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.size(40.dp)
+                            GlassCircleIconButton(
+                                icon = Icons.Filled.Replay10,
+                                contentDescription = "Rewind 10s",
+                                size = 54.dp,
+                                iconSize = 30.dp,
+                                onClick = {
+                                    triggerDebouncedRelativeSeek(-10_000L)
+                                },
+                                modifier = Modifier.testTag("player_replay_10")
                             )
-                        }
-                    }
 
-                    GlassCircleIconButton(
-                        icon = Icons.Filled.Forward10,
-                        contentDescription = "Forward 10s",
-                        size = 54.dp,
-                        iconSize = 30.dp,
-                        onClick = {
-                            val dur = exoPlayer.duration.coerceAtLeast(durationMs).coerceAtLeast(1L)
-                            val basePos = pendingExoSeekTargetMs ?: exoPlayer.currentPosition.coerceAtLeast(0L)
-                            val target = (basePos + 10_000L).coerceAtMost(dur)
-                            pendingExoSeekTargetMs = target
-                            pendingExoSeekDeltaMs += 10_000L
-                            val totalSec = pendingExoSeekDeltaMs / 1000L
-                            currentPosMs = target
-                            seekFeedbackText = if (totalSec >= 0L) "+${totalSec}s ⏩" else "⏪ ${totalSec}s"
-                            exoSeekCommitJob?.cancel()
-                            if (session.isLocalOffline) {
-                                exoPlayer.seekTo(target)
-                                pendingExoSeekTargetMs = null
-                                pendingExoSeekDeltaMs = 0L
-                            } else {
-                                exoSeekCommitJob = scope.launch {
-                                    delay(220L)
-                                    val commitTarget = pendingExoSeekTargetMs ?: return@launch
-                                    pendingExoSeekTargetMs = null
-                                    pendingExoSeekDeltaMs = 0L
-                                    exoPlayer.seekTo(commitTarget)
+                            Surface(
+                                onClick = {
+                                    controlsInteractionToken++
+                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                border = BorderStroke(2.dp, Color.White.copy(alpha = 0.32f)),
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .testTag("player_play_pause")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = if (isPlaying) "Pause" else "Play",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(40.dp)
+                                    )
                                 }
                             }
-                        },
-                        modifier = Modifier.testTag("player_forward_10")
-                    )
 
-                    if (chapters.size > 1) {
-                        val nextCh = nextChapterAfterActive
-                        GlassCircleIconButton(
-                            icon = Icons.Filled.SkipNext,
-                            contentDescription = if (isArabic) "الفصل التالي" else "Next chapter",
-                            size = 44.dp,
-                            iconSize = 22.dp,
-                            tint = if (nextCh != null) Color.White else Color.White.copy(alpha = 0.35f),
-                            onClick = {
-                                if (nextCh != null) {
-                                    currentPosMs = nextCh.startMs
-                                    exoPlayer.seekTo(nextCh.startMs)
-                                    seekFeedbackText = "⏭ ${nextCh.title}"
-                                }
-                            },
-                            modifier = Modifier.testTag("player_next_chapter_button")
-                        )
-                    }
+                            GlassCircleIconButton(
+                                icon = Icons.Filled.Forward10,
+                                contentDescription = "Forward 10s",
+                                size = 54.dp,
+                                iconSize = 30.dp,
+                                onClick = {
+                                    triggerDebouncedRelativeSeek(10_000L)
+                                },
+                                modifier = Modifier.testTag("player_forward_10")
+                            )
+
+                            if (chapters.size > 1) {
+                                val nextCh = nextChapterAfterActive
+                                GlassCircleIconButton(
+                                    icon = Icons.Filled.SkipNext,
+                                    contentDescription = if (isArabic) "الفصل التالي" else "Next chapter",
+                                    size = 44.dp,
+                                    iconSize = 22.dp,
+                                    tint = if (nextCh != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                    onClick = {
+                                        if (nextCh != null) {
+                                            controlsInteractionToken++
+                                            exoSeekCommitJob?.cancel()
+                                            seekAccumulator.lockExplicitSeek(nextCh.startMs, System.currentTimeMillis())
+                                            currentPosMs = nextCh.startMs
+                                            exoPlayer.seekTo(nextCh.startMs)
+                                            seekFeedbackText = "⏭ ${nextCh.title}"
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("player_next_chapter_button")
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -2173,52 +2245,19 @@ private fun CinemaExoPlayerSurface(
                         isHorizontalSwiping -> horizontalSwipeTargetMs
                         else -> currentPosMs
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatDuration(displayPosMs),
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = if (isScrubbing || isHorizontalSwiping) CyanAccent else Color.White
-                        )
-
+                    // Forced LTR timestamp row so elapsed time aligns with left start and duration with right end of ChapterSeekBar
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f).padding(horizontal = 10.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Spacer(modifier = Modifier.weight(1f))
-                            if (activeChapter != null && chapters.isNotEmpty()) {
-                                Surface(
-                                    onClick = { showChaptersSheet = true },
-                                    color = Color(0x88121828),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.18f)),
-                                    modifier = Modifier.testTag("player_current_chapter_pill")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Bookmarks,
-                                            contentDescription = null,
-                                            tint = CyanAccent,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                        Text(
-                                            text = activeChapter.title,
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
+                            Text(
+                                text = formatDuration(displayPosMs),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (isScrubbing || isHorizontalSwiping) CyanAccent else Color.White
+                            )
+
                             if (subtitleDelayMs != 0L) {
                                 val sign = if (subtitleDelayMs > 0) "+" else ""
                                 Text(
@@ -2227,14 +2266,13 @@ private fun CinemaExoPlayerSurface(
                                     color = CyanAccent
                                 )
                             }
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
 
-                        Text(
-                            text = formatDuration(durationMs),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.78f)
-                        )
+                            Text(
+                                text = formatDuration(durationMs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = 0.78f)
+                            )
+                        }
                     }
 
                     // Custom Precision SeekBar with Visual Chapter Markers
@@ -2249,6 +2287,8 @@ private fun CinemaExoPlayerSurface(
                             controlsVisible = true
                         },
                         onScrubFinish = { finalTarget ->
+                            exoSeekCommitJob?.cancel()
+                            seekAccumulator.lockExplicitSeek(finalTarget, System.currentTimeMillis())
                             currentPosMs = finalTarget
                             exoPlayer.seekTo(finalTarget)
                             isScrubbing = false
@@ -2357,12 +2397,22 @@ private fun CinemaExoPlayerSurface(
                         if (!session.isLocalOffline) {
                             TextButton(
                                 onClick = {
-                                    scope.launch {
-                                        repository.enqueueSessionDownload(session)
-                                        episodeSwitchFeedback = if (isArabic) {
-                                            "بدأ التنزيل في الخلفية ⬇ — تابعه من تبويب التنزيلات"
-                                        } else {
-                                            "Download started in background ⬇"
+                                    requestDownload(session.subtitleLabel.ifBlank { session.title }) { target ->
+                                        scope.launch {
+                                            repository.enqueueSessionDownload(session, storageTarget = target)
+                                            episodeSwitchFeedback = if (target == DownloadStorageTarget.ROUTER_HDD) {
+                                                if (isArabic) {
+                                                    "بدأ التنزيل المباشر إلى قرص الراوتر HDD ⚡ (0 MB هاتف)"
+                                                } else {
+                                                    "Direct download to Router HDD started ⚡ (0 MB phone)"
+                                                }
+                                            } else {
+                                                if (isArabic) {
+                                                    "بدأ التنزيل في الخلفية ⬇ — تابعه من تبويب التنزيلات"
+                                                } else {
+                                                    "Download started in background ⬇"
+                                                }
+                                            }
                                         }
                                     }
                                 },
@@ -2514,8 +2564,9 @@ private fun CinemaExoPlayerSurface(
             }
         }
 
-        // Unobstructed Error Card rendered ABOVE controls overlay (with instant skip/retry/SW/external actions)
-        playbackError?.let { err ->
+        // Unobstructed Error Card rendered ABOVE controls overlay (covers torrent, debrid & playback errors cleanly)
+        effectiveError?.let { err ->
+            val externalTargetUrl = streamUrl ?: session.magnetUrl ?: session.streamUrl
             Surface(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -2559,7 +2610,7 @@ private fun CinemaExoPlayerSurface(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (hasEverReachedReady && durationMs > 0L) {
+                        if (hasEverReachedReady && durationMs > 0L && !streamUrl.isNullOrBlank()) {
                             Button(
                                 onClick = {
                                     val skipTarget = (currentPosMs + 5_000L).coerceAtMost((durationMs - 1_000L).coerceAtLeast(0L))
@@ -2582,7 +2633,7 @@ private fun CinemaExoPlayerSurface(
                                 Text(if (isArabic) "تخطي (+5ث)" else "Skip +5s")
                             }
                         }
-                        if (decoderMode != DecoderMode.SW) {
+                        if (decoderMode != DecoderMode.SW && !streamUrl.isNullOrBlank()) {
                             Button(
                                 onClick = {
                                     playbackError = null
@@ -2600,23 +2651,29 @@ private fun CinemaExoPlayerSurface(
                                 playbackErrorDetail = null
                                 seekRecoveryCount = 0
                                 isBuffering = true
-                                runCatching {
-                                    exoPlayer.stop()
-                                    exoPlayer.setMediaItem(MediaItem.Builder().setUri(streamUrl).build(), currentPosMs.coerceAtLeast(0L))
-                                    exoPlayer.prepare()
-                                    exoPlayer.playWhenReady = true
+                                if (streamUrl.isNullOrBlank()) {
+                                    onRetryResolution()
+                                } else {
+                                    runCatching {
+                                        exoPlayer.stop()
+                                        exoPlayer.setMediaItem(MediaItem.Builder().setUri(streamUrl).build(), currentPosMs.coerceAtLeast(0L))
+                                        exoPlayer.prepare()
+                                        exoPlayer.playWhenReady = true
+                                    }
                                 }
                             },
                             modifier = Modifier.testTag("player_error_retry_button")
                         ) {
                             Text(if (isArabic) "إعادة المحاولة" else "Retry")
                         }
-                        OutlinedButton(
-                            onClick = {
-                                ExternalPlayerHelper.launchExternalPlayer(context, streamUrl, session.title)
+                        if (externalTargetUrl.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    ExternalPlayerHelper.launchExternalPlayer(context, externalTargetUrl, session.title)
+                                }
+                            ) {
+                                Text(if (isArabic) "VLC / MX" else strings.openInExternalPlayer)
                             }
-                        ) {
-                            Text(if (isArabic) "VLC / MX" else strings.openInExternalPlayer)
                         }
                         OutlinedButton(onClick = onBack) {
                             Text(if (isArabic) "رجوع" else strings.back)
@@ -2654,9 +2711,21 @@ private fun CinemaExoPlayerSurface(
                         subStatusMsg = null
                         val isLocal = sub.isLocalFile || sub.url.startsWith("content://") || sub.url.startsWith("file://")
                         val parsedResult = if (isLocal) {
-                            repository.subtitleParser.loadAndParseLocalUri(context, Uri.parse(sub.url))
+                            repository.subtitleParser.loadAndParseLocalUri(
+                                context = context,
+                                uri = Uri.parse(sub.url),
+                                targetSeason = session.season,
+                                targetEpisode = session.episode,
+                                videoFileName = session.title
+                            )
                         } else {
-                            repository.subtitleParser.fetchAndParseUrl(sub.url, sub.extraHeaders)
+                            repository.subtitleParser.fetchAndParseUrl(
+                                url = sub.url,
+                                extraHeaders = sub.extraHeaders,
+                                targetSeason = session.season,
+                                targetEpisode = session.episode,
+                                videoFileName = session.title
+                            )
                         }
                         parsedResult.fold(
                             onSuccess = { cues ->
@@ -2818,7 +2887,11 @@ private fun CinemaExoPlayerSurface(
                     if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
                 },
                 onRewind5s = {
-                    exoPlayer.seekTo((exoPlayer.currentPosition - 5_000L).coerceAtLeast(0L))
+                    val t = (exoPlayer.currentPosition - 5_000L).coerceAtLeast(0L)
+                    exoSeekCommitJob?.cancel()
+                    seekAccumulator.lockExplicitSeek(t, System.currentTimeMillis())
+                    currentPosMs = t
+                    exoPlayer.seekTo(t)
                 },
                 onFlipSide = { syncHudOnStart = !syncHudOnStart },
                 onOpenTracksStudio = {
@@ -2894,6 +2967,8 @@ private fun CinemaExoPlayerSurface(
                 currentPositionMs = currentPosMs,
                 durationMs = durationMs,
                 onJumpToChapter = { ch ->
+                    exoSeekCommitJob?.cancel()
+                    seekAccumulator.lockExplicitSeek(ch.startMs, System.currentTimeMillis())
                     currentPosMs = ch.startMs
                     exoPlayer.seekTo(ch.startMs)
                     seekFeedbackText = ch.title
@@ -2926,10 +3001,16 @@ private fun CinemaExoPlayerSurface(
                 },
                 onToggleOrientation = onToggleRotate,
                 onCastStream = {
-                    ExternalPlayerHelper.shareOrCastStream(context, streamUrl, session.title)
+                    val target = streamUrl ?: session.magnetUrl ?: session.streamUrl
+                    if (target.isNotBlank()) {
+                        ExternalPlayerHelper.shareOrCastStream(context, target, session.title)
+                    }
                 },
                 onOpenExternalPlayer = {
-                    ExternalPlayerHelper.launchExternalPlayer(context, streamUrl, session.title)
+                    val target = streamUrl ?: session.magnetUrl ?: session.streamUrl
+                    if (target.isNotBlank()) {
+                        ExternalPlayerHelper.launchExternalPlayer(context, target, session.title)
+                    }
                 },
                 onDismiss = { showMoreSheet = false }
             )
@@ -3038,52 +3119,84 @@ private fun CinemaExoPlayerSurface(
                     repository.startPlaybackSession(nextSession)
                 },
                 onDownloadFile = { packFile ->
-                    scope.launch {
-                        repository.enqueuePackFilesDownload(
-                            mediaType = session.mediaType,
-                            mediaId = session.mediaId,
-                            mediaTitle = session.title,
-                            posterUrl = session.posterUrl,
-                            infoHash = extractedHash,
-                            magnetUrl = session.magnetUrl,
-                            sources = session.sources,
-                            addonName = session.addonName,
-                            qualityBadge = session.qualityBadge,
-                            codecTag = session.codecTag,
-                            releaseGroup = session.releaseGroup,
-                            files = listOf(packFile),
-                            fallbackSeason = session.season
-                        )
-                        episodeSwitchFeedback = if (isArabic) "تمت إضافة الحلقة لقائمة التنزيلات ⬇" else "Episode queued for download ⬇"
+                    requestDownload(packFile.fileName) { target ->
+                        scope.launch {
+                            repository.enqueuePackFilesDownload(
+                                mediaType = session.mediaType,
+                                mediaId = session.mediaId,
+                                mediaTitle = session.title,
+                                posterUrl = session.posterUrl,
+                                infoHash = extractedHash,
+                                magnetUrl = session.magnetUrl,
+                                sources = session.sources,
+                                addonName = session.addonName,
+                                qualityBadge = session.qualityBadge,
+                                codecTag = session.codecTag,
+                                releaseGroup = session.releaseGroup,
+                                files = listOf(packFile),
+                                fallbackSeason = session.season,
+                                storageTarget = target
+                            )
+                            episodeSwitchFeedback = if (target == DownloadStorageTarget.ROUTER_HDD) {
+                                if (isArabic) "بدأ تنزيل الحلقة مباشرة إلى قرص الراوتر HDD ⚡" else "Episode direct HDD download started ⚡"
+                            } else {
+                                if (isArabic) "تمت إضافة الحلقة لقائمة التنزيلات ⬇" else "Episode queued for download ⬇"
+                            }
+                        }
                     }
                 },
                 onDownloadBatch = { selectedFiles ->
-                    showPackInspector = false
-                    scope.launch {
-                        repository.enqueuePackFilesDownload(
-                            mediaType = session.mediaType,
-                            mediaId = session.mediaId,
-                            mediaTitle = session.title,
-                            posterUrl = session.posterUrl,
-                            infoHash = extractedHash,
-                            magnetUrl = session.magnetUrl,
-                            sources = session.sources,
-                            addonName = session.addonName,
-                            qualityBadge = session.qualityBadge,
-                            codecTag = session.codecTag,
-                            releaseGroup = session.releaseGroup,
-                            files = selectedFiles,
-                            fallbackSeason = session.season
-                        )
-                        episodeSwitchFeedback = if (isArabic) {
-                            "تمت إضافة ${selectedFiles.size} حلقات للتنزيل المشترك ⬇"
-                        } else {
-                            "Queued ${selectedFiles.size} episodes for batch download ⬇"
+                    requestDownload("${session.title} (${selectedFiles.size})") { target ->
+                        showPackInspector = false
+                        scope.launch {
+                            repository.enqueuePackFilesDownload(
+                                mediaType = session.mediaType,
+                                mediaId = session.mediaId,
+                                mediaTitle = session.title,
+                                posterUrl = session.posterUrl,
+                                infoHash = extractedHash,
+                                magnetUrl = session.magnetUrl,
+                                sources = session.sources,
+                                addonName = session.addonName,
+                                qualityBadge = session.qualityBadge,
+                                codecTag = session.codecTag,
+                                releaseGroup = session.releaseGroup,
+                                files = selectedFiles,
+                                fallbackSeason = session.season,
+                                storageTarget = target
+                            )
+                            episodeSwitchFeedback = if (target == DownloadStorageTarget.ROUTER_HDD) {
+                                if (isArabic) {
+                                    "تمت إضافة ${selectedFiles.size} حلقات للتنزيل المباشر إلى قرص الراوتر HDD ⚡"
+                                } else {
+                                    "Queued ${selectedFiles.size} episodes for direct Router HDD download ⚡"
+                                }
+                            } else {
+                                if (isArabic) {
+                                    "تمت إضافة ${selectedFiles.size} حلقات للتنزيل المشترك ⬇"
+                                } else {
+                                    "Queued ${selectedFiles.size} episodes for batch download ⬇"
+                                }
+                            }
                         }
                     }
                 },
                 onRetry = { openPackInspector(true) },
                 onDismiss = { showPackInspector = false }
+            )
+        }
+
+        val activeDownloadDispatch = pendingDownloadDispatch
+        if (activeDownloadDispatch != null) {
+            DownloadDestinationSheet(
+                titleLabel = pendingDownloadLabel,
+                routerSummary = routerDestination,
+                isArabic = isArabic,
+                onSelectTarget = { target ->
+                    pendingDownloadDispatch = null
+                    activeDownloadDispatch(target)
+                },
+                onDismiss = { pendingDownloadDispatch = null }
             )
         }
     }
@@ -3095,7 +3208,7 @@ private fun extractInfoHashFromMagnet(uri: String): String? {
     return regex.find(uri)?.groupValues?.getOrNull(1)?.lowercase(Locale.US)
 }
 
-private fun formatSpeed(bps: Long): String {
+internal fun formatSpeed(bps: Long): String {
     if (bps <= 0L) return "0 KB/s"
     val mb = bps / (1024.0 * 1024.0)
     return if (mb >= 1.0) {

@@ -9,19 +9,24 @@ import com.streamer.android.data.local.InstalledAddonEntity
 import com.streamer.android.data.local.UserPreferences
 import com.streamer.android.data.model.ResolverProvider
 import com.streamer.android.data.repository.StreamerRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SettingsViewModel(private val repository: StreamerRepository) : ViewModel() {
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
+        .catch { emit(UserPreferences()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
     val installedAddons: StateFlow<List<InstalledAddonEntity>> = repository.installedAddonsFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _addonMessage = MutableStateFlow<String?>(null)
@@ -54,8 +59,8 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
     val torrServerMessage: StateFlow<String?> = _torrServerMessage.asStateFlow()
 
     init {
-        viewModelScope.launch {
-            repository.initializeDefaults()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { repository.initializeDefaults() }
         }
     }
 
@@ -127,6 +132,14 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
         viewModelScope.launch { repository.setSubtitleScale(scale) }
     }
 
+    fun setSubtitleFontId(fontId: Int) {
+        viewModelScope.launch { repository.setSubtitleFontId(fontId) }
+    }
+
+    fun setDownloadSubtitleMaxCount(count: Int) {
+        viewModelScope.launch { repository.setDownloadSubtitleMaxCount(count) }
+    }
+
     fun setPreferExternalPlayer(prefer: Boolean) {
         viewModelScope.launch { repository.setPreferExternalPlayer(prefer) }
     }
@@ -182,18 +195,10 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
             val status = repository.testAndTuneTorrServer(url, applyAutoTune)
             _torrServerMessage.value = if (status.isAvailable) {
                 val tunedSuffix = if (status.tunedForInstantStart) " • مضبوط للبث الفوري ✓" else ""
-                val kind = when {
-                    !url.isNullOrBlank() -> "TorrServe الخارجي"
-                    status.version.contains("Webtor", ignoreCase = true) -> "Webtor-Core المدمج"
-                    else -> "TorrServer المدمج"
-                }
-                "متصل بـ $kind (${status.version}) خلال ${status.latencyMs}ms$tunedSuffix"
+                "متصل بـ Webtor-Core المدمج (${status.version}) خلال ${status.latencyMs}ms$tunedSuffix"
             } else {
-                if (url.isNullOrBlank()) {
-                    "تعذّر تشغيل المحرك المدمج حالياً — سيُستخدم محرك libtorrent المطوّر تلقائياً"
-                } else {
-                    "خادم TorrServe غير متصل على ${status.baseUrl}"
-                }
+                status.errorMessage?.takeIf { it.isNotBlank() }
+                    ?: "تعذّر تشغيل محرك Webtor-Core المدمج حالياً."
             }
             _isTestingTorrServer.value = false
         }
@@ -213,16 +218,25 @@ class SettingsViewModel(private val repository: StreamerRepository) : ViewModel(
     }
 
     fun getFriendlyFolderLabel(prefs: UserPreferences): String =
-        repository.downloadStorageManager.getFriendlyFolderLabel(
-            prefs.customDownloadTreeUri,
-            prefs.customDownloadDisplayName
-        )
+        runCatching {
+            repository.downloadStorageManager.getFriendlyFolderLabel(
+                prefs.customDownloadTreeUri,
+                prefs.customDownloadDisplayName
+            )
+        }.getOrDefault("Downloads/Streamer")
 
     fun checkStorageStatus(prefs: UserPreferences): StorageAccessStatus =
-        repository.downloadStorageManager.checkStorageWriteAccess(
-            prefs.customDownloadTreeUri,
-            prefs.downloadStorageConfirmed
-        )
+        runCatching {
+            repository.downloadStorageManager.checkStorageWriteAccess(
+                prefs.customDownloadTreeUri,
+                prefs.downloadStorageConfirmed
+            )
+        }.getOrDefault(StorageAccessStatus.NEEDS_SETUP)
+
+    suspend fun checkStorageStatusAsync(prefs: UserPreferences): StorageAccessStatus =
+        withContext(Dispatchers.IO) {
+            checkStorageStatus(prefs)
+        }
 
     fun saveTrakt(username: String, clientId: String, accessToken: String) {
         viewModelScope.launch {

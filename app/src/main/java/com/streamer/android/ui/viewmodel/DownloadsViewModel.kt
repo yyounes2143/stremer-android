@@ -167,7 +167,7 @@ class DownloadsViewModel(
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     val uiState: StateFlow<DownloadsUiState> = combine(
-        repository.allDownloadsFlow,
+        repository.phoneDownloadsFlow,
         repository.allDownloadedSubtitlesFlow,
         repository.downloadTelemetryFlow,
         repository.preferencesFlow,

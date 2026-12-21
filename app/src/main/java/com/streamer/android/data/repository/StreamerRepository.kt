@@ -5,6 +5,7 @@ import com.streamer.android.data.download.DownloadManagerEngine
 import com.streamer.android.data.download.DownloadStorageManager
 import com.streamer.android.data.download.DownloadTelemetrySnapshot
 import com.streamer.android.data.download.StorageAccessStatus
+import com.streamer.android.data.power.putBounded
 import com.streamer.android.data.probe.AdaptiveNetworkProfile
 import com.streamer.android.data.probe.NetworkProfileHelper
 import com.streamer.android.data.local.DownloadItemEntity
@@ -42,16 +43,29 @@ import com.streamer.android.data.model.SubtitleTrack
 import com.streamer.android.data.model.TMDB_MANIFEST_URL
 import com.streamer.android.data.model.TORRENTIO_MANIFEST_URL
 import com.streamer.android.data.model.TorrentPackFile
+import com.streamer.android.data.model.DiscoverFilterState
+import com.streamer.android.data.model.DiscoverPageResult
 import com.streamer.android.data.model.LocalizedMediaContent
 import com.streamer.android.data.model.PersonCredit
 import com.streamer.android.data.model.PersonProfile
+import com.streamer.android.data.model.ProgressiveSearchUpdate
+import com.streamer.android.data.remote.ArabicSearchResolver
+import com.streamer.android.data.remote.DiscoverSearchEngine
 import com.streamer.android.data.remote.MediaEnrichmentClient
 import com.streamer.android.data.remote.ResolverAndTraktClient
 import com.streamer.android.data.remote.StremioApiClient
 import com.streamer.android.data.remote.SubSourceApiClient
+import com.streamer.android.data.remote.runCatchingNonCancellable
 import com.streamer.android.data.probe.StreamSpeedAndTrackProber
+import com.streamer.android.data.probe.subtitle.IsolatedSubtitleProber
+import com.streamer.android.data.probe.subtitle.SubtitleProbeUiState
 import com.streamer.android.data.subtitle.SubtitleParserEngine
+import com.streamer.android.data.torrent.CachedTorrentRecord
 import com.streamer.android.data.torrent.EpisodeFilenameParser
+import com.streamer.android.data.torrent.TorrentFetchStage
+import com.streamer.android.data.torrent.TorrentFileAcquireResult
+import com.streamer.android.data.torrent.TorrentFileCacheStore
+import com.streamer.android.data.torrent.TorrentMetadataFastFetcher
 import com.streamer.android.data.torrent.TorrentStreamingEngine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -68,9 +82,19 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -91,23 +115,33 @@ class StreamerRepository(
     private val resolverClient: ResolverAndTraktClient,
     private val subSourceClient: SubSourceApiClient,
     private val mediaEnrichmentClient: MediaEnrichmentClient,
+    private val discoverSearchEngine: DiscoverSearchEngine,
     val torrentEngine: TorrentStreamingEngine,
     val torrentRouter: com.streamer.android.data.torrent.TorrentBackendRouter,
     val subtitleParser: SubtitleParserEngine,
     val downloadStorageManager: DownloadStorageManager,
     val downloadEngine: DownloadManagerEngine,
-    val streamProber: StreamSpeedAndTrackProber
+    val streamProber: StreamSpeedAndTrackProber,
+    val isolatedSubtitleProber: IsolatedSubtitleProber = IsolatedSubtitleProber(),
+    val resourceGovernor: com.streamer.android.data.power.AppResourceGovernor? = null,
+    val routerCredentialStore: com.streamer.android.data.nas.RouterCredentialStore = com.streamer.android.data.nas.RouterCredentialStore(context),
+    val routerStorageClient: com.streamer.android.data.nas.RouterStorageClient = com.streamer.android.data.nas.RouterStorageClient(),
+    val routerStreamServer: com.streamer.android.data.nas.RouterMediaStreamServer = com.streamer.android.data.nas.RouterMediaStreamServer(routerStorageClient)
 ) {
     val favoritesFlow: Flow<List<FavoriteEntity>> = dao.observeFavorites()
     val followedPeopleFlow: Flow<List<FollowedPersonEntity>> = dao.observeFollowedPeople()
     val watchHistoryFlow: Flow<List<WatchHistoryEntity>> = dao.observeWatchHistory()
     val installedAddonsFlow: Flow<List<InstalledAddonEntity>> = dao.observeInstalledAddons()
     val preferencesFlow: Flow<UserPreferences> = preferencesManager.preferencesFlow
+    val recentSearchesFlow: Flow<List<String>> = preferencesManager.preferencesFlow.map { it.recentSearches }
     val allDownloadsFlow: Flow<List<DownloadItemEntity>> = dao.observeAllDownloads()
+    val phoneDownloadsFlow: Flow<List<DownloadItemEntity>> = dao.observePhoneDownloads()
+    val routerDownloadsFlow: Flow<List<DownloadItemEntity>> = dao.observeRouterDownloads()
     val completedDownloadsFlow: Flow<List<DownloadItemEntity>> = dao.observeCompletedDownloads()
     val activeDownloadsFlow: Flow<List<DownloadItemEntity>> = dao.observeActiveDownloads()
     val allDownloadedSubtitlesFlow: Flow<List<DownloadedSubtitleEntity>> = dao.observeAllDownloadedSubtitles()
     val downloadTelemetryFlow: StateFlow<DownloadTelemetrySnapshot> = downloadEngine.telemetry
+    val routerStreamStatsFlow: StateFlow<com.streamer.android.data.nas.RouterStreamStats> = routerStreamServer.streamStats
 
     private val _storagePromptState = MutableStateFlow(StoragePermissionPromptState())
     val storagePromptState: StateFlow<StoragePermissionPromptState> = _storagePromptState.asStateFlow()
@@ -122,15 +156,20 @@ class StreamerRepository(
      * by `StreamSpeedAndTrackProber.prewarmHttpRedirect()`!
      */
     val streamingOkHttpClient: okhttp3.OkHttpClient = stremioClient.okHttpClient.newBuilder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
         .build()
 
     private val subtitleCache = ConcurrentHashMap<String, Pair<Long, List<SubtitleTrack>>>()
+    private val episodeDetailCache = ConcurrentHashMap<String, Pair<Long, MediaDetail>>()
+    private val tvMazeEpisodeCache = ConcurrentHashMap<String, Pair<Long, List<EpisodeItem>>>()
+    private val streamResolveCache = ConcurrentHashMap<String, Pair<Long, List<ResolvedStream>>>()
+    private val addonFailureCounts = ConcurrentHashMap<String, Int>()
+    private val addonCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val warmupDeferredBySessionKey = ConcurrentHashMap<String, Deferred<String?>>()
 
     private val _activePlaybackSession = MutableStateFlow<PlaybackSession?>(null)
@@ -141,6 +180,27 @@ class StreamerRepository(
 
     fun setActiveSeriesEpisodes(episodes: List<EpisodeItem>) {
         _activeSeriesEpisodes.value = episodes
+    }
+
+    fun setOfflineDownloadsZone(inZone: Boolean) {
+        resourceGovernor?.setOfflineDownloadsZone(inZone)
+    }
+
+    fun setOfflinePlaybackActive(active: Boolean) {
+        resourceGovernor?.setOfflinePlaybackActive(active)
+    }
+
+    fun clearMemoryCaches() {
+        subtitleCache.clear()
+        episodeDetailCache.clear()
+        tvMazeEpisodeCache.clear()
+        streamResolveCache.clear()
+        addonFailureCounts.clear()
+        addonCooldownUntilMs.clear()
+        mediaEnrichmentClient.clearCaches()
+        discoverSearchEngine.clearCaches()
+        streamProber.clearCaches()
+        isolatedSubtitleProber.clearCaches()
     }
 
     private fun warmupSessionKey(session: PlaybackSession): String =
@@ -313,8 +373,10 @@ class StreamerRepository(
         isBuiltIn: Boolean,
         fallbackName: String
     ) {
-        val fetched = stremioClient.fetchManifest(manifestUrl)
-        if (fetched.isSuccess) {
+        val fetched = withTimeoutOrNull(4_500L) {
+            stremioClient.fetchManifest(manifestUrl, fastMode = true)
+        }
+        if (fetched != null && fetched.isSuccess) {
             val (normalizedUrl, manifest) = fetched.getOrThrow()
             dao.upsertAddon(
                 InstalledAddonEntity(
@@ -333,7 +395,7 @@ class StreamerRepository(
             return
         }
 
-        // Offline / slow-network resilient fallback manifests for critical addons
+        // Offline / slow-network resilient fallback manifests for all essential default addons
         val fallbackManifest = when (manifestUrl) {
             CINEMETA_MANIFEST_URL -> StremioManifest(
                 id = "com.linvo.cinemeta",
@@ -358,11 +420,42 @@ class StreamerRepository(
                 )
             )
 
+            TMDB_MANIFEST_URL -> StremioManifest(
+                id = "tmdb-addon",
+                name = "TMDB",
+                version = "2.2.0",
+                description = "TMDB movies, series & trending catalogs",
+                types = listOf("movie", "series"),
+                resources = listOf(JsonPrimitive("catalog"), JsonPrimitive("meta")),
+                catalogs = listOf(
+                    StremioCatalogDef(type = "movie", id = "tmdb.trending", name = "Trending Movies"),
+                    StremioCatalogDef(type = "series", id = "tmdb.trending", name = "Trending Series")
+                )
+            )
+
             TORRENTIO_MANIFEST_URL -> StremioManifest(
                 id = "com.stremio.torrentio.addon",
                 name = "Torrentio",
                 version = "0.0.15",
                 description = "Provides torrent streams from scraped torrent providers",
+                types = listOf("movie", "series", "anime"),
+                resources = listOf(JsonPrimitive("stream"))
+            )
+
+            COMET_MANIFEST_URL -> StremioManifest(
+                id = "com.comet.elfhosted",
+                name = "Comet",
+                version = "1.0.0",
+                description = "Fast Stremio torrent & Debrid search engine",
+                types = listOf("movie", "series", "anime"),
+                resources = listOf(JsonPrimitive("stream"))
+            )
+
+            MEDIAFUSION_MANIFEST_URL -> StremioManifest(
+                id = "elfhosted.mediafusion",
+                name = "MediaFusion",
+                version = "1.0.0",
+                description = "Universal torrent, anime & Debrid stream provider",
                 types = listOf("movie", "series", "anime"),
                 resources = listOf(JsonPrimitive("stream"))
             )
@@ -373,6 +466,15 @@ class StreamerRepository(
                 version = "1.0.0",
                 description = "Official OpenSubtitles v3 addon for Stremio",
                 types = listOf("movie", "series"),
+                resources = listOf(JsonPrimitive("subtitles"))
+            )
+
+            SUBDL_MANIFEST_URL -> StremioManifest(
+                id = "community.subdl",
+                name = "SubDL",
+                version = "1.0.0",
+                description = "Community SubDL Arabic & multi-language subtitles",
+                types = listOf("movie", "series", "anime"),
                 resources = listOf(JsonPrimitive("subtitles"))
             )
 
@@ -424,7 +526,7 @@ class StreamerRepository(
         dao.deleteAddon(manifestUrl)
     }
 
-    suspend fun loadHomeCatalogSections(): Result<List<CatalogSection>> = runCatching {
+    suspend fun loadHomeCatalogSections(): Result<List<CatalogSection>> = runCatchingNonCancellable {
         val enabled = dao.getEnabledAddons()
         val catalogRequests = enabled.flatMap { addon ->
             val manifest = runCatching {
@@ -440,11 +542,15 @@ class StreamerRepository(
         coroutineScope {
             catalogRequests.map { (addon, _, cat) ->
                 async {
-                    val items = stremioClient.fetchCatalog(
-                        baseUrl = addon.baseUrl,
-                        type = cat.type,
-                        catalogId = cat.id
-                    ).getOrElse { emptyList() }
+                    val items = withTimeoutOrNull(9_000L) {
+                        stremioClient.fetchCatalog(
+                            baseUrl = addon.baseUrl,
+                            type = cat.type,
+                            catalogId = cat.id,
+                            fastMode = true
+                        ).getOrElse { emptyList() }
+                    }.orEmpty().distinctBy { "${it.type}:${it.id}" }
+
                     if (items.isEmpty()) null
                     else {
                         val displayTitle = buildString {
@@ -460,9 +566,567 @@ class StreamerRepository(
                         )
                     }
                 }
-            }.awaitAll().filterNotNull()
+            }.awaitAll().filterNotNull().distinctBy { it.id }
         }
     }
+
+    /**
+     * Loads the newest released movies (using JustWatch Newest + Cinemeta Year fallback),
+     * prioritizing current & recent release years.
+     */
+    suspend fun loadLatestReleasedMovies(): List<MediaItem> = runCatchingNonCancellable {
+        val currentYear = java.time.LocalDate.now().year
+        coroutineScope {
+            val discoverDeferred = async {
+                withTimeoutOrNull(7_000L) {
+                    discoverSearchEngine.discoverMedia(
+                        filter = DiscoverFilterState(
+                            contentType = com.streamer.android.data.model.DiscoverContentType.MOVIE,
+                            sortBy = com.streamer.android.data.model.DiscoverSort.NEWEST
+                        ),
+                        page = 1
+                    ).getOrNull()?.items.orEmpty()
+                }.orEmpty()
+            }
+            val cinemetaYearDeferred = async {
+                withTimeoutOrNull(6_000L) {
+                    stremioClient.fetchCatalog(
+                        baseUrl = CINEMETA_BASE_URL,
+                        type = "movie",
+                        catalogId = "year",
+                        fastMode = true
+                    ).getOrElse { emptyList() }
+                }.orEmpty()
+            }
+
+            val combined = (discoverDeferred.await() + cinemetaYearDeferred.await())
+                .filter { it.id.isNotBlank() && it.title.isNotBlank() }
+                .distinctBy { it.id }
+
+            val recent = combined.filter { item ->
+                val yr = item.year?.take(4)?.toIntOrNull()
+                yr == null || yr in (currentYear - 1)..(currentYear + 1)
+            }
+            val pool = if (recent.size >= 6) recent else combined
+            pool.sortedByDescending { it.year?.take(4)?.toIntOrNull() ?: 0 }
+                .take(20)
+        }
+    }.getOrElse { emptyList() }
+
+    /**
+     * Fetches Japanese TV/ONA anime episodes released in the **rolling past 24 hours**
+     * (`[now - 24h .. now]`, strictly `airingAt <= nowSec`, sorted newest to oldest) via AniList GraphQL.
+     * - Filters out Hentai/Erotica/adult titles, non-Japanese donghua, TV_SHORT/OVA/MUSIC/SPECIAL promos,
+     *   and obscure low-popularity entries lacking Kitsu/MAL metadata.
+     * - Never displays unreleased future episodes as already released.
+     */
+    suspend fun loadTodayAnimeSchedule(
+        favorites: List<FavoriteEntity> = emptyList(),
+        history: List<WatchHistoryEntity> = emptyList()
+    ): com.streamer.android.data.model.TodayAnimeScheduleResult = runCatchingNonCancellable {
+        val zone = java.time.ZoneId.systemDefault()
+        val nowInstant = java.time.Instant.now()
+        val nowSec = nowInstant.epochSecond
+        val windowStartSec = nowSec - ROLLING_24H_SECONDS
+
+        val favTitleSet = favorites.map { it.title.trim().lowercase(Locale.US) }.toSet()
+        val favIdSet = favorites.map { EpisodeFilenameParser.extractBaseMediaId(it.id).lowercase(Locale.US) }.toSet()
+
+        val collected = mutableListOf<com.streamer.android.data.model.EpisodeReleaseCardItem>()
+        var page = 1
+        while (page <= 2) {
+            val (schedules, hasNextPage) = fetchAniListAiringSchedulesPage(
+                startSec = windowStartSec,
+                endSec = nowSec,
+                page = page,
+                sortDescending = true
+            )
+            if (schedules.isEmpty()) break
+            for (obj in schedules) {
+                mapAniListScheduleToCard(
+                    obj = obj,
+                    nowInstant = nowInstant,
+                    zone = zone,
+                    favIdSet = favIdSet,
+                    favTitleSet = favTitleSet,
+                    history = history,
+                    hideCompleted = true
+                )?.let { collected.add(it) }
+            }
+            if (!hasNextPage) break
+            page++
+        }
+
+        val sortedNewestFirst = collected
+            .distinctBy { "${it.mediaId}:${it.episode}" }
+            .sortedByDescending { it.airingAtEpochSec ?: 0L }
+            .take(30)
+
+        com.streamer.android.data.model.TodayAnimeScheduleResult(
+            airedToday = sortedNewestFirst
+        )
+    }.getOrElse { com.streamer.android.data.model.TodayAnimeScheduleResult() }
+
+    /**
+     * Paginated archive of Japanese TV/ONA anime episodes released over the past [daysBack] days
+     * (default 60 days = ~2 months), strictly sorted from NEWEST to OLDEST (`TIME_DESC`).
+     * Automatically advances across up to 3 AniList raw pages per batch so every scroll page
+     * delivers a dense list of clean Japanese anime episodes even when AniList includes donghua/shorts.
+     */
+    suspend fun loadRecentAnimeReleasesPage(
+        startPage: Int = 1,
+        daysBack: Int = 60,
+        favorites: List<FavoriteEntity> = emptyList(),
+        history: List<WatchHistoryEntity> = emptyList(),
+        anchorNowEpochSec: Long? = null,
+        minItemsPerBatch: Int = 20
+    ): com.streamer.android.data.model.RecentAnimeReleasesPageResult = runCatchingNonCancellable {
+        val zone = java.time.ZoneId.systemDefault()
+        val nowInstant = anchorNowEpochSec?.let { java.time.Instant.ofEpochSecond(it) }
+            ?: java.time.Instant.now()
+        val nowSec = nowInstant.epochSecond
+        val clampedDays = daysBack.coerceIn(1, 90)
+        val windowStartSec = nowSec - (clampedDays.toLong() * ROLLING_24H_SECONDS)
+
+        val favTitleSet = favorites.map { it.title.trim().lowercase(Locale.US) }.toSet()
+        val favIdSet = favorites.map { EpisodeFilenameParser.extractBaseMediaId(it.id).lowercase(Locale.US) }.toSet()
+
+        val collected = mutableListOf<com.streamer.android.data.model.EpisodeReleaseCardItem>()
+        val seenKeys = HashSet<String>()
+        var currentPage = startPage.coerceAtLeast(1)
+        var hasMore = false
+        var pagesFetched = 0
+
+        while (pagesFetched < 3 && collected.size < minItemsPerBatch) {
+            val (schedules, pageHasNext) = fetchAniListAiringSchedulesPage(
+                startSec = windowStartSec,
+                endSec = nowSec,
+                page = currentPage,
+                sortDescending = true
+            )
+            pagesFetched++
+            currentPage++
+            hasMore = pageHasNext
+
+            if (schedules.isEmpty()) {
+                hasMore = false
+                break
+            }
+
+            for (obj in schedules) {
+                val card = mapAniListScheduleToCard(
+                    obj = obj,
+                    nowInstant = nowInstant,
+                    zone = zone,
+                    favIdSet = favIdSet,
+                    favTitleSet = favTitleSet,
+                    history = history,
+                    hideCompleted = false
+                ) ?: continue
+                if (seenKeys.add("${card.mediaId}:${card.episode}")) {
+                    collected.add(card)
+                }
+            }
+
+            if (!pageHasNext) break
+        }
+
+        com.streamer.android.data.model.RecentAnimeReleasesPageResult(
+            items = collected.sortedByDescending { it.airingAtEpochSec ?: 0L },
+            nextPage = currentPage,
+            hasNextPage = hasMore
+        )
+    }.getOrElse {
+        com.streamer.android.data.model.RecentAnimeReleasesPageResult(
+            items = emptyList(),
+            nextPage = startPage,
+            hasNextPage = false
+        )
+    }
+
+    private suspend fun fetchAniListAiringSchedulesPage(
+        startSec: Long,
+        endSec: Long,
+        page: Int,
+        sortDescending: Boolean
+    ): Pair<List<kotlinx.serialization.json.JsonObject>, Boolean> {
+        val sortArg = if (sortDescending) "TIME_DESC" else "TIME"
+        val graphqlBody = kotlinx.serialization.json.buildJsonObject {
+            put(
+                "query",
+                kotlinx.serialization.json.JsonPrimitive(
+                    """
+                    query (${'$'}s: Int, ${'$'}e: Int, ${'$'}p: Int) {
+                      Page(page: ${'$'}p, perPage: 50) {
+                        pageInfo { hasNextPage }
+                        airingSchedules(airingAt_greater: ${'$'}s, airingAt_lesser: ${'$'}e, sort: $sortArg) {
+                          episode
+                          airingAt
+                          media {
+                            id
+                            idMal
+                            countryOfOrigin
+                            status
+                            popularity
+                            genres
+                            title { romaji english }
+                            coverImage { large extraLarge }
+                            bannerImage
+                            averageScore
+                            seasonYear
+                            format
+                            isAdult
+                          }
+                        }
+                      }
+                    }
+                    """.trimIndent()
+                )
+            )
+            put(
+                "variables",
+                kotlinx.serialization.json.buildJsonObject {
+                    put("s", kotlinx.serialization.json.JsonPrimitive(startSec))
+                    put("e", kotlinx.serialization.json.JsonPrimitive(endSec))
+                    put("p", kotlinx.serialization.json.JsonPrimitive(page))
+                }
+            )
+        }.toString()
+
+        val responseText = withTimeoutOrNull(9_000L) {
+            withContext(Dispatchers.IO) {
+                val reqBody = graphqlBody.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull())
+                val req = okhttp3.Request.Builder()
+                    .url("https://graphql.anilist.co")
+                    .header("Accept", "application/json")
+                    .header("User-Agent", "StreamerAndroid/4.9")
+                    .post(reqBody)
+                    .build()
+                stremioClient.okHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null else resp.body?.string()
+                }
+            }
+        } ?: return emptyList<kotlinx.serialization.json.JsonObject>() to false
+
+        val root = stremioClient.json.parseToJsonElement(responseText).jsonObject
+        val pageObj = root["data"]?.jsonObject?.get("Page")?.jsonObject
+            ?: return emptyList<kotlinx.serialization.json.JsonObject>() to false
+        val schedules = pageObj["airingSchedules"]?.jsonArray
+            ?.mapNotNull { runCatching { it.jsonObject }.getOrNull() }
+            .orEmpty()
+        val hasNextPage = pageObj["pageInfo"]?.jsonObject?.get("hasNextPage")?.jsonPrimitive?.booleanOrNull == true
+        return schedules to hasNextPage
+    }
+
+    private fun mapAniListScheduleToCard(
+        obj: kotlinx.serialization.json.JsonObject,
+        nowInstant: java.time.Instant,
+        zone: java.time.ZoneId,
+        favIdSet: Set<String>,
+        favTitleSet: Set<String>,
+        history: List<WatchHistoryEntity>,
+        hideCompleted: Boolean
+    ): com.streamer.android.data.model.EpisodeReleaseCardItem? {
+        val epNum = obj["episode"]?.jsonPrimitive?.intOrNull ?: return null
+        val airingAt = obj["airingAt"]?.jsonPrimitive?.longOrNull ?: return null
+        if (airingAt > nowInstant.epochSecond) return null
+
+        val media = obj["media"]?.jsonObject ?: return null
+        val isAdult = media["isAdult"]?.jsonPrimitive?.booleanOrNull == true
+        val country = media["countryOfOrigin"]?.jsonPrimitive?.contentOrNull
+        val format = media["format"]?.jsonPrimitive?.contentOrNull
+        val status = media["status"]?.jsonPrimitive?.contentOrNull
+        val popularity = media["popularity"]?.jsonPrimitive?.intOrNull ?: 0
+        val genres = media["genres"]?.jsonArray
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            .orEmpty()
+        val malId = media["idMal"]?.jsonPrimitive?.intOrNull
+
+        if (!isEligibleTodayAnime(country, format, isAdult, genres, status, popularity, malId)) {
+            return null
+        }
+        val validMalId = malId ?: return null
+
+        val titleObj = media["title"]?.jsonObject
+        val englishTitle = titleObj?.get("english")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val romajiTitle = titleObj?.get("romaji")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val displayTitle = englishTitle ?: romajiTitle ?: return null
+        val altTitle = romajiTitle?.takeIf { !it.equals(displayTitle, ignoreCase = true) }
+
+        val mediaId = "mal:$validMalId"
+        if (hideCompleted && isEpisodeCompletedInHistory(mediaId, season = 1, episode = epNum, history = history)) {
+            return null
+        }
+
+        val airedZoned = java.time.Instant.ofEpochSecond(airingAt).atZone(zone)
+        val today = nowInstant.atZone(zone).toLocalDate()
+        val airedDate = airedZoned.toLocalDate()
+        val daysAgo = java.time.temporal.ChronoUnit.DAYS.between(airedDate, today).coerceAtLeast(0L)
+        val timeFormatter = java.time.format.DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+        val timeStr = airedZoned.toLocalTime().format(timeFormatter)
+
+        val coverObj = media["coverImage"]?.jsonObject
+        val poster = coverObj?.get("large")?.jsonPrimitive?.contentOrNull
+            ?: coverObj?.get("extraLarge")?.jsonPrimitive?.contentOrNull
+        val banner = media["bannerImage"]?.jsonPrimitive?.contentOrNull
+        val avgScore = media["averageScore"]?.jsonPrimitive?.intOrNull
+        val rating = avgScore?.takeIf { it > 0 }?.let { String.format(Locale.US, "%.1f", it / 10.0) }
+        val year = media["seasonYear"]?.jsonPrimitive?.intOrNull?.toString()
+
+        val cleanDisplayLower = displayTitle.trim().lowercase(Locale.US)
+        val cleanRomajiLower = romajiTitle?.trim()?.lowercase(Locale.US)
+        val inLibrary = mediaId.lowercase(Locale.US) in favIdSet ||
+            cleanDisplayLower in favTitleSet ||
+            (cleanRomajiLower != null && cleanRomajiLower in favTitleSet) ||
+            favTitleSet.any { favT ->
+                favT.length >= 6 && (cleanDisplayLower.startsWith(favT) || (cleanRomajiLower != null && cleanRomajiLower.startsWith(favT)))
+            }
+
+        return com.streamer.android.data.model.EpisodeReleaseCardItem(
+            mediaId = mediaId,
+            type = "series",
+            title = displayTitle,
+            posterUrl = poster,
+            backdropUrl = banner ?: poster,
+            rating = rating,
+            year = year,
+            season = 1,
+            episode = epNum,
+            episodeTitle = "",
+            releasedDate = airedDate.toString(),
+            daysSinceRelease = daysAgo,
+            isNewRelease = daysAgo <= 1L,
+            isUnwatched = true,
+            isAnime = true,
+            isFromLibrary = inLibrary,
+            unreadEpisodesCount = 1,
+            airTimeLabel = timeStr,
+            airingAtEpochSec = airingAt,
+            isAlreadyAired = true,
+            sourceAddonUrl = com.streamer.android.data.model.KITSU_ANIME_BASE_URL,
+            secondaryTitle = altTitle
+        )
+    }
+
+    suspend fun loadTodayAnimeEpisodes(
+        favorites: List<FavoriteEntity> = emptyList(),
+        history: List<WatchHistoryEntity> = emptyList()
+    ): List<com.streamer.android.data.model.EpisodeReleaseCardItem> =
+        loadTodayAnimeSchedule(favorites = favorites, history = history).airedToday
+
+    /**
+     * Checks all TV Series & Anime in the user's Library (favorites) for genuinely NEW,
+     * ALREADY-AIRED, UNWATCHED episodes (dropped within the last 14 days).
+     * - Uses TVMaze's minute-accurate `airstamp` timestamps for standard TV series (IMDb-backed),
+     *   avoiding Cinemeta's missing/stale air dates and date-only midnight false positives.
+     * - Uses strict ISO-8601 release timestamp verification (`releasedInstant <= nowInstant`) for
+     *   Kitsu/MAL anime and any show absent from TVMaze; NEVER falls back to undated/future episodes.
+     * - Automatically hides finished/older shows (> 14 days since latest episode) and any episode
+     *   already completed (`>= 85%` watched) in watch history.
+     */
+    suspend fun loadLibraryNewEpisodes(
+        favorites: List<FavoriteEntity>,
+        history: List<WatchHistoryEntity>,
+        forceRefresh: Boolean = false
+    ): List<com.streamer.android.data.model.EpisodeReleaseCardItem> = runCatchingNonCancellable {
+        val followedShows = favorites
+            .filter { !it.type.equals("movie", ignoreCase = true) }
+            .sortedByDescending { it.addedAt }
+            .take(24)
+
+        if (followedShows.isEmpty()) return@runCatchingNonCancellable emptyList()
+
+        val zone = java.time.ZoneId.systemDefault()
+        val nowInstant = java.time.Instant.now()
+        val gate = kotlinx.coroutines.sync.Semaphore(5)
+
+        coroutineScope {
+            followedShows.map { fav ->
+                async {
+                    gate.acquire()
+                    try {
+                        val isKitsuOrMal = fav.id.startsWith("kitsu:", ignoreCase = true) ||
+                            fav.id.startsWith("mal:", ignoreCase = true)
+                        val preferredBase = if (isKitsuOrMal || fav.type.equals("anime", ignoreCase = true)) {
+                            com.streamer.android.data.model.KITSU_ANIME_BASE_URL
+                        } else {
+                            CINEMETA_BASE_URL
+                        }
+                        val normalizedType = if (fav.type.equals("anime", ignoreCase = true)) {
+                            "series"
+                        } else {
+                            fav.type.ifBlank { "series" }
+                        }
+                        val detail = loadCachedEpisodeDetail(
+                            type = normalizedType,
+                            id = fav.id,
+                            sourceAddonUrl = preferredBase,
+                            forceRefresh = forceRefresh
+                        ) ?: return@async null
+
+                        val imdbCandidate = when {
+                            fav.id.startsWith("tt", ignoreCase = true) ->
+                                EpisodeFilenameParser.extractBaseMediaId(fav.id)
+                            detail.item.imdbId?.startsWith("tt", ignoreCase = true) == true ->
+                                EpisodeFilenameParser.extractBaseMediaId(detail.item.imdbId)
+                            else -> null
+                        }
+
+                        // For standard multi-season series (non-Kitsu/MAL), prefer TVMaze's minute-accurate
+                        // airstamps over Cinemeta's frequently stale/missing episode release dates.
+                        val tvMazeEpisodes = if (!isKitsuOrMal && imdbCandidate != null) {
+                            fetchTvMazeEpisodes(imdbCandidate, forceRefresh = forceRefresh)
+                        } else {
+                            null
+                        }
+
+                        val authoritativeEpisodes = if (!tvMazeEpisodes.isNullOrEmpty()) {
+                            tvMazeEpisodes
+                        } else {
+                            detail.episodes
+                        }
+
+                        evaluateLibraryShowRelease(
+                            fav = fav,
+                            detail = detail,
+                            episodes = authoritativeEpisodes,
+                            history = history,
+                            nowInstant = nowInstant,
+                            zone = zone
+                        )
+                    } finally {
+                        gate.release()
+                    }
+                }
+            }.awaitAll()
+                .filterNotNull()
+                .sortedWith(
+                    compareBy<com.streamer.android.data.model.EpisodeReleaseCardItem> { it.daysSinceRelease ?: Long.MAX_VALUE }
+                        .thenByDescending { it.airingAtEpochSec ?: 0L }
+                        .thenByDescending { it.unreadEpisodesCount }
+                )
+        }
+    }.getOrElse { emptyList() }
+
+    /**
+     * Pure deterministic evaluator for whether a followed show in the Library has a genuinely new,
+     * already-aired, unwatched episode within the recent 14-day release window.
+     */
+    internal fun evaluateLibraryShowRelease(
+        fav: FavoriteEntity,
+        detail: MediaDetail,
+        episodes: List<EpisodeItem>,
+        history: List<WatchHistoryEntity>,
+        nowInstant: java.time.Instant,
+        zone: java.time.ZoneId
+    ): com.streamer.android.data.model.EpisodeReleaseCardItem? =
+        Companion.evaluateLibraryShowRelease(fav, detail, episodes, history, nowInstant, zone)
+
+    /**
+     * Queries TVMaze's free, zero-API-key episode endpoint by IMDb ID to retrieve minute-accurate
+     * ISO-8601 `airstamp` release times for ongoing TV series. Cached for 30 minutes per show.
+     */
+    private suspend fun fetchTvMazeEpisodes(
+        imdbId: String,
+        forceRefresh: Boolean
+    ): List<EpisodeItem>? {
+        val cleanImdb = imdbId.trim().lowercase(Locale.US)
+        if (!cleanImdb.startsWith("tt")) return null
+        if (!forceRefresh) {
+            tvMazeEpisodeCache[cleanImdb]?.let { (ts, cached) ->
+                if (System.currentTimeMillis() - ts <= TVMAZE_CACHE_TTL_MS) {
+                    return cached.ifEmpty { null }
+                }
+            }
+        }
+        return withTimeoutOrNull(4_500L) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val lookupReq = okhttp3.Request.Builder()
+                        .url("https://api.tvmaze.com/lookup/shows?imdb=$cleanImdb")
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "StreamerAndroid/4.9")
+                        .get()
+                        .build()
+                    val showBody = stremioClient.okHttpClient.newCall(lookupReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@runCatching null
+                        resp.body?.string()
+                    } ?: return@runCatching null
+
+                    val tvMazeId = stremioClient.json.parseToJsonElement(showBody)
+                        .jsonObject["id"]?.jsonPrimitive?.intOrNull ?: return@runCatching null
+
+                    val epsReq = okhttp3.Request.Builder()
+                        .url("https://api.tvmaze.com/shows/$tvMazeId/episodes")
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "StreamerAndroid/4.9")
+                        .get()
+                        .build()
+                    val epsBody = stremioClient.okHttpClient.newCall(epsReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@runCatching null
+                        resp.body?.string()
+                    } ?: return@runCatching null
+
+                    val arr = stremioClient.json.parseToJsonElement(epsBody).jsonArray
+                    val parsed = arr.mapNotNull { el ->
+                        val o = el.jsonObject
+                        val season = o["season"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+                        val number = o["number"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+                        if (season <= 0 || number <= 0) return@mapNotNull null
+                        val airstamp = o["airstamp"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                        val airdate = o["airdate"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                        val released = airstamp ?: airdate
+                        val title = o["name"]?.jsonPrimitive?.contentOrNull?.trim()
+                            ?.takeIf { it.isNotBlank() } ?: "Episode $number"
+                        val imgObj = runCatching { o["image"]?.jsonObject }.getOrNull()
+                        val thumb = imgObj?.get("original")?.jsonPrimitive?.contentOrNull
+                            ?: imgObj?.get("medium")?.jsonPrimitive?.contentOrNull
+                        EpisodeItem(
+                            id = "$cleanImdb:$season:$number",
+                            title = title,
+                            season = season,
+                            episode = number,
+                            overview = null,
+                            thumbnailUrl = thumb,
+                            released = released
+                        )
+                    }
+                    tvMazeEpisodeCache.putBounded(cleanImdb, System.currentTimeMillis() to parsed, 80)
+                    parsed.ifEmpty { null }
+                }.getOrNull()
+            }
+        }
+    }
+
+    private suspend fun loadCachedEpisodeDetail(
+        type: String,
+        id: String,
+        sourceAddonUrl: String,
+        forceRefresh: Boolean
+    ): MediaDetail? {
+        val key = "${type.lowercase(Locale.US)}:$id"
+        if (!forceRefresh) {
+            episodeDetailCache[key]?.let { (ts, cached) ->
+                if (System.currentTimeMillis() - ts <= EPISODE_DETAIL_CACHE_TTL_MS) {
+                    return cached
+                }
+            }
+        }
+        val fetched = withTimeoutOrNull(4_500L) {
+            loadMediaDetail(type = type, id = id, preferredBaseUrl = sourceAddonUrl).getOrNull()
+        } ?: return null
+        if (fetched.episodes.isNotEmpty()) {
+            episodeDetailCache.putBounded(key, System.currentTimeMillis() to fetched, 60)
+        }
+        return fetched
+    }
+
+    internal fun isEpisodeCompletedInHistory(
+        baseMediaId: String,
+        season: Int,
+        episode: Int,
+        history: List<WatchHistoryEntity>
+    ): Boolean = Companion.isEpisodeCompletedInHistory(baseMediaId, season, episode, history)
 
     suspend fun fetchSearchSuggestions(
         query: String,
@@ -470,115 +1134,50 @@ class StreamerRepository(
     ): List<MediaItem> {
         val clean = query.trim()
         if (clean.length < 2) return emptyList()
-        return stremioClient.fetchImdbSuggestions(clean, typeFilter)
-            .getOrElse { emptyList() }
-            .take(8)
+        return discoverSearchEngine.fetchInstantSuggestions(clean, typeFilter)
+    }
+
+    suspend fun streamSmartSearch(
+        query: String,
+        typeFilter: String? = null
+    ): Flow<ProgressiveSearchUpdate> {
+        val enabled = dao.getEnabledAddons()
+        return discoverSearchEngine.streamSearch(
+            query = query,
+            typeFilter = typeFilter,
+            enabledAddons = enabled
+        )
+    }
+
+    suspend fun discoverMedia(
+        filter: DiscoverFilterState,
+        page: Int = 1,
+        afterCursor: String? = null
+    ): Result<DiscoverPageResult> {
+        return discoverSearchEngine.discoverMedia(filter, page, afterCursor)
+    }
+
+    suspend fun recordRecentSearch(term: String) {
+        val clean = term.trim()
+        if (clean.length < 2) return
+        val current = preferencesFlow.first().recentSearches
+        val updated = (listOf(clean) + current.filterNot { it.equals(clean, ignoreCase = true) }).take(10)
+        preferencesManager.saveRecentSearches(updated)
+    }
+
+    suspend fun clearRecentSearches() {
+        preferencesManager.saveRecentSearches(emptyList())
     }
 
     suspend fun searchAcrossAddons(
         query: String,
         typeFilter: String? = null
-    ): Result<List<MediaItem>> = runCatching {
-        val cleanQuery = query.trim()
-        if (cleanQuery.isBlank()) return@runCatching emptyList()
-
-        val enabled = dao.getEnabledAddons()
-        val extraCatalogs = enabled
-            .filterNot { it.addonId == "com.linvo.cinemeta" || it.baseUrl.contains("cinemeta", ignoreCase = true) }
-            .flatMap { addon ->
-                val manifest = runCatching {
-                    stremioClient.json.decodeFromString<StremioManifest>(addon.manifestJson)
-                }.getOrNull() ?: return@flatMap emptyList()
-
-                manifest.catalogs
-                    .filter { cat ->
-                        cat.supportsSearch && (typeFilter == null || cat.type == typeFilter)
-                    }
-                    .take(4)
-                    .map { cat -> addon to cat }
-            }
-
-        coroutineScope {
-            // 1) Fast IMDb instant search (works reliably for movies, series, anime & partial terms)
-            val imdbDeferred = async {
-                stremioClient.fetchImdbSuggestions(cleanQuery, typeFilter).getOrElse { emptyList() }
-            }
-
-            // 2) Always query Cinemeta Movies & Series directly (fixes old bug where .take(2) dropped series!)
-            val cinemetaMovieDeferred = if (typeFilter == null || typeFilter == "movie") {
-                async {
-                    stremioClient.fetchCatalog(
-                        baseUrl = CINEMETA_BASE_URL,
-                        type = "movie",
-                        catalogId = "top",
-                        searchQuery = cleanQuery
-                    ).getOrElse { emptyList() }
-                }
-            } else null
-
-            val cinemetaSeriesDeferred = if (typeFilter == null || typeFilter == "series") {
-                async {
-                    stremioClient.fetchCatalog(
-                        baseUrl = CINEMETA_BASE_URL,
-                        type = "series",
-                        catalogId = "top",
-                        searchQuery = cleanQuery
-                    ).getOrElse { emptyList() }
-                }
-            } else null
-
-            // 3) Query all other enabled searchable catalog addons (TMDB, Kitsu Anime, etc.)
-            val otherDeferreds = extraCatalogs.map { (addon, cat) ->
-                async {
-                    stremioClient.fetchCatalog(
-                        baseUrl = addon.baseUrl,
-                        type = cat.type,
-                        catalogId = cat.id,
-                        searchQuery = cleanQuery
-                    ).getOrElse { emptyList() }
-                }
-            }
-
-            val cinemetaMovies = cinemetaMovieDeferred?.await().orEmpty()
-            val cinemetaSeries = cinemetaSeriesDeferred?.await().orEmpty()
-            val imdbItems = imdbDeferred.await()
-            val otherItems = otherDeferreds.awaitAll().flatten()
-
-            // Merge & deduplicate: prefer entries that have ratings/posters (Cinemeta first, then IMDb, then other addons)
-            val mergedMap = LinkedHashMap<String, MediaItem>()
-            fun ingest(list: List<MediaItem>) {
-                for (item in list) {
-                    val key = "${item.type}:${item.id}"
-                    val existing = mergedMap[key]
-                    if (existing == null) {
-                        mergedMap[key] = item
-                    } else {
-                        // Enrich missing poster / year / rating
-                        mergedMap[key] = existing.copy(
-                            posterUrl = existing.posterUrl ?: item.posterUrl,
-                            backgroundUrl = existing.backgroundUrl ?: item.backgroundUrl,
-                            year = existing.year ?: item.year,
-                            rating = existing.rating ?: item.rating,
-                            description = existing.description ?: item.description
-                        )
-                    }
-                }
-            }
-
-            ingest(cinemetaMovies)
-            ingest(cinemetaSeries)
-            ingest(imdbItems)
-            ingest(otherItems)
-
-            val qLower = cleanQuery.lowercase(Locale.US)
-            mergedMap.values.sortedWith(
-                compareByDescending<MediaItem> { it.title.equals(cleanQuery, ignoreCase = true) }
-                    .thenByDescending { it.title.lowercase(Locale.US).startsWith(qLower) }
-                    .thenByDescending { it.title.lowercase(Locale.US).contains(qLower) }
-                    .thenByDescending { !it.posterUrl.isNullOrBlank() }
-                    .thenByDescending { !it.rating.isNullOrBlank() }
-            )
+    ): Result<List<MediaItem>> = runCatchingNonCancellable {
+        var latest = emptyList<MediaItem>()
+        streamSmartSearch(query, typeFilter).collect { update ->
+            latest = update.items
         }
+        latest
     }
 
     suspend fun loadMediaDetail(
@@ -586,20 +1185,111 @@ class StreamerRepository(
         id: String,
         preferredBaseUrl: String? = null
     ): Result<MediaDetail> {
-        val candidates = buildList {
-            if (!preferredBaseUrl.isNullOrBlank()) add(preferredBaseUrl)
-            add(CINEMETA_BASE_URL)
-            dao.getEnabledAddons().forEach { add(it.baseUrl) }
-        }.distinct()
+        val cleanId = id.trim()
+        val isTmdbId = cleanId.startsWith("tmdb:", ignoreCase = true)
+        val enabledAddons = dao.getEnabledAddons()
 
-        for (base in candidates) {
-            val result = stremioClient.fetchMeta(base, type, id)
-            if (result.isSuccess) return result
+        // Prioritize addons whose manifest idPrefixes explicitly support this ID (e.g., "tmdb:" -> TMDB Addon!)
+        val prefixMatchedBases = enabledAddons.mapNotNull { addon ->
+            val manifest = runCatching {
+                stremioClient.json.decodeFromString<StremioManifest>(addon.manifestJson)
+            }.getOrNull()
+            val matchesPrefix = manifest?.idPrefixes?.any { prefix ->
+                prefix.isNotBlank() && cleanId.startsWith(prefix, ignoreCase = true)
+            } == true
+            val supportsMeta = manifest?.supportsResource("meta") == true
+            if (matchesPrefix || (isTmdbId && addon.baseUrl.contains("tmdb", ignoreCase = true))) {
+                addon.baseUrl
+            } else if (supportsMeta && !isTmdbId) {
+                null
+            } else {
+                null
+            }
         }
-        return Result.failure(IllegalStateException("Could not load details for $id"))
+
+        val isKitsuOrMal = cleanId.startsWith("kitsu:", ignoreCase = true) ||
+            cleanId.startsWith("mal:", ignoreCase = true)
+        val candidates = buildList {
+            if (!preferredBaseUrl.isNullOrBlank()) add(preferredBaseUrl.trimEnd('/'))
+            addAll(prefixMatchedBases.map { it.trimEnd('/') })
+            if (isTmdbId) {
+                add(ArabicSearchResolver.TMDB_ADDON_HOST)
+            } else if (isKitsuOrMal || type.equals("anime", ignoreCase = true)) {
+                add(com.streamer.android.data.model.KITSU_ANIME_BASE_URL)
+                add(CINEMETA_BASE_URL)
+            } else {
+                add(CINEMETA_BASE_URL)
+            }
+            enabledAddons.forEach { add(it.baseUrl.trimEnd('/')) }
+            if (isTmdbId) {
+                add(CINEMETA_BASE_URL)
+            }
+        }.filter { it.isNotBlank() }.distinct()
+
+        val effectiveMetaType = if (type.equals("anime", ignoreCase = true)) "series" else type
+        for (base in candidates) {
+            val result = stremioClient.fetchMeta(base, effectiveMetaType, cleanId)
+                .let { primary ->
+                    if (primary.isSuccess || effectiveMetaType == type) primary
+                    else stremioClient.fetchMeta(base, type, cleanId)
+                }
+            if (result.isSuccess) {
+                var detail = result.getOrThrow()
+
+                val bridgedImdb = detail.item.imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+                if (effectiveMetaType == "series" && !bridgedImdb.isNullOrBlank() && base != CINEMETA_BASE_URL) {
+                    val isKitsuSource = isKitsuOrMal || base.contains("kitsu", ignoreCase = true)
+                    if (isKitsuSource) {
+                        // Upgrade isolated Kitsu/MAL single-season entry (e.g. "Season 4") to its full
+                        // multi-season parent series on Cinemeta (Seasons 1..4) while merging any
+                        // extra Kitsu-only episodes and focusing the exact sequel season!
+                        val parentCinemeta = withTimeoutOrNull(4_500L) {
+                            stremioClient.fetchMeta(CINEMETA_BASE_URL, "series", bridgedImdb).getOrNull()
+                        }
+                        if (parentCinemeta != null) {
+                            mergeKitsuWithParentCinemeta(detail, parentCinemeta)?.let { upgraded ->
+                                detail = upgraded
+                            }
+                        }
+                    } else if (detail.episodes.isEmpty()) {
+                        val cinFallback = stremioClient.fetchMeta(CINEMETA_BASE_URL, "series", bridgedImdb).getOrNull()
+                        if (cinFallback != null && cinFallback.episodes.isNotEmpty()) {
+                            detail = detail.copy(episodes = cinFallback.episodes)
+                        }
+                    }
+                }
+
+                return Result.success(detail)
+            }
+        }
+        return Result.failure(IllegalStateException("Could not load details for $cleanId"))
     }
 
-    suspend fun resolveStreams(type: String, id: String): List<ResolvedStream> {
+    suspend fun resolveStreams(type: String, id: String, forceRefresh: Boolean = false): List<ResolvedStream> {
+        return resolveStreamsProgressive(
+            type = type,
+            id = id,
+            forceRefresh = forceRefresh,
+            onPartialUpdate = { _, _, _ -> }
+        )
+    }
+
+    /**
+     * Progressive multi-addon stream resolver:
+     * 1) Instant 0ms hit from 3-minute TTL cache (bypassed on explicit user refresh).
+     * 2) Queries all enabled stream addons concurrently and invokes [onPartialUpdate] IMMEDIATELY
+     *    as each addon finishes so fast addons (e.g. Torrentio ~300ms) appear without waiting for
+     *    slower addons.
+     * 3) Deduplicates identical `(infoHash, fileIdx, isDebridCached)` entries across addons while
+     *    merging their tracker lists and keeping the highest seeder count & richest metadata.
+     * 4) Applies soft cooldown budgeting (2.5s cap) to recently failing/timed-out addons.
+     */
+    suspend fun resolveStreamsProgressive(
+        type: String,
+        id: String,
+        forceRefresh: Boolean = false,
+        onPartialUpdate: (streams: List<ResolvedStream>, completedAddons: Int, totalAddons: Int) -> Unit
+    ): List<ResolvedStream> {
         val enabled = dao.getEnabledAddons()
         val prefs = preferencesFlow.first()
         val activeResolver = prefs.resolverStates.firstOrNull { it.apiKey.isNotBlank() }
@@ -614,26 +1304,166 @@ class StreamerRepository(
                 addon.baseUrl.contains("mediafusion", ignoreCase = true)
         }
 
-        val addonStreams = coroutineScope {
-            streamAddons.map { addon ->
-                async {
-                    val effectiveBaseUrl = injectDebridIntoAddonBaseUrl(addon.baseUrl, activeResolver)
-                    stremioClient.fetchStreams(
-                        baseUrl = effectiveBaseUrl,
-                        addonName = addon.name,
-                        type = type,
-                        id = id
-                    ).getOrElse { emptyList() }
-                }
-            }.awaitAll().flatten()
+        if (streamAddons.isEmpty()) {
+            onPartialUpdate(emptyList(), 0, 0)
+            return emptyList()
         }
 
-        // Prioritize Debrid cached / direct HTTP streams, then highest seeders & quality
-        return addonStreams.sortedWith(
-            compareByDescending<ResolvedStream> { it.isDebridCached }
-                .thenByDescending { it.seeders }
-                .thenByDescending { qualityRank(it.qualityBadge) }
+        val effectiveStreamType = if (type.equals("anime", ignoreCase = true)) "series" else type
+        val cacheKey = "${effectiveStreamType}|$id|${activeResolver?.provider?.name.orEmpty()}|${streamAddons.joinToString(",") { it.addonId }}"
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            streamResolveCache[cacheKey]?.let { (ts, cachedList) ->
+                if (now - ts <= STREAM_RESOLVE_CACHE_TTL_MS && cachedList.isNotEmpty()) {
+                    onPartialUpdate(cachedList, streamAddons.size, streamAddons.size)
+                    return cachedList
+                }
+            }
+        }
+
+        val totalAddons = streamAddons.size
+        val accLock = Any()
+        val accumulatedRaw = ArrayList<ResolvedStream>(64)
+        var completedCount = 0
+
+        coroutineScope {
+            streamAddons.map { addon ->
+                async(Dispatchers.IO) {
+                    val effectiveBaseUrl = injectDebridIntoAddonBaseUrl(addon.baseUrl, activeResolver)
+                    val cooldownUntil = addonCooldownUntilMs[addon.addonId] ?: 0L
+                    val isCooledDown = !forceRefresh && cooldownUntil > System.currentTimeMillis()
+                    val budgetMs = if (isCooledDown) 2_500L else 8_500L
+
+                    val fetchedResult = withTimeoutOrNull(budgetMs) {
+                        stremioClient.fetchStreams(
+                            baseUrl = effectiveBaseUrl,
+                            addonName = addon.name,
+                            type = effectiveStreamType,
+                            id = id
+                        )
+                    }
+
+                    val streamsFromAddon = when {
+                        fetchedResult == null || fetchedResult.isFailure -> {
+                            val fails = (addonFailureCounts[addon.addonId] ?: 0) + 1
+                            addonFailureCounts[addon.addonId] = fails
+                            if (fails >= 2) {
+                                addonCooldownUntilMs[addon.addonId] = System.currentTimeMillis() + ADDON_COOLDOWN_MS
+                            }
+                            emptyList()
+                        }
+                        else -> {
+                            addonFailureCounts.remove(addon.addonId)
+                            addonCooldownUntilMs.remove(addon.addonId)
+                            fetchedResult.getOrElse { emptyList() }
+                        }
+                    }
+
+                    val snapshot: Triple<List<ResolvedStream>, Int, Int> = synchronized(accLock) {
+                        if (streamsFromAddon.isNotEmpty()) {
+                            accumulatedRaw.addAll(streamsFromAddon)
+                        }
+                        completedCount += 1
+                        val merged = deduplicateAndMergeStreams(accumulatedRaw)
+                        Triple(merged, completedCount, totalAddons)
+                    }
+                    onPartialUpdate(snapshot.first, snapshot.second, snapshot.third)
+                }
+            }.awaitAll()
+        }
+
+        val finalMerged = synchronized(accLock) {
+            deduplicateAndMergeStreams(accumulatedRaw)
+        }
+        if (finalMerged.isNotEmpty()) {
+            streamResolveCache.putBounded(cacheKey, System.currentTimeMillis() to finalMerged, maxSize = 48)
+        }
+        return finalMerged
+    }
+
+    /**
+     * 0ms synchronous lookup of already-cached verified `.torrent` files in RAM/disk LRU store
+     * so StreamsScreen immediately paints `.torrent جاهز ⚡` badges and enables the quick filter.
+     */
+    fun preloadCachedTorrentRecords(streams: List<ResolvedStream>): Map<String, CachedTorrentRecord> {
+        if (streams.isEmpty()) return emptyMap()
+        val result = HashMap<String, CachedTorrentRecord>()
+        for (stream in streams) {
+            val hash = stream.resolvedInfoHash ?: continue
+            val record = TorrentFileCacheStore.getCachedSummary(hash) ?: continue
+            result[stream.id] = record
+        }
+        return result
+    }
+
+    /**
+     * Multi-tier `.torrent` file acquisition for a single stream card or batch prefetch:
+     * Tier 0 (0ms local cache) -> Tier 1 (parallel HTTPS `.torrent` mirrors with SHA-1 check) ->
+     * Tier 2 (optional zero-video-byte peer `ut_metadata` rescue via libtorrent4j).
+     * Also auto-populates Room pack file cache when a multi-file season pack `.torrent` is acquired!
+     */
+    suspend fun acquireTorrentFileForStream(
+        stream: ResolvedStream,
+        allowPeerRescue: Boolean = true,
+        mirrorTimeoutMs: Long = 2_400L,
+        onStageChange: (TorrentFetchStage) -> Unit = {}
+    ): TorrentFileAcquireResult? {
+        val hash = stream.resolvedInfoHash ?: return null
+        val displayName = stream.filename?.takeIf { it.isNotBlank() }
+            ?: stream.title.lineSequence().firstOrNull()?.take(80)
+            ?: "stream"
+
+        val acquired = TorrentMetadataFastFetcher.acquireAndCacheTorrentFile(
+            infoHash = hash,
+            extraSources = stream.sources,
+            mirrorTimeoutMs = mirrorTimeoutMs,
+            onStageChange = onStageChange,
+            peerMetadataRescue = if (allowPeerRescue) {
+                { cleanHash ->
+                    torrentEngine.fetchPeerMetadataAsTorrentBytes(
+                        infoHash = cleanHash,
+                        magnetUri = stream.magnetUrl,
+                        extraSources = stream.sources,
+                        displayName = displayName
+                    )
+                }
+            } else {
+                null
+            }
         )
+
+        // Bonus synergy: if this `.torrent` contains multiple video files (e.g. a season pack),
+        // cache its file table in Room immediately so Pack Inspector & auto-next-episode are 0ms!
+        if (acquired != null && acquired.record.videoFileCount >= 2) {
+            val packFiles = acquired.record.files.map { f ->
+                val (parsedSeason, parsedEpisode) = EpisodeFilenameParser.parseSeasonEpisode(f.fileName, f.path)
+                TorrentPackFile(
+                    infoHash = hash.lowercase(Locale.US),
+                    fileIdx = f.fileIdx,
+                    fileName = f.fileName,
+                    relativePath = f.path,
+                    sizeBytes = f.length,
+                    parsedSeason = parsedSeason,
+                    parsedEpisode = parsedEpisode,
+                    isVideoFile = EpisodeFilenameParser.isVideoFile(f.path, f.length)
+                )
+            }
+            repoScope.launch {
+                runCatching { cacheDiscoveredPackFiles(hash, packFiles) }
+            }
+        }
+
+        return acquired
+    }
+
+    /**
+     * Releases any idle `libtorrent4j` SessionManager spawned by Tier-2 peer `.torrent` metadata rescue
+     * so it never contends with embedded Webtor-Core over Android UDP/NAT tables.
+     */
+    fun releaseIdlePeerRescueSession() {
+        repoScope.launch {
+            runCatching { torrentEngine.shutdownIfIdle() }
+        }
     }
 
     /**
@@ -805,6 +1635,34 @@ class StreamerRepository(
         onStreamProbed = onStreamProbed
     )
 
+    fun getCachedEmbeddedSubtitles(stream: ResolvedStream): EmbeddedMediaTracks? =
+        isolatedSubtitleProber.getCachedResult(stream)
+
+    suspend fun preloadCachedEmbeddedSubtitles(streams: List<ResolvedStream>): Map<String, EmbeddedMediaTracks> =
+        isolatedSubtitleProber.preloadCachedResults(streams)
+
+    suspend fun inspectStreamEmbeddedSubtitles(
+        stream: ResolvedStream,
+        targetSeason: Int? = null,
+        targetEpisode: Int? = null,
+        forceRefresh: Boolean = false,
+        allowTier2Rescue: Boolean = true,
+        stopEarlyOnFullArabicSidecar: Boolean = false,
+        onStageUpdate: (stageAr: String, stageEn: String) -> Unit = { _, _ -> },
+        onProgress: (com.streamer.android.data.probe.subtitle.NativeTorrentSubtitleProber.LiveProbeProgress) -> Unit = {},
+        onRescueStageChange: (Boolean) -> Unit = {}
+    ): SubtitleProbeUiState = isolatedSubtitleProber.inspectStreamSubtitles(
+        stream = stream,
+        targetSeason = targetSeason,
+        targetEpisode = targetEpisode,
+        forceRefresh = forceRefresh,
+        allowTier2Rescue = allowTier2Rescue,
+        stopEarlyOnFullArabicSidecar = stopEarlyOnFullArabicSidecar,
+        onStageUpdate = onStageUpdate,
+        onProgress = onProgress,
+        onRescueStageChange = onRescueStageChange
+    )
+
     suspend fun prewarmTopHttpStreamsOnWifi(streams: List<ResolvedStream>) {
         if (streams.isEmpty()) return
         val profile = runCatching { getCurrentNetworkProfile() }.getOrNull()
@@ -960,23 +1818,455 @@ class StreamerRepository(
             fromSubSource + fromAddons
         }
 
-        // Always pin Arabic and preferred language subtitles at the very top (SubSource + OpenSubtitles + SubDL)
+        val (targetSeason, targetEpisode) = EpisodeFilenameParser.parseSeasonEpisodeFromId(id)
+
+        fun subtitleEpisodeMatchRank(track: SubtitleTrack): Int {
+            if (targetEpisode == null) return 1
+            val fromProvider = EpisodeFilenameParser.evaluateEpisodeMatch(
+                text = track.providerName,
+                targetSeason = targetSeason,
+                targetEpisode = targetEpisode
+            )
+            val fromUrl = EpisodeFilenameParser.evaluateEpisodeMatch(
+                text = track.url.substringBefore('?').substringAfterLast('/'),
+                targetSeason = targetSeason,
+                targetEpisode = targetEpisode
+            )
+            val best = when {
+                fromProvider == com.streamer.android.data.torrent.EpisodeMatchResult.EXACT_MATCH ||
+                    fromUrl == com.streamer.android.data.torrent.EpisodeMatchResult.EXACT_MATCH ->
+                    com.streamer.android.data.torrent.EpisodeMatchResult.EXACT_MATCH
+                fromProvider == com.streamer.android.data.torrent.EpisodeMatchResult.MISMATCH ||
+                    fromUrl == com.streamer.android.data.torrent.EpisodeMatchResult.MISMATCH ->
+                    com.streamer.android.data.torrent.EpisodeMatchResult.MISMATCH
+                fromProvider == com.streamer.android.data.torrent.EpisodeMatchResult.SEASON_PACK_CANDIDATE ||
+                    fromUrl == com.streamer.android.data.torrent.EpisodeMatchResult.SEASON_PACK_CANDIDATE ->
+                    com.streamer.android.data.torrent.EpisodeMatchResult.SEASON_PACK_CANDIDATE
+                else -> com.streamer.android.data.torrent.EpisodeMatchResult.UNKNOWN
+            }
+            return when (best) {
+                com.streamer.android.data.torrent.EpisodeMatchResult.EXACT_MATCH -> 3
+                com.streamer.android.data.torrent.EpisodeMatchResult.SEASON_PACK_CANDIDATE -> 2
+                com.streamer.android.data.torrent.EpisodeMatchResult.UNKNOWN -> 1
+                com.streamer.android.data.torrent.EpisodeMatchResult.MISMATCH -> -1
+            }
+        }
+
+        // Always pin Arabic and preferred language subtitles at the very top (SubSource + OpenSubtitles + SubDL),
+        // while strictly rejecting tracks tagged for a DIFFERENT episode!
         val sorted = tracks
             .distinctBy { it.url }
+            .filter { track -> targetEpisode == null || subtitleEpisodeMatchRank(track) >= 0 }
             .sortedWith(
                 compareByDescending<SubtitleTrack> { it.languageCode == preferredLang }
                     .thenByDescending { it.isArabic }
+                    .thenByDescending { subtitleEpisodeMatchRank(it) }
                     .thenByDescending { it.providerName.startsWith("SubSource", ignoreCase = true) }
                     .thenByDescending { it.languageCode == "eng" }
             )
         if (sorted.isNotEmpty()) {
-            subtitleCache[cacheKey] = System.currentTimeMillis() to sorted
+            subtitleCache.putBounded(cacheKey, System.currentTimeMillis() to sorted, 80)
         }
         return sorted
     }
 
     companion object {
         private const val SUBTITLE_CACHE_TTL_MS = 10 * 60 * 1000L
+        private const val EPISODE_DETAIL_CACHE_TTL_MS = 15 * 60 * 1000L
+        private const val TVMAZE_CACHE_TTL_MS = 30 * 60 * 1000L
+        private const val STREAM_RESOLVE_CACHE_TTL_MS = 3 * 60 * 1000L
+        private const val ADDON_COOLDOWN_MS = 90 * 1000L
+        internal const val ROLLING_24H_SECONDS = 24L * 3600L
+
+        /**
+         * Deduplicates identical streams returned by multiple Stremio addons (e.g. Torrentio + Comet +
+         * MediaFusion returning the same `infoHash` & `fileIdx`) while unioning their tracker `sources`,
+         * preserving the highest seeder count, richest metadata/filename, and verified pack status.
+         */
+        internal fun deduplicateAndMergeStreams(raw: List<ResolvedStream>): List<ResolvedStream> {
+            if (raw.size <= 1) return raw
+            val mergedByKey = LinkedHashMap<String, ResolvedStream>(raw.size)
+
+            for (candidate in raw) {
+                val hash = candidate.resolvedInfoHash
+                val key = if (!hash.isNullOrBlank()) {
+                    "bt:$hash|${candidate.fileIdx ?: -1}|${candidate.isDebridCached}"
+                } else {
+                    "url:${candidate.url?.trim().orEmpty().ifBlank { candidate.id }}"
+                }
+
+                val existing = mergedByKey[key]
+                if (existing == null) {
+                    mergedByKey[key] = candidate
+                } else {
+                    val mergedSources = (existing.sources + candidate.sources).distinct()
+                    val bestSeeders = maxOf(existing.seeders, candidate.seeders)
+                    val bestSize = maxOf(existing.sizeBytes, candidate.sizeBytes)
+                    val bestSizeLabel = if (bestSize == existing.sizeBytes && !existing.fileSizeLabel.isNullOrBlank()) {
+                        existing.fileSizeLabel
+                    } else {
+                        candidate.fileSizeLabel ?: existing.fileSizeLabel
+                    }
+                    val primary = when {
+                        candidate.seeders > existing.seeders -> candidate
+                        candidate.seeders == existing.seeders && candidate.title.length > existing.title.length -> candidate
+                        else -> existing
+                    }
+                    val secondary = if (primary === candidate) existing else candidate
+                    mergedByKey[key] = primary.copy(
+                        seeders = bestSeeders,
+                        sizeBytes = bestSize,
+                        fileSizeLabel = bestSizeLabel,
+                        filename = primary.filename?.takeIf { it.isNotBlank() } ?: secondary.filename,
+                        codecTag = primary.codecTag ?: secondary.codecTag,
+                        dynamicRangeTag = primary.dynamicRangeTag ?: secondary.dynamicRangeTag,
+                        audioTag = primary.audioTag ?: secondary.audioTag,
+                        sourceTag = primary.sourceTag ?: secondary.sourceTag,
+                        bingeGroup = primary.bingeGroup ?: secondary.bingeGroup,
+                        releaseGroup = primary.releaseGroup ?: secondary.releaseGroup,
+                        sources = mergedSources,
+                        proxyHeaders = if (primary.proxyHeaders.isNotEmpty()) primary.proxyHeaders else secondary.proxyHeaders,
+                        isSeasonPack = existing.isSeasonPack || candidate.isSeasonPack,
+                        isVerifiedSeasonPack = existing.isVerifiedSeasonPack || candidate.isVerifiedSeasonPack,
+                        packEpisodeCountHint = existing.packEpisodeCountHint ?: candidate.packEpisodeCountHint
+                    )
+                }
+            }
+
+            return mergedByKey.values.sortedWith(
+                compareByDescending<ResolvedStream> { it.isDebridCached }
+                    .thenByDescending { it.seeders }
+                    .thenByDescending { staticQualityRank(it.qualityBadge) }
+            )
+        }
+
+        private fun staticQualityRank(badge: String): Int = when (badge.uppercase(Locale.US)) {
+            "4K" -> 5
+            "1080P" -> 4
+            "720P" -> 3
+            "HD" -> 2
+            "480P" -> 1
+            else -> 0
+        }
+
+        internal fun hasExplicitReleaseTime(raw: String?): Boolean {
+            val clean = raw?.trim() ?: return false
+            return clean.length > 10 && (clean.contains('T') || clean.contains(' '))
+        }
+
+        /**
+         * Parses an episode release timestamp or ISO date string into an exact [java.time.Instant].
+         * - Full ISO-8601 timestamps (e.g. `"2026-12-04T14:00:00.000Z"`, `"2026-11-27T13:30:00+00:00"`)
+         *   preserve their exact UTC hour/minute so unreleased episodes later today are strictly rejected.
+         * - Date-only strings (`"YYYY-MM-DD"`) map to local start-of-day in [zone].
+         */
+        internal fun parseReleaseInstant(
+            raw: String?,
+            zone: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ): java.time.Instant? {
+            val clean = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
+            runCatching { return java.time.OffsetDateTime.parse(clean).toInstant() }
+            runCatching { return java.time.Instant.parse(clean) }
+            runCatching {
+                val datePart = clean.take(10)
+                if (datePart.length == 10 && datePart[4] == '-' && datePart[7] == '-') {
+                    return java.time.LocalDate.parse(datePart).atStartOfDay(zone).toInstant()
+                }
+            }
+            return null
+        }
+
+        /**
+         * Filters episodes down to ONLY regular episodes (`season >= 1 && episode >= 1`) that have
+         * a verified release timestamp strictly `<= nowInstant`. NEVER falls back to undated/future episodes.
+         */
+        internal fun filterStrictlyAiredEpisodes(
+            episodes: List<EpisodeItem>,
+            nowInstant: java.time.Instant,
+            zone: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ): List<Pair<EpisodeItem, java.time.Instant>> {
+            val regular = episodes.filter { it.season >= 1 && it.episode >= 1 }
+            val pool = if (regular.isNotEmpty()) regular else episodes
+            if (pool.isEmpty()) return emptyList()
+            return pool.mapNotNull { ep ->
+                val inst = parseReleaseInstant(ep.released, zone) ?: return@mapNotNull null
+                if (!inst.isAfter(nowInstant)) ep to inst else null
+            }.sortedWith(
+                compareBy<Pair<EpisodeItem, java.time.Instant>> { it.second }
+                    .thenBy { it.first.season }
+                    .thenBy { it.first.episode }
+            )
+        }
+
+        /**
+         * Strict filter for "Today's Anime Releases":
+         * - Japanese anime only (`countryOfOrigin == "JP"`), excluding Chinese donghua / Korean ONA
+         * - Only `TV` and `ONA` formats (excluding `OVA`, `TV_SHORT`, `MUSIC`, `SPECIAL`, `MOVIE`)
+         * - Zero adult / Hentai / Erotica entries
+         * - Active releasing (or just-finished finale) status
+         * - Minimum popularity threshold (`>= 500` for TV, `>= 3000` for ONA) to drop 1-min promos/skits
+         * - Must have a valid MyAnimeList ID (`malId > 0`) for reliable Kitsu/Stremio playback
+         */
+        internal fun isEligibleTodayAnime(
+            countryOfOrigin: String?,
+            format: String?,
+            isAdult: Boolean,
+            genres: List<String>,
+            status: String?,
+            popularity: Int,
+            malId: Int?
+        ): Boolean {
+            if (isAdult) return false
+            if (malId == null || malId <= 0) return false
+            if (!countryOfOrigin.equals("JP", ignoreCase = true)) return false
+            if (genres.any { it.equals("Hentai", ignoreCase = true) || it.equals("Erotica", ignoreCase = true) }) {
+                return false
+            }
+            val normalizedStatus = status?.uppercase(Locale.US)
+            if (normalizedStatus != null && normalizedStatus !in setOf("RELEASING", "FINISHED")) {
+                return false
+            }
+            return when (format?.uppercase(Locale.US)) {
+                "TV" -> popularity >= 500
+                "ONA" -> popularity >= 3000
+                else -> false
+            }
+        }
+
+        internal fun isEpisodeCompletedInHistory(
+            baseMediaId: String,
+            season: Int,
+            episode: Int,
+            history: List<WatchHistoryEntity>
+        ): Boolean {
+            val cleanBase = EpisodeFilenameParser.extractBaseMediaId(baseMediaId)
+            for (entry in history) {
+                val entryBase = EpisodeFilenameParser.extractBaseMediaId(entry.mediaId)
+                if (!entryBase.equals(cleanBase, ignoreCase = true)) continue
+                val (s, e) = entry.episodeId?.let { EpisodeFilenameParser.parseSeasonEpisodeFromId(it) }
+                    ?: EpisodeFilenameParser.parseSeasonEpisode(entry.subtitle.orEmpty())
+                if (s == null || e == null) continue
+                if (s > season || (s == season && e > episode)) {
+                    return true
+                }
+                if (s == season && e == episode) {
+                    val completed = entry.durationMs > 0L &&
+                        (entry.positionMs.toFloat() / entry.durationMs.toFloat()) >= 0.85f
+                    if (completed) return true
+                }
+            }
+            return false
+        }
+
+        private fun findHighestCompletedSeasonEpisode(
+            baseMediaId: String,
+            bridgedImdbId: String?,
+            history: List<WatchHistoryEntity>
+        ): Pair<Int, Int>? {
+            val targetIds = listOfNotNull(
+                EpisodeFilenameParser.extractBaseMediaId(baseMediaId).takeIf { it.isNotBlank() },
+                bridgedImdbId?.let { EpisodeFilenameParser.extractBaseMediaId(it) }?.takeIf { it.isNotBlank() }
+            )
+            var best: Pair<Int, Int>? = null
+            history.forEach { entry ->
+                val entryBase = EpisodeFilenameParser.extractBaseMediaId(entry.mediaId)
+                if (targetIds.none { it.equals(entryBase, ignoreCase = true) }) return@forEach
+                val (s, e) = entry.episodeId?.let { EpisodeFilenameParser.parseSeasonEpisodeFromId(it) }
+                    ?: EpisodeFilenameParser.parseSeasonEpisode(entry.subtitle.orEmpty())
+                if (s != null && e != null) {
+                    val isCompleted = entry.durationMs > 0L &&
+                        (entry.positionMs.toFloat() / entry.durationMs.toFloat()) >= 0.85f
+                    val effectivePair = if (isCompleted) {
+                        s to e
+                    } else {
+                        if (e > 1) s to (e - 1) else null
+                    }
+                    if (effectivePair != null) {
+                        val cur = best
+                        if (cur == null || effectivePair.first > cur.first ||
+                            (effectivePair.first == cur.first && effectivePair.second > cur.second)
+                        ) {
+                            best = effectivePair
+                        }
+                    }
+                }
+            }
+            return best
+        }
+
+        private fun isLikelyAnime(type: String, id: String, genres: List<String>): Boolean {
+            if (type.equals("anime", ignoreCase = true)) return true
+            if (id.startsWith("kitsu:", ignoreCase = true) || id.startsWith("mal:", ignoreCase = true)) return true
+            return genres.any { g ->
+                g.equals("Anime", ignoreCase = true) || g.equals("Animation", ignoreCase = true)
+            }
+        }
+
+        internal fun evaluateLibraryShowRelease(
+            fav: FavoriteEntity,
+            detail: MediaDetail,
+            episodes: List<EpisodeItem>,
+            history: List<WatchHistoryEntity>,
+            nowInstant: java.time.Instant,
+            zone: java.time.ZoneId
+        ): com.streamer.android.data.model.EpisodeReleaseCardItem? {
+            val airedWithInstant = filterStrictlyAiredEpisodes(episodes, nowInstant, zone)
+            if (airedWithInstant.isEmpty()) return null
+
+            val latestPair = airedWithInstant.maxWithOrNull(
+                compareBy<Pair<EpisodeItem, java.time.Instant>> { it.second }
+                    .thenBy { it.first.season }
+                    .thenBy { it.first.episode }
+            ) ?: return null
+
+            val latestEp = latestPair.first
+            val latestInstant = latestPair.second
+            val today = nowInstant.atZone(zone).toLocalDate()
+            val latestLocalDate = latestInstant.atZone(zone).toLocalDate()
+            val daysAgo = java.time.temporal.ChronoUnit.DAYS.between(latestLocalDate, today)
+
+            // STRICT: Reject future dates (negative days) AND old finished shows (> 14 days old)!
+            if (daysAgo !in 0L..14L) return null
+
+            val baseFavId = EpisodeFilenameParser.extractBaseMediaId(fav.id)
+            val bridgedImdb = detail.item.imdbId?.takeIf { it.isNotBlank() }
+
+            // If the user already completed watching the latest aired episode, hide this show!
+            val latestCompleted = isEpisodeCompletedInHistory(baseFavId, latestEp.season, latestEp.episode, history) ||
+                (bridgedImdb != null && isEpisodeCompletedInHistory(bridgedImdb, latestEp.season, latestEp.episode, history))
+            if (latestCompleted) return null
+
+            val highestCompleted = findHighestCompletedSeasonEpisode(baseFavId, bridgedImdb, history)
+            val unreadCount = if (highestCompleted != null) {
+                airedWithInstant.count { (ep, _) ->
+                    ep.season > highestCompleted.first ||
+                        (ep.season == highestCompleted.first && ep.episode > highestCompleted.second)
+                }.coerceAtLeast(1)
+            } else {
+                airedWithInstant.count { (_, inst) ->
+                    val d = java.time.temporal.ChronoUnit.DAYS.between(inst.atZone(zone).toLocalDate(), today)
+                    d in 0L..14L
+                }.coerceAtLeast(1)
+            }
+
+            val isAnime = isLikelyAnime(fav.type, fav.id, detail.item.genres)
+            val airTimeLabel = if (daysAgo == 0L && hasExplicitReleaseTime(latestEp.released)) {
+                val timeFormatter = java.time.format.DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+                latestInstant.atZone(zone).toLocalTime().format(timeFormatter)
+            } else {
+                null
+            }
+
+            val normalizedCardType = if (fav.type.equals("anime", ignoreCase = true)) {
+                "series"
+            } else {
+                fav.type.ifBlank { detail.item.type }.ifBlank { "series" }
+            }
+
+            return com.streamer.android.data.model.EpisodeReleaseCardItem(
+                mediaId = fav.id,
+                type = normalizedCardType,
+                title = fav.title.ifBlank { detail.item.title },
+                posterUrl = fav.posterUrl ?: detail.item.posterUrl,
+                backdropUrl = latestEp.thumbnailUrl ?: fav.backgroundUrl ?: detail.item.backgroundUrl,
+                rating = fav.rating ?: detail.item.rating,
+                year = fav.year ?: detail.item.year,
+                season = latestEp.season,
+                episode = latestEp.episode,
+                episodeTitle = latestEp.title,
+                releasedDate = latestLocalDate.toString(),
+                daysSinceRelease = daysAgo,
+                isNewRelease = true,
+                isUnwatched = true,
+                isAnime = isAnime,
+                isFromLibrary = true,
+                unreadEpisodesCount = unreadCount,
+                airTimeLabel = airTimeLabel,
+                airingAtEpochSec = latestInstant.epochSecond,
+                isAlreadyAired = true,
+                sourceAddonUrl = detail.item.sourceAddonUrl
+            )
+        }
+
+        /**
+         * Merges an isolated Kitsu/MAL sequel season (e.g. Season 3/4 stored as `season = 1` on Kitsu)
+         * with its parent multi-season Cinemeta series (`imdb_id = tt...`) so the user sees ALL seasons
+         * (1..N) in one unified detail page, opens directly on the target sequel season, and never loses
+         * newly aired episodes that Kitsu already lists before Cinemeta catches up.
+         */
+        internal fun mergeKitsuWithParentCinemeta(
+            kitsuDetail: MediaDetail,
+            parentDetail: MediaDetail
+        ): MediaDetail? {
+            if (parentDetail.episodes.isEmpty()) return null
+
+            val parentSeasons = parentDetail.episodes
+                .map { it.season }
+                .filter { it > 0 }
+                .distinct()
+                .sorted()
+
+            val targetSeason = kitsuDetail.initialSelectedSeason
+                ?: kitsuDetail.episodes.mapNotNull { it.bridgedImdbSeason }.firstOrNull()
+                ?: parentSeasons.lastOrNull()
+                ?: 1
+
+            // If parent Cinemeta only has 1 season with FEWER episodes than Kitsu's Season 1,
+            // keep Kitsu so we don't drop episodes on brand-new 24-ep single-season anime.
+            val parentRegularCount = parentDetail.episodes.count { it.season > 0 }
+            if (parentSeasons.size <= 1 && targetSeason <= 1 && parentRegularCount < kitsuDetail.episodes.size) {
+                return null
+            }
+
+            val existingKeys = parentDetail.episodes
+                .map { it.season to it.episode }
+                .toHashSet()
+
+            val extraKitsuEpisodes = kitsuDetail.episodes.mapNotNull { kEp ->
+                val mappedSeason = kEp.bridgedImdbSeason ?: targetSeason
+                val mappedEpisode = kEp.bridgedImdbEpisode ?: kEp.episode
+                if (mappedSeason <= 0 || mappedEpisode <= 0) return@mapNotNull null
+                if ((mappedSeason to mappedEpisode) in existingKeys) return@mapNotNull null
+                existingKeys.add(mappedSeason to mappedEpisode)
+                kEp.copy(
+                    season = mappedSeason,
+                    episode = mappedEpisode
+                )
+            }
+
+            val mergedEpisodes = (parentDetail.episodes + extraKitsuEpisodes)
+                .sortedWith(compareBy<EpisodeItem> { it.season }.thenBy { it.episode })
+                .distinctBy { it.season to it.episode }
+
+            val canonicalParentId = parentDetail.item.imdbId?.takeIf { it.startsWith("tt", ignoreCase = true) }
+                ?: parentDetail.item.id
+
+            val mergedItem = parentDetail.item.copy(
+                id = canonicalParentId,
+                type = "series",
+                posterUrl = parentDetail.item.posterUrl ?: kitsuDetail.item.posterUrl,
+                backgroundUrl = parentDetail.item.backgroundUrl ?: kitsuDetail.item.backgroundUrl,
+                rating = parentDetail.item.rating ?: kitsuDetail.item.rating,
+                description = parentDetail.item.description?.takeIf { it.isNotBlank() } ?: kitsuDetail.item.description,
+                genres = parentDetail.item.genres.ifEmpty { kitsuDetail.item.genres },
+                sourceAddonUrl = CINEMETA_BASE_URL,
+                imdbId = canonicalParentId.takeIf { it.startsWith("tt", ignoreCase = true) } ?: parentDetail.item.imdbId
+            )
+
+            val resolvedInitialSeason = targetSeason.takeIf { s ->
+                mergedEpisodes.any { it.season == s }
+            } ?: mergedEpisodes.lastOrNull { it.season > 0 }?.season
+
+            return parentDetail.copy(
+                item = mergedItem,
+                runtime = parentDetail.runtime ?: kitsuDetail.runtime,
+                cast = parentDetail.cast.ifEmpty { kitsuDetail.cast },
+                directors = parentDetail.directors.ifEmpty { kitsuDetail.directors },
+                episodes = mergedEpisodes,
+                trailerYoutubeId = parentDetail.trailerYoutubeId ?: kitsuDetail.trailerYoutubeId,
+                initialSelectedSeason = resolvedInitialSeason
+            )
+        }
     }
 
     suspend fun toggleFavorite(item: MediaItem) {
@@ -1071,6 +2361,7 @@ class StreamerRepository(
     suspend fun setSubtitleBgOpacity(opacity: Float) = preferencesManager.setSubtitleBgOpacity(opacity)
     suspend fun setSubtitleBold(bold: Boolean) = preferencesManager.setSubtitleBold(bold)
     suspend fun setSubtitleFontId(fontId: Int) = preferencesManager.setSubtitleFontId(fontId)
+    suspend fun setDownloadSubtitleMaxCount(count: Int) = preferencesManager.setDownloadSubtitleMaxCount(count)
     suspend fun setSubtitleOutlineWidth(width: Float) = preferencesManager.setSubtitleOutlineWidth(width)
     suspend fun setSubtitleOutlineColorIndex(index: Int) = preferencesManager.setSubtitleOutlineColorIndex(index)
     suspend fun setSubtitleShadowBlur(blur: Float) = preferencesManager.setSubtitleShadowBlur(blur)
@@ -1101,15 +2392,16 @@ class StreamerRepository(
         get() = torrentRouter.torrServerStatus
 
     suspend fun setTorrentEngineMode(mode: String) {
-        preferencesManager.setTorrentEngineMode(mode)
         val parsed = com.streamer.android.data.torrent.TorrentEngineMode.fromKey(mode)
-        if (parsed != com.streamer.android.data.torrent.TorrentEngineMode.BUILTIN_ONLY) {
-            val prefs = preferencesFlow.first()
-            torrentRouter.refreshTorrServerAvailability(
-                customUrl = if (parsed == com.streamer.android.data.torrent.TorrentEngineMode.EXTERNAL_TORRSERVE) prefs.torrServeUrl else null,
-                applyAutoTune = prefs.torrServeAutoTune
-            )
+        preferencesManager.setTorrentEngineMode(parsed.key)
+        if (parsed == com.streamer.android.data.torrent.TorrentEngineMode.EMBEDDED_TORRSERVE) {
+            isolatedSubtitleProber.shutdownIdleNativeSession()
         }
+        val prefs = preferencesFlow.first()
+        torrentRouter.onEngineModeChanged(
+            mode = parsed,
+            applyAutoTune = prefs.torrServeAutoTune
+        )
     }
 
     suspend fun setTorrServeUrl(url: String) {
@@ -1672,9 +2964,11 @@ class StreamerRepository(
         season: Int?,
         episode: Int?,
         episodeTitle: String,
-        stream: ResolvedStream
+        stream: ResolvedStream,
+        storageTarget: String = com.streamer.android.data.nas.DownloadStorageTarget.PHONE
     ): DownloadItemEntity {
         val id = UUID.randomUUID().toString()
+        val isRouterHdd = storageTarget == com.streamer.android.data.nas.DownloadStorageTarget.ROUTER_HDD
         val relFolder = downloadStorageManager.buildRelativeFolder(mediaType, mediaTitle, season)
         val fileName = downloadStorageManager.buildVideoFileName(
             mediaTitle = mediaTitle,
@@ -1691,15 +2985,32 @@ class StreamerRepository(
             stream.addonName.takeIf { it.isNotBlank() }
         ).joinToString(" • ")
 
+        val baseMediaId = EpisodeFilenameParser.extractBaseMediaId(mediaId)
+        val (parsedFromEpIdS, parsedFromEpIdE) = EpisodeFilenameParser.parseSeasonEpisodeFromId(episodeId)
+        val (parsedFromNameS, parsedFromNameE) = stream.filename?.let {
+            EpisodeFilenameParser.parseSeasonEpisode(it)
+        } ?: (null to null)
+        val resolvedSeason = season ?: parsedFromEpIdS ?: parsedFromNameS
+        val resolvedEpisode = episode ?: parsedFromEpIdE ?: parsedFromNameE
+        val canonicalEpisodeId = if (resolvedEpisode != null) {
+            EpisodeFilenameParser.buildCanonicalEpisodeId(baseMediaId, mediaType, resolvedSeason, resolvedEpisode)
+        } else {
+            episodeId.ifBlank { baseMediaId }
+        }
+
+        val routerProto = if (isRouterHdd) {
+            preferencesManager.preferencesFlow.first().routerProtocol
+        } else null
+
         val entity = DownloadItemEntity(
             id = id,
             mediaType = mediaType,
-            mediaId = mediaId,
+            mediaId = baseMediaId,
             mediaTitle = mediaTitle,
             posterUrl = posterUrl,
-            episodeId = episodeId,
-            season = season,
-            episode = episode,
+            episodeId = canonicalEpisodeId,
+            season = resolvedSeason,
+            episode = resolvedEpisode,
             episodeTitle = episodeTitle,
             sourceLabel = label.ifBlank { stream.addonName },
             addonName = stream.addonName,
@@ -1714,10 +3025,16 @@ class StreamerRepository(
             status = DownloadStatus.QUEUED,
             totalBytes = stream.sizeBytes.coerceAtLeast(0L),
             fileName = fileName,
-            relativeFolder = relFolder
+            relativeFolder = relFolder,
+            storageTarget = storageTarget,
+            remoteProtocol = routerProto
         )
-        ensureStorageReadyOrPrompt(pendingCount = 1) {
+        if (isRouterHdd) {
             downloadEngine.enqueueDownload(entity)
+        } else {
+            ensureStorageReadyOrPrompt(pendingCount = 1) {
+                downloadEngine.enqueueDownload(entity)
+            }
         }
         return entity
     }
@@ -1735,18 +3052,31 @@ class StreamerRepository(
         codecTag: String?,
         releaseGroup: String?,
         files: List<TorrentPackFile>,
-        fallbackSeason: Int?
+        fallbackSeason: Int?,
+        storageTarget: String = com.streamer.android.data.nas.DownloadStorageTarget.PHONE
     ): List<DownloadItemEntity> {
         val cleanHash = infoHash.trim().lowercase(Locale.US)
+        val baseMediaId = EpisodeFilenameParser.extractBaseMediaId(mediaId)
+        val isRouterHdd = storageTarget == com.streamer.android.data.nas.DownloadStorageTarget.ROUTER_HDD
+        val routerProto = if (isRouterHdd) {
+            preferencesManager.preferencesFlow.first().routerProtocol
+        } else null
+
         val entities = files.map { packFile ->
             val id = UUID.randomUUID().toString()
-            val season = packFile.parsedSeason ?: fallbackSeason
-            val episode = packFile.parsedEpisode
-            val epId = if (mediaType == "series" && season != null && episode != null) {
-                "$mediaId:$season:$episode"
+            val (reParsedSeason, reParsedEpisode) = if (packFile.parsedEpisode == null || packFile.parsedSeason == null) {
+                EpisodeFilenameParser.parseSeasonEpisode(packFile.fileName, packFile.relativePath)
             } else {
-                mediaId
+                packFile.parsedSeason to packFile.parsedEpisode
             }
+            val season = packFile.parsedSeason ?: reParsedSeason ?: fallbackSeason
+            val episode = packFile.parsedEpisode ?: reParsedEpisode
+            val epId = EpisodeFilenameParser.buildCanonicalEpisodeId(
+                mediaId = baseMediaId,
+                mediaType = mediaType,
+                season = season,
+                episode = episode
+            )
             val relFolder = downloadStorageManager.buildRelativeFolder(mediaType, mediaTitle, season)
             val fileName = downloadStorageManager.buildVideoFileName(
                 mediaTitle = mediaTitle,
@@ -1766,7 +3096,7 @@ class StreamerRepository(
             DownloadItemEntity(
                 id = id,
                 mediaType = mediaType,
-                mediaId = mediaId,
+                mediaId = baseMediaId,
                 mediaTitle = mediaTitle,
                 posterUrl = posterUrl,
                 episodeId = epId,
@@ -1786,17 +3116,30 @@ class StreamerRepository(
                 status = DownloadStatus.QUEUED,
                 totalBytes = packFile.sizeBytes.coerceAtLeast(0L),
                 fileName = fileName,
-                relativeFolder = relFolder
+                relativeFolder = relFolder,
+                storageTarget = storageTarget,
+                remoteProtocol = routerProto
             )
         }
-        ensureStorageReadyOrPrompt(pendingCount = entities.size) {
+        if (isRouterHdd) {
             downloadEngine.enqueueBatch(entities)
+        } else {
+            ensureStorageReadyOrPrompt(pendingCount = entities.size) {
+                downloadEngine.enqueueBatch(entities)
+            }
         }
         return entities
     }
 
-    suspend fun enqueueSessionDownload(session: PlaybackSession): DownloadItemEntity {
+    suspend fun enqueueSessionDownload(
+        session: PlaybackSession,
+        storageTarget: String = com.streamer.android.data.nas.DownloadStorageTarget.PHONE
+    ): DownloadItemEntity {
         val id = UUID.randomUUID().toString()
+        val isRouterHdd = storageTarget == com.streamer.android.data.nas.DownloadStorageTarget.ROUTER_HDD
+        val routerProto = if (isRouterHdd) {
+            preferencesManager.preferencesFlow.first().routerProtocol
+        } else null
         val relFolder = downloadStorageManager.buildRelativeFolder(session.mediaType, session.title, session.season)
         val fileName = downloadStorageManager.buildVideoFileName(
             mediaTitle = session.title,
@@ -1835,10 +3178,16 @@ class StreamerRepository(
             sourcesJoined = session.sources.joinToString("\n"),
             status = DownloadStatus.QUEUED,
             fileName = fileName,
-            relativeFolder = relFolder
+            relativeFolder = relFolder,
+            storageTarget = storageTarget,
+            remoteProtocol = routerProto
         )
-        ensureStorageReadyOrPrompt(pendingCount = 1) {
+        if (isRouterHdd) {
             downloadEngine.enqueueDownload(entity)
+        } else {
+            ensureStorageReadyOrPrompt(pendingCount = 1) {
+                downloadEngine.enqueueDownload(entity)
+            }
         }
         return entity
     }
@@ -1846,8 +3195,13 @@ class StreamerRepository(
     suspend fun pauseDownload(id: String) = downloadEngine.pauseDownload(id)
     suspend fun resumeDownload(id: String) = downloadEngine.resumeDownload(id)
     suspend fun retryDownload(id: String) {
-        ensureStorageReadyOrPrompt(pendingCount = 1) {
+        val isRouter = dao.getDownloadById(id)?.isRouterHdd == true
+        if (isRouter) {
             downloadEngine.retryDownload(id)
+        } else {
+            ensureStorageReadyOrPrompt(pendingCount = 1) {
+                downloadEngine.retryDownload(id)
+            }
         }
     }
     suspend fun pauseAllDownloads() = downloadEngine.pauseAll()
@@ -2121,6 +3475,27 @@ class StreamerRepository(
      * so the Player dock can display exact episode numbers like "السابقة E21" and "التالية E23".
      */
     fun observeAdjacentOfflineEpisodeCodes(current: PlaybackSession): Flow<Pair<String?, String?>> {
+        if (current.isRouterNasStream && current.routerSiblingPlaylist.size > 1 && current.routerPlaylistIndex >= 0) {
+            val prev = current.routerSiblingPlaylist.getOrNull(current.routerPlaylistIndex - 1)?.let { entry ->
+                com.streamer.android.data.nas.RouterFileItem(
+                    name = entry.name,
+                    fullPath = entry.fullPath,
+                    isDirectory = false,
+                    sizeBytes = entry.sizeBytes,
+                    shareName = entry.shareName
+                ).episodeCodeBadge ?: "#${current.routerPlaylistIndex}"
+            }
+            val next = current.routerSiblingPlaylist.getOrNull(current.routerPlaylistIndex + 1)?.let { entry ->
+                com.streamer.android.data.nas.RouterFileItem(
+                    name = entry.name,
+                    fullPath = entry.fullPath,
+                    isDirectory = false,
+                    sizeBytes = entry.sizeBytes,
+                    shareName = entry.shareName
+                ).episodeCodeBadge ?: "#${current.routerPlaylistIndex + 2}"
+            }
+            return kotlinx.coroutines.flow.flowOf(prev to next)
+        }
         if (!current.isLocalOffline || current.mediaType != "series" || current.mediaId.isBlank()) {
             return kotlinx.coroutines.flow.flowOf(null to null)
         }
@@ -2152,6 +3527,214 @@ class StreamerRepository(
 
             formatShort(prev) to formatShort(next)
         }
+    }
+
+    suspend fun getRouterStorageConfig(): com.streamer.android.data.nas.RouterStorageConfig {
+        val prefs = preferencesManager.preferencesFlow.first()
+        val protocol = com.streamer.android.data.nas.RouterProtocol.fromKey(prefs.routerProtocol)
+        return com.streamer.android.data.nas.RouterStorageConfig(
+            enabled = prefs.routerStorageEnabled,
+            protocol = protocol,
+            host = prefs.routerHost,
+            port = prefs.routerPort.takeIf { it in 1..65535 } ?: protocol.defaultPort,
+            shareName = prefs.routerShareName,
+            username = prefs.routerUsername,
+            password = routerCredentialStore.loadPassword(),
+            basePath = prefs.routerBasePath,
+            bufferSizeMb = prefs.routerBufferSizeMb,
+            turboPrefetch = prefs.routerTurboPrefetch,
+            downloadEnabled = prefs.routerDownloadEnabled,
+            downloadFolderPath = prefs.routerDownloadFolderPath,
+            downloadWriteVerified = prefs.routerDownloadWriteVerified
+        )
+    }
+
+    suspend fun saveRouterStorageConfig(config: com.streamer.android.data.nas.RouterStorageConfig) {
+        routerCredentialStore.savePassword(config.password)
+        preferencesManager.saveRouterStorageConfig(
+            enabled = config.enabled,
+            protocol = config.protocol.key,
+            host = config.sanitizedHost,
+            port = config.effectivePort,
+            shareName = config.sanitizedShareName,
+            username = config.username.trim(),
+            basePath = config.sanitizedBasePath,
+            bufferSizeMb = config.bufferSizeMb,
+            turboPrefetch = config.turboPrefetch
+        )
+    }
+
+    suspend fun saveRouterDownloadSettings(
+        enabled: Boolean,
+        folderPath: String,
+        writeVerified: Boolean
+    ) {
+        preferencesManager.saveRouterDownloadSettings(
+            enabled = enabled,
+            folderPath = com.streamer.android.data.nas.RouterPathUtils.normalizeRelativePath(folderPath),
+            writeVerified = writeVerified
+        )
+    }
+
+    suspend fun testRouterWriteCapability(
+        config: com.streamer.android.data.nas.RouterStorageConfig,
+        targetFolderPath: String
+    ): com.streamer.android.data.nas.RouterWriteTestResult =
+        routerStorageClient.testWriteCapability(config, targetFolderPath)
+
+    /**
+     * Opens a completed Router HDD download directly over LAN via [RouterMediaStreamServer],
+     * automatically attaching sibling `.srt` subtitles and sibling season episodes on the HDD.
+     */
+    suspend fun prepareRouterDownloadPlaybackSession(item: DownloadItemEntity): Result<PlaybackSession> {
+        val remotePath = item.remoteRelativePath?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalStateException("مسار الملف على قرص الراوتر غير متوفر."))
+        val config = getRouterStorageConfig()
+        if (!config.isConfigured) {
+            return Result.failure(IllegalStateException("إعدادات قرص الراوتر غير مضبوطة."))
+        }
+        val parentDir = com.streamer.android.data.nas.RouterPathUtils.parentPath(remotePath)
+        val folderItems = runCatching {
+            routerStorageClient.listDirectory(config, parentDir).getOrDefault(emptyList())
+        }.getOrDefault(emptyList())
+        val videoItem = folderItems.firstOrNull {
+            !it.isDirectory && it.fullPath.equals(remotePath, ignoreCase = true)
+        } ?: com.streamer.android.data.nas.RouterFileItem(
+            name = item.fileName.ifBlank { remotePath.substringAfterLast('/') },
+            fullPath = remotePath,
+            isDirectory = false,
+            sizeBytes = item.totalBytes.coerceAtLeast(item.downloadedBytes),
+            shareName = item.remoteShareName.orEmpty().ifBlank { config.sanitizedShareName }
+        )
+        return startRouterVideoPlayback(
+            config = config,
+            videoItem = videoItem,
+            folderItems = folderItems.ifEmpty { listOf(videoItem) }
+        )
+    }
+
+    suspend fun startRouterVideoPlayback(
+        config: com.streamer.android.data.nas.RouterStorageConfig,
+        videoItem: com.streamer.android.data.nas.RouterFileItem,
+        folderItems: List<com.streamer.android.data.nas.RouterFileItem>
+    ): Result<PlaybackSession> {
+        val sidecars = com.streamer.android.data.nas.RouterPathUtils.findMatchingSubtitles(videoItem, folderItems)
+        val registered = routerStreamServer.startMediaStream(
+            config = config,
+            videoItem = videoItem,
+            sidecarSubtitleItems = sidecars
+        ).getOrElse { return Result.failure(it) }
+
+        val siblingVideos = folderItems.filter { it.isVideo }
+        val playlist = siblingVideos.map { v ->
+            com.streamer.android.data.nas.RouterPlaylistEntry(
+                name = v.name,
+                fullPath = v.fullPath,
+                shareName = v.shareName,
+                sizeBytes = v.sizeBytes,
+                siblingSubtitles = com.streamer.android.data.nas.RouterPathUtils.findMatchingSubtitles(v, folderItems)
+            )
+        }
+        val playlistIdx = playlist.indexOfFirst { it.fullPath == videoItem.fullPath }
+        val syntheticMediaId = videoItem.stableMediaId(config.protocol, config.sanitizedHost)
+        val priorHistory = runCatching { dao.getLatestProgressForMedia(syntheticMediaId) }.getOrNull()
+        val resumeMs = if (priorHistory != null && priorHistory.durationMs > 0L) {
+            val ratio = priorHistory.positionMs.toFloat() / priorHistory.durationMs.toFloat()
+            if (ratio in 0.01f..0.93f) priorHistory.positionMs else 0L
+        } else 0L
+
+        val cleanTitle = videoItem.baseNameWithoutExtension
+            .replace('.', ' ')
+            .replace('_', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { videoItem.name }
+
+        val subtitleParts = buildList {
+            add("ASUS HDD • ${config.protocol.displayName}")
+            videoItem.qualityBadge?.let { add(it) }
+            videoItem.dynamicRangeBadge?.let { add(it) }
+            videoItem.codecBadge?.let { add(it) }
+        }
+
+        val session = PlaybackSession(
+            streamUrl = registered.streamUrl,
+            title = cleanTitle,
+            mediaId = syntheticMediaId,
+            mediaType = if (playlist.size > 1) "series" else "movie",
+            episodeId = videoItem.fullPath,
+            subtitleLabel = subtitleParts.joinToString(" • "),
+            startPositionMs = resumeMs,
+            addonName = "ASUS HDD (${config.protocol.key})",
+            qualityBadge = videoItem.qualityBadge.orEmpty(),
+            codecTag = videoItem.codecBadge,
+            dynamicRangeTag = videoItem.dynamicRangeBadge,
+            isLocalOffline = false,
+            isRouterNasStream = true,
+            routerSidecarSubtitles = registered.sidecarSubtitles,
+            routerSiblingPlaylist = playlist,
+            routerPlaylistIndex = playlistIdx
+        )
+        startPlaybackSession(session)
+        return Result.success(session)
+    }
+
+    suspend fun resolveAdjacentRouterEpisodeSession(
+        current: PlaybackSession,
+        delta: Int
+    ): Result<PlaybackSession> {
+        if (!current.isRouterNasStream || current.routerSiblingPlaylist.isEmpty() || current.routerPlaylistIndex < 0) {
+            return Result.failure(IllegalStateException("لا توجد ملفات أخرى في هذا المجلد"))
+        }
+        val targetIdx = current.routerPlaylistIndex + delta
+        val targetEntry = current.routerSiblingPlaylist.getOrNull(targetIdx)
+            ?: return Result.failure(
+                IllegalStateException(if (delta > 0) "وصلت إلى آخر فيديو في المجلد" else "هذا هو أول فيديو في المجلد")
+            )
+        val config = getRouterStorageConfig()
+        val videoItem = com.streamer.android.data.nas.RouterFileItem(
+            name = targetEntry.name,
+            fullPath = targetEntry.fullPath,
+            isDirectory = false,
+            sizeBytes = targetEntry.sizeBytes,
+            shareName = targetEntry.shareName
+        )
+        val registered = routerStreamServer.startMediaStream(
+            config = config,
+            videoItem = videoItem,
+            sidecarSubtitleItems = targetEntry.siblingSubtitles
+        ).getOrElse { return Result.failure(it) }
+
+        val syntheticMediaId = videoItem.stableMediaId(config.protocol, config.sanitizedHost)
+        val cleanTitle = videoItem.baseNameWithoutExtension
+            .replace('.', ' ')
+            .replace('_', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .ifBlank { videoItem.name }
+
+        val subtitleParts = buildList {
+            add("ASUS HDD • ${config.protocol.displayName}")
+            videoItem.qualityBadge?.let { add(it) }
+            videoItem.dynamicRangeBadge?.let { add(it) }
+            videoItem.codecBadge?.let { add(it) }
+        }
+
+        return Result.success(
+            current.copy(
+                streamUrl = registered.streamUrl,
+                title = cleanTitle,
+                mediaId = syntheticMediaId,
+                episodeId = videoItem.fullPath,
+                subtitleLabel = subtitleParts.joinToString(" • "),
+                startPositionMs = 0L,
+                qualityBadge = videoItem.qualityBadge.orEmpty(),
+                codecTag = videoItem.codecBadge,
+                dynamicRangeTag = videoItem.dynamicRangeBadge,
+                routerSidecarSubtitles = registered.sidecarSubtitles,
+                routerPlaylistIndex = targetIdx
+            )
+        )
     }
 
     private fun TorrentPackFileEntity.toDomain(): TorrentPackFile = TorrentPackFile(

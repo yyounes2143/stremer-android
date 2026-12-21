@@ -110,6 +110,12 @@ interface StreamerDao {
     @Query("SELECT * FROM download_items ORDER BY createdAt DESC")
     fun observeAllDownloads(): Flow<List<DownloadItemEntity>>
 
+    @Query("SELECT * FROM download_items WHERE storageTarget != 'ROUTER_HDD' ORDER BY createdAt DESC")
+    fun observePhoneDownloads(): Flow<List<DownloadItemEntity>>
+
+    @Query("SELECT * FROM download_items WHERE storageTarget = 'ROUTER_HDD' ORDER BY createdAt DESC")
+    fun observeRouterDownloads(): Flow<List<DownloadItemEntity>>
+
     @Query("SELECT * FROM download_items WHERE status = 'COMPLETED' ORDER BY updatedAt DESC")
     fun observeCompletedDownloads(): Flow<List<DownloadItemEntity>>
 
@@ -177,6 +183,52 @@ interface StreamerDao {
         id: String,
         stagingPath: String?,
         fileName: String,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        "UPDATE download_items SET fileName = :fileName, relativeFolder = :relativeFolder, " +
+            "remoteRelativePath = :remoteRelativePath, remoteShareName = :remoteShareName, " +
+            "remoteProtocol = :remoteProtocol, updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun updateDownloadRemoteTargetInfo(
+        id: String,
+        fileName: String,
+        relativeFolder: String,
+        remoteRelativePath: String,
+        remoteShareName: String?,
+        remoteProtocol: String,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        "UPDATE download_items SET remoteRangesJson = :remoteRangesJson, downloadedBytes = :downloadedBytes, " +
+            "totalBytes = :totalBytes, updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun updateDownloadRemoteRanges(
+        id: String,
+        remoteRangesJson: String?,
+        downloadedBytes: Long,
+        totalBytes: Long,
+        updatedAt: Long = System.currentTimeMillis()
+    )
+
+    @Query(
+        "UPDATE download_items SET status = 'COMPLETED', downloadedBytes = :totalBytes, totalBytes = :totalBytes, " +
+            "speedBps = 0, fileName = :fileName, relativeFolder = :relativeFolder, savedUri = :savedUri, " +
+            "remoteRelativePath = :remoteRelativePath, remoteShareName = :remoteShareName, " +
+            "remoteProtocol = :remoteProtocol, remoteRangesJson = NULL, stagingPath = NULL, " +
+            "errorMessage = NULL, updatedAt = :updatedAt WHERE id = :id"
+    )
+    suspend fun markRouterDownloadCompleted(
+        id: String,
+        totalBytes: Long,
+        fileName: String,
+        relativeFolder: String,
+        savedUri: String,
+        remoteRelativePath: String,
+        remoteShareName: String?,
+        remoteProtocol: String,
         updatedAt: Long = System.currentTimeMillis()
     )
 

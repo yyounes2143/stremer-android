@@ -9,11 +9,14 @@ import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.Locale
 
 enum class StorageAccessStatus {
@@ -56,42 +59,44 @@ class DownloadStorageManager(
      *   it (on first launch / after update) and that MediaStore/app-external storage is writable.
      */
     fun checkStorageWriteAccess(customTreeUri: String, isConfirmed: Boolean): StorageAccessStatus {
-        if (customTreeUri.isNotBlank()) {
-            val uri = runCatching { Uri.parse(customTreeUri) }.getOrNull()
-                ?: return StorageAccessStatus.CUSTOM_PERMISSION_REVOKED
-            val hasPersistedGrant = runCatching {
-                context.contentResolver.persistedUriPermissions.any { perm ->
-                    perm.uri == uri && perm.isWritePermission && perm.isReadPermission
+        return runCatching {
+            if (customTreeUri.isNotBlank()) {
+                val uri = runCatching { Uri.parse(customTreeUri) }.getOrNull()
+                    ?: return@runCatching StorageAccessStatus.CUSTOM_PERMISSION_REVOKED
+                val hasPersistedGrant = runCatching {
+                    context.contentResolver.persistedUriPermissions.any { perm ->
+                        perm.uri == uri && perm.isWritePermission && perm.isReadPermission
+                    }
+                }.getOrDefault(false)
+                if (!hasPersistedGrant) {
+                    return@runCatching StorageAccessStatus.CUSTOM_PERMISSION_REVOKED
                 }
-            }.getOrDefault(false)
-            if (!hasPersistedGrant) {
-                return StorageAccessStatus.CUSTOM_PERMISSION_REVOKED
+                val rootReachable = runCatching {
+                    val rootDocId = DocumentsContract.getTreeDocumentId(uri)
+                    val rootUri = DocumentsContract.buildDocumentUriUsingTree(uri, rootDocId)
+                    context.contentResolver.query(
+                        rootUri,
+                        arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor -> cursor.moveToFirst() } == true
+                }.getOrDefault(false)
+                return@runCatching if (rootReachable) {
+                    StorageAccessStatus.READY_CUSTOM_SAF
+                } else {
+                    StorageAccessStatus.CUSTOM_PERMISSION_REVOKED
+                }
             }
-            val rootReachable = runCatching {
-                val rootDocId = DocumentsContract.getTreeDocumentId(uri)
-                val rootUri = DocumentsContract.buildDocumentUriUsingTree(uri, rootDocId)
-                context.contentResolver.query(
-                    rootUri,
-                    arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
-                    null,
-                    null,
-                    null
-                )?.use { cursor -> cursor.moveToFirst() } == true
-            }.getOrDefault(false)
-            return if (rootReachable) {
-                StorageAccessStatus.READY_CUSTOM_SAF
+            if (!isConfirmed) {
+                return@runCatching StorageAccessStatus.NEEDS_SETUP
+            }
+            if (verifyDefaultMediaStoreWriteAccess()) {
+                StorageAccessStatus.READY_DEFAULT_MEDIASTORE
             } else {
-                StorageAccessStatus.CUSTOM_PERMISSION_REVOKED
+                StorageAccessStatus.NEEDS_SETUP
             }
-        }
-        if (!isConfirmed) {
-            return StorageAccessStatus.NEEDS_SETUP
-        }
-        return if (verifyDefaultMediaStoreWriteAccess()) {
-            StorageAccessStatus.READY_DEFAULT_MEDIASTORE
-        } else {
-            StorageAccessStatus.NEEDS_SETUP
-        }
+        }.getOrDefault(StorageAccessStatus.NEEDS_SETUP)
     }
 
     fun verifyDefaultMediaStoreWriteAccess(): Boolean {
@@ -172,7 +177,10 @@ class DownloadStorageManager(
 
     fun getFriendlyFolderLabel(customTreeUri: String, customDisplayName: String): String {
         if (customTreeUri.isNotBlank()) {
-            return customDisplayName.ifBlank { extractDisplayNameFromTreeUri(Uri.parse(customTreeUri)) }
+            return customDisplayName.ifBlank {
+                runCatching { extractDisplayNameFromTreeUri(Uri.parse(customTreeUri)) }
+                    .getOrDefault("مجلد مخصص")
+            }
         }
         return "Downloads/Streamer"
     }
@@ -247,26 +255,7 @@ class DownloadStorageManager(
                 relativeFolder
             ).apply { mkdirs() }
             val destFile = File(destDir, fileName)
-            val totalLen = sourceFile.length().coerceAtLeast(1L)
-            var copied = 0L
-            var lastPct = -1
-            FileInputStream(sourceFile).use { input ->
-                FileOutputStream(destFile).use { output ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
-                        copied += read
-                        val pct = ((copied * 100L) / totalLen).toInt().coerceIn(0, 100)
-                        if (pct != lastPct) {
-                            lastPct = pct
-                            onProgress?.invoke(pct)
-                        }
-                    }
-                    output.flush()
-                }
-            }
+            copyFileToFileZeroCopy(sourceFile, destFile, onProgress)
             Uri.fromFile(destFile).toString()
         }
     }
@@ -435,6 +424,7 @@ class DownloadStorageManager(
         }.getOrDefault(false)
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun writeFileToMediaStoreDownloads(
         sourceFile: File,
         relativeFolder: String,
@@ -454,26 +444,7 @@ class DownloadStorageManager(
             ?: error("تعذر إنشاء ملف في مجلد التنزيلات: $fileName")
 
         try {
-            val totalLen = sourceFile.length().coerceAtLeast(1L)
-            var copied = 0L
-            var lastPct = -1
-            resolver.openOutputStream(itemUri, "w")?.use { out ->
-                FileInputStream(sourceFile).use { input ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        out.write(buffer, 0, read)
-                        copied += read
-                        val pct = ((copied * 100L) / totalLen).toInt().coerceIn(0, 100)
-                        if (pct != lastPct) {
-                            lastPct = pct
-                            onProgress?.invoke(pct)
-                        }
-                    }
-                    out.flush()
-                }
-            } ?: error("تعذر فتح مسار الكتابة في مجلد التنزيلات")
+            copyFileToContentUriFast(sourceFile, itemUri, "مجلد التنزيلات", onProgress)
 
             val commitValues = ContentValues().apply {
                 put(MediaStore.Downloads.IS_PENDING, 0)
@@ -487,6 +458,7 @@ class DownloadStorageManager(
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun writeBytesToMediaStoreDownloads(
         bytes: ByteArray,
         relativeFolder: String,
@@ -541,12 +513,43 @@ class DownloadStorageManager(
             fileName
         ) ?: error("تعذر إنشاء الملف $fileName داخل المجلد المخصص")
 
+        copyFileToContentUriFast(sourceFile, docUri, "المجلد المخصص", onProgress)
+        onProgress?.invoke(100)
+        return docUri.toString()
+    }
+
+    /**
+     * Ultra-fast kernel-space export via `FileChannel.transferTo` (Linux `sendfile` in 4 MB slices)
+     * with automatic fallback to a 1 MB buffered stream copy for pipe-backed SAF providers.
+     */
+    private fun copyFileToContentUriFast(
+        sourceFile: File,
+        destUri: Uri,
+        destLabel: String,
+        onProgress: ((Int) -> Unit)?
+    ) {
         val totalLen = sourceFile.length().coerceAtLeast(1L)
+        val fastPathOk = runCatching {
+            val pfd = context.contentResolver.openFileDescriptor(destUri, "w") ?: return@runCatching false
+            pfd.use { descriptor ->
+                FileInputStream(sourceFile).use { fis ->
+                    FileOutputStream(descriptor.fileDescriptor).use { fos ->
+                        val copied = copyChannelsFast(fis.channel, fos.channel, totalLen, onProgress)
+                        fos.flush()
+                        copied >= sourceFile.length()
+                    }
+                }
+            }
+        }.getOrDefault(false)
+
+        if (fastPathOk) return
+
+        // Fallback for non-seekable / pipe-backed SAF providers: 1 MB buffered copy
         var copied = 0L
         var lastPct = -1
-        context.contentResolver.openOutputStream(docUri, "w")?.use { out ->
+        context.contentResolver.openOutputStream(destUri, "w")?.use { out ->
             FileInputStream(sourceFile).use { input ->
-                val buffer = ByteArray(256 * 1024)
+                val buffer = ByteArray(FALLBACK_STREAM_BUFFER_BYTES)
                 while (true) {
                     val read = input.read(buffer)
                     if (read <= 0) break
@@ -560,9 +563,70 @@ class DownloadStorageManager(
                 }
                 out.flush()
             }
-        } ?: error("تعذر فتح مسار الكتابة داخل المجلد المخصص")
-        onProgress?.invoke(100)
-        return docUri.toString()
+        } ?: error("تعذر فتح مسار الكتابة في $destLabel")
+    }
+
+    private fun copyFileToFileZeroCopy(
+        sourceFile: File,
+        destFile: File,
+        onProgress: ((Int) -> Unit)?
+    ) {
+        val totalLen = sourceFile.length().coerceAtLeast(1L)
+        FileInputStream(sourceFile).use { fis ->
+            FileOutputStream(destFile).use { fos ->
+                copyChannelsFast(fis.channel, fos.channel, totalLen, onProgress)
+                fos.flush()
+            }
+        }
+    }
+
+    private fun copyChannelsFast(
+        src: FileChannel,
+        dst: FileChannel,
+        totalLen: Long,
+        onProgress: ((Int) -> Unit)?
+    ): Long {
+        val fileLen = src.size()
+        var pos = 0L
+        var lastPct = -1
+        var useFallbackBuffer = false
+        var fallbackBuf: ByteBuffer? = null
+
+        while (pos < fileLen) {
+            val remaining = fileLen - pos
+            val transferred = if (!useFallbackBuffer) {
+                val chunk = minOf(ZERO_COPY_CHUNK_BYTES, remaining)
+                val n = runCatching { src.transferTo(pos, chunk, dst) }.getOrDefault(-1L)
+                if (n <= 0L) {
+                    useFallbackBuffer = true
+                    0L
+                } else {
+                    n
+                }
+            } else {
+                val bb = fallbackBuf ?: ByteBuffer.allocate(FALLBACK_STREAM_BUFFER_BYTES).also { fallbackBuf = it }
+                bb.clear()
+                val read = src.read(bb, pos)
+                if (read <= 0) break
+                bb.flip()
+                var writtenTotal = 0L
+                while (bb.hasRemaining()) {
+                    val w = dst.write(bb)
+                    if (w <= 0) break
+                    writtenTotal += w
+                }
+                writtenTotal
+            }
+            if (transferred > 0L) {
+                pos += transferred
+                val pct = ((pos * 100L) / totalLen).toInt().coerceIn(0, 100)
+                if (pct != lastPct) {
+                    lastPct = pct
+                    onProgress?.invoke(pct)
+                }
+            }
+        }
+        return pos
     }
 
     private fun writeBytesToSafTree(
@@ -639,6 +703,8 @@ class DownloadStorageManager(
 
     companion object {
         private const val TAG = "DownloadStorageManager"
+        private const val ZERO_COPY_CHUNK_BYTES = 4L * 1024L * 1024L
+        private const val FALLBACK_STREAM_BUFFER_BYTES = 1024 * 1024
         private val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "m4v", "webm", "avi", "ts", "mov", "wmv")
     }
 }

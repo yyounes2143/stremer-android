@@ -34,10 +34,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.People
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -86,8 +89,12 @@ import com.streamer.android.data.model.PlaybackSession
 import com.streamer.android.data.model.ResolvedStream
 import com.streamer.android.data.model.StreamSpeedProbeResult
 import com.streamer.android.data.model.StreamSpeedTier
+import com.streamer.android.data.nas.DownloadStorageTarget
+import com.streamer.android.data.probe.subtitle.SubtitleProbeUiState
 import com.streamer.android.data.torrent.TorrentEngineMode
 import com.streamer.android.ui.components.BadgePill
+import com.streamer.android.ui.components.DownloadDestinationSheet
+import com.streamer.android.ui.components.RouterDestinationSummary
 import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.theme.CyanAccent
 import com.streamer.android.ui.theme.EmeraldContainer
@@ -98,6 +105,7 @@ import com.streamer.android.ui.util.ExternalPlayerHelper
 import com.streamer.android.ui.viewmodel.PackInspectorUiState
 import com.streamer.android.ui.viewmodel.StreamsSortMode
 import com.streamer.android.ui.viewmodel.StreamsViewModel
+import com.streamer.android.ui.viewmodel.TorrentFileUiState
 import kotlinx.coroutines.delay
 
 /**
@@ -121,9 +129,24 @@ fun StreamsScreen(
     val isAr = strings.isArabic
 
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
+    val routerDestination = remember(preferences) {
+        RouterDestinationSummary.fromPreferences(preferences)
+    }
+    var pendingDownloadLabel by remember { mutableStateOf("") }
+    var pendingDownloadDispatch by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    val requestDownload: (String, (String) -> Unit) -> Unit = { label, dispatch ->
+        if (routerDestination.isReady) {
+            pendingDownloadLabel = label
+            pendingDownloadDispatch = dispatch
+        } else {
+            dispatch(DownloadStorageTarget.PHONE)
+        }
+    }
     val streams by viewModel.streams.collectAsStateWithLifecycle()
     val subtitles by viewModel.subtitles.collectAsStateWithLifecycle()
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val isLoadingMoreSources by viewModel.isLoadingMoreSources.collectAsStateWithLifecycle()
+    val pendingAddonCount by viewModel.pendingAddonCount.collectAsStateWithLifecycle()
     val preferredSource by viewModel.preferredSource.collectAsStateWithLifecycle()
     val preferredMatch by viewModel.preferredMatch.collectAsStateWithLifecycle()
     val packInspectorState by viewModel.packInspectorState.collectAsStateWithLifecycle()
@@ -135,13 +158,19 @@ fun StreamsScreen(
     val selectedCodec by viewModel.selectedCodec.collectAsStateWithLifecycle()
     val selectedRange by viewModel.selectedRange.collectAsStateWithLifecycle()
     val onlyDebrid by viewModel.onlyDebrid.collectAsStateWithLifecycle()
+    val onlyCachedTorrent by viewModel.onlyCachedTorrent.collectAsStateWithLifecycle()
     val onlySeasonPacks by viewModel.onlySeasonPacks.collectAsStateWithLifecycle()
+    val onlyArabicEmbeddedSubs by viewModel.onlyArabicEmbeddedSubs.collectAsStateWithLifecycle()
     val selectedAddon by viewModel.selectedAddon.collectAsStateWithLifecycle()
     val sortMode by viewModel.sortMode.collectAsStateWithLifecycle()
 
     val speedResults by viewModel.speedResults.collectAsStateWithLifecycle()
     val speedTestProgress by viewModel.speedTestProgress.collectAsStateWithLifecycle()
     val torrServerStatus by viewModel.torrServerStatus.collectAsStateWithLifecycle()
+    val subtitleProbeStates by viewModel.subtitleProbeStates.collectAsStateWithLifecycle()
+    val batchArabicScanState by viewModel.batchArabicScanState.collectAsStateWithLifecycle()
+    val torrentFileStates by viewModel.torrentFileStates.collectAsStateWithLifecycle()
+    val batchTorrentFetchState by viewModel.batchTorrentFetchState.collectAsStateWithLifecycle()
 
     // Collapsed by default so stream cards immediately fill the viewport!
     var showFiltersPanel by rememberSaveable { mutableStateOf(false) }
@@ -163,17 +192,32 @@ fun StreamsScreen(
         streams.count { it.isSeasonPack || it.isVerifiedSeasonPack }
     }
 
-    val filteredStreams by remember(
+    val hasTorrentLinks = remember(streams) {
+        streams.any { !it.resolvedInfoHash.isNullOrBlank() }
+    }
+
+    val cachedTorrentCount by remember(streams, torrentFileStates) {
+        derivedStateOf {
+            streams.count { st ->
+                val h = st.resolvedInfoHash ?: return@count false
+                torrentFileStates[h] is TorrentFileUiState.Ready
+            }
+        }
+    }
+
+    val baseFilteredStreams by remember(
         streams,
         searchQuery,
         selectedQuality,
         selectedCodec,
         selectedRange,
         onlyDebrid,
+        onlyCachedTorrent,
         onlySeasonPacks,
         selectedAddon,
         sortMode,
-        speedResults
+        speedResults,
+        torrentFileStates
     ) {
         derivedStateOf {
             val tokens = searchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -192,11 +236,14 @@ fun StreamsScreen(
                     else -> true
                 }
                 val matchesDebrid = !onlyDebrid || stream.isDebridCached
+                val matchesCachedTorrent = !onlyCachedTorrent || (
+                    stream.resolvedInfoHash?.let { torrentFileStates[it] is TorrentFileUiState.Ready } == true
+                    )
                 val matchesPack = !onlySeasonPacks || stream.isSeasonPack || stream.isVerifiedSeasonPack
                 val matchesAddon = selectedAddon == null || stream.addonName == selectedAddon
 
                 matchesSearch && matchesQuality && matchesCodec && matchesRange &&
-                    matchesDebrid && matchesPack && matchesAddon
+                    matchesDebrid && matchesCachedTorrent && matchesPack && matchesAddon
             }
 
             when (sortMode) {
@@ -225,12 +272,35 @@ fun StreamsScreen(
         }
     }
 
+    val verifiedArabicCount by remember(baseFilteredStreams, subtitleProbeStates) {
+        derivedStateOf {
+            baseFilteredStreams.count { st ->
+                (subtitleProbeStates[st.id] as? SubtitleProbeUiState.Loaded)?.tracks?.hasArabicSubtitle == true
+            }
+        }
+    }
+
+    val filteredStreams by remember(baseFilteredStreams, onlyArabicEmbeddedSubs, subtitleProbeStates) {
+        derivedStateOf {
+            if (!onlyArabicEmbeddedSubs) {
+                baseFilteredStreams
+            } else {
+                StreamsViewModel.filterAndRankArabicEmbeddedStreams(
+                    baseOrderedStreams = baseFilteredStreams,
+                    probeStates = subtitleProbeStates
+                )
+            }
+        }
+    }
+
     val hasActiveFilters = searchQuery.isNotBlank() ||
         selectedQuality != null ||
         selectedCodec != null ||
         selectedRange != null ||
         onlyDebrid ||
+        onlyCachedTorrent ||
         onlySeasonPacks ||
+        onlyArabicEmbeddedSubs ||
         selectedAddon != null
 
     val fastestWinner = remember(streams, speedResults) {
@@ -313,8 +383,152 @@ fun StreamsScreen(
                     }
                 },
                 actions = {
-                    // 1) Strictly MANUAL "فحص الأسرع ⚡" button
+                    // 0) Batch ".torrent" File Fetch Button (speeds up playback & downloads by skipping magnet/DHT wait)
+                    if (hasTorrentLinks) {
+                        val isBatchFetching = batchTorrentFetchState.isRunning
+                        Surface(
+                            color = when {
+                                isBatchFetching -> CyanAccent.copy(alpha = 0.20f)
+                                cachedTorrentCount > 0 -> EmeraldContainer
+                                else -> CyanAccent.copy(alpha = 0.13f)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = when {
+                                    isBatchFetching -> CyanAccent
+                                    cachedTorrentCount > 0 -> EmeraldVerified.copy(alpha = 0.7f)
+                                    else -> CyanAccent.copy(alpha = 0.55f)
+                                }
+                            ),
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    if (isBatchFetching) {
+                                        viewModel.cancelBatchTorrentFileFetch()
+                                    } else {
+                                        viewModel.startBatchTorrentFileFetch(filteredStreams.ifEmpty { streams })
+                                    }
+                                }
+                                .testTag("batch_fetch_torrent_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                when {
+                                    isBatchFetching -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 2.dp,
+                                            color = CyanAccent
+                                        )
+                                    }
+                                    cachedTorrentCount > 0 -> {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = if (isAr) "جلب ملفات .torrent للروابط" else "Fetch .torrent files",
+                                            tint = EmeraldVerified,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    else -> {
+                                        Icon(
+                                            imageVector = Icons.Filled.FileDownload,
+                                            contentDescription = if (isAr) "جلب ملفات .torrent للروابط" else "Fetch .torrent files",
+                                            tint = CyanAccent,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = when {
+                                        isBatchFetching -> if (isAr) "إيقاف" else "Stop"
+                                        cachedTorrentCount > 0 -> ".torrent ($cachedTorrentCount)"
+                                        else -> ".torrent"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (cachedTorrentCount > 0 && !isBatchFetching) EmeraldVerified else CyanAccent,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+
+                    // 1) Parallel Embedded-Arabic Subtitle Filter Button ("عربي مدمج") right beside "الأسرع"
                     if (streams.isNotEmpty()) {
+                        Surface(
+                            color = when {
+                                onlyArabicEmbeddedSubs -> EmeraldContainer
+                                else -> CyanAccent.copy(alpha = 0.12f)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (onlyArabicEmbeddedSubs) 1.2.dp else 1.dp,
+                                color = if (onlyArabicEmbeddedSubs) EmeraldVerified else CyanAccent.copy(alpha = 0.55f)
+                            ),
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    viewModel.toggleArabicEmbeddedFilter(
+                                        candidateStreams = baseFilteredStreams.ifEmpty { streams }
+                                    )
+                                }
+                                .testTag("filter_arabic_subs_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                when {
+                                    onlyArabicEmbeddedSubs && batchArabicScanState.isScanning -> {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(13.dp),
+                                            strokeWidth = 2.dp,
+                                            color = EmeraldVerified
+                                        )
+                                    }
+                                    onlyArabicEmbeddedSubs -> {
+                                        Icon(
+                                            imageVector = Icons.Filled.CheckCircle,
+                                            contentDescription = if (isAr) "ترجمة عربية مدمجة مفعّلة" else "Arabic embedded active",
+                                            tint = EmeraldVerified,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    else -> {
+                                        Icon(
+                                            imageVector = Icons.Filled.Subtitles,
+                                            contentDescription = if (isAr) "فلتر الترجمة العربية المدمجة" else "Filter Arabic embedded subtitles",
+                                            tint = CyanAccent,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                                val arBtnText = when {
+                                    onlyArabicEmbeddedSubs && verifiedArabicCount > 0 ->
+                                        if (isAr) "عربي ($verifiedArabicCount)" else "AR ($verifiedArabicCount)"
+                                    onlyArabicEmbeddedSubs ->
+                                        if (isAr) "عربي مدمج" else "AR Sub"
+                                    else ->
+                                        if (isAr) "عربي مدمج" else "AR Sub"
+                                }
+                                Text(
+                                    text = arBtnText,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (onlyArabicEmbeddedSubs) EmeraldVerified else CyanAccent,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        // 2) Strictly MANUAL "فحص الأسرع ⚡" button
                         Surface(
                             color = if (speedTestProgress.isRunning) {
                                 CyanAccent.copy(alpha = 0.18f)
@@ -339,7 +553,7 @@ fun StreamsScreen(
                                 .testTag("start_speed_test_button")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
@@ -364,7 +578,9 @@ fun StreamsScreen(
                                         if (isAr) "الأسرع" else "Speed"
                                     },
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = if (speedTestProgress.isRunning) CyanAccent else EmeraldVerified
+                                    color = if (speedTestProgress.isRunning) CyanAccent else EmeraldVerified,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -393,9 +609,9 @@ fun StreamsScreen(
                         }
                     }
 
-                    // 3) Refresh Button
+                    // 3) Refresh Button (bypasses 3-min source cache)
                     IconButton(
-                        onClick = { viewModel.loadStreams() },
+                        onClick = { viewModel.loadStreams(forceRefresh = true) },
                         modifier = Modifier.testTag("streams_refresh_button")
                     ) {
                         Icon(
@@ -461,8 +677,69 @@ fun StreamsScreen(
                                 .testTag("streams_search_input")
                         )
 
-                        // Quick Filter Chips Row (no embedded subtitle chip)
+                        // Quick Filter Chips Row (including Ready .torrent & Embedded Arabic Subtitles chips)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            if (hasTorrentLinks) {
+                                item {
+                                    FilterChip(
+                                        selected = onlyCachedTorrent,
+                                        onClick = { viewModel.toggleOnlyCachedTorrent() },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = if (onlyCachedTorrent) Icons.Filled.CheckCircle else Icons.Filled.FileDownload,
+                                                contentDescription = null,
+                                                tint = if (onlyCachedTorrent || cachedTorrentCount > 0) EmeraldVerified else CyanAccent,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = {
+                                            Text(
+                                                text = if (isAr) {
+                                                    if (cachedTorrentCount > 0) "ملف .torrent جاهز ($cachedTorrentCount)" else "ملف .torrent جاهز"
+                                                } else {
+                                                    if (cachedTorrentCount > 0) "Ready .torrent ($cachedTorrentCount)" else "Ready .torrent"
+                                                }
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("filter_chip_cached_torrent")
+                                    )
+                                }
+                            }
+                            item {
+                                FilterChip(
+                                    selected = onlyArabicEmbeddedSubs,
+                                    onClick = {
+                                        viewModel.toggleArabicEmbeddedFilter(
+                                            candidateStreams = baseFilteredStreams.ifEmpty { streams }
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        if (onlyArabicEmbeddedSubs && batchArabicScanState.isScanning) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                                color = EmeraldVerified
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Filled.Subtitles,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = if (isAr) {
+                                                if (verifiedArabicCount > 0) "ترجمة عربية مدمجة ($verifiedArabicCount)" else "ترجمة عربية مدمجة"
+                                            } else {
+                                                if (verifiedArabicCount > 0) "Arabic Embedded ($verifiedArabicCount)" else "Arabic Embedded"
+                                            }
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("filter_chip_arabic_subs")
+                                )
+                            }
                             if (viewModel.mediaType == "series" && !viewModel.seasonPackMode) {
                                 item {
                                     FilterChip(
@@ -721,17 +998,35 @@ fun StreamsScreen(
                             .padding(horizontal = 16.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = if (isAr) "لا توجد روابط مطابقة للبحث أو الفلاتر" else "No streams match your filters",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
+                        if (onlyArabicEmbeddedSubs) {
+                            ArabicFilterEmptyStateCard(
+                                scanState = batchArabicScanState,
+                                totalStreamsCount = streams.size,
+                                isAr = isAr,
+                                onStopScan = { viewModel.cancelBatchArabicScan() },
+                                onShowAllStreams = {
+                                    viewModel.toggleArabicEmbeddedFilter(streams)
+                                },
+                                onRescanDeep = {
+                                    viewModel.startBatchArabicSubtitleScan(
+                                        candidateStreams = baseFilteredStreams.ifEmpty { streams },
+                                        forceRefreshErrors = true
+                                    )
+                                }
                             )
-                            OutlinedButton(onClick = { viewModel.resetFilters() }) {
-                                Text(if (isAr) "عرض جميع الروابط (${streams.size})" else "Show all (${streams.size})")
+                        } else {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = if (isAr) "لا توجد روابط مطابقة للبحث أو الفلاتر" else "No streams match your filters",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                OutlinedButton(onClick = { viewModel.resetFilters() }) {
+                                    Text(if (isAr) "عرض جميع الروابط (${streams.size})" else "Show all (${streams.size})")
+                                }
                             }
                         }
                     }
@@ -776,6 +1071,52 @@ fun StreamsScreen(
                             }
                         }
 
+                        // Live progressive Arabic embedded subtitle scan progress strip
+                        if (onlyArabicEmbeddedSubs || batchArabicScanState.isScanning) {
+                            item(key = "batch_arabic_scan_progress") {
+                                BatchArabicScanProgressStrip(
+                                    scanState = batchArabicScanState,
+                                    visibleArabicCount = verifiedArabicCount,
+                                    isAr = isAr,
+                                    onStopScan = { viewModel.cancelBatchArabicScan() },
+                                    onRescanDeep = {
+                                        viewModel.startBatchArabicSubtitleScan(
+                                            candidateStreams = baseFilteredStreams.ifEmpty { streams },
+                                            forceRefreshErrors = true
+                                        )
+                                    },
+                                    onDisableFilter = {
+                                        if (onlyArabicEmbeddedSubs) {
+                                            viewModel.toggleArabicEmbeddedFilter(streams)
+                                        } else {
+                                            viewModel.cancelBatchArabicScan()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+
+                        // Non-blocking progressive multi-addon loading pill
+                        if (isLoadingMoreSources && pendingAddonCount > 0) {
+                            item(key = "progressive_sources_strip") {
+                                ProgressiveSourcesLoadingStrip(
+                                    pendingAddonCount = pendingAddonCount,
+                                    isAr = isAr
+                                )
+                            }
+                        }
+
+                        // Batch `.torrent` acquisition live progress strip
+                        if (batchTorrentFetchState.isRunning) {
+                            item(key = "batch_torrent_fetch_progress") {
+                                BatchTorrentFetchProgressStrip(
+                                    state = batchTorrentFetchState,
+                                    isAr = isAr,
+                                    onCancel = { viewModel.cancelBatchTorrentFileFetch() }
+                                )
+                            }
+                        }
+
                         // Slim progress strip ONLY while user-triggered manual speed test is running
                         if (speedTestProgress.isRunning) {
                             item(key = "manual_speed_progress") {
@@ -789,35 +1130,60 @@ fun StreamsScreen(
 
                         // Compact Fastest Ready Spotlight ONLY when user manually ran the speed test
                         if (fastestWinner != null && !viewModel.seasonPackMode) {
-                            item(key = "fastest_spotlight") {
-                                val (bestStream, bestProbe) = fastestWinner
-                                FastestReadySpotlightCard(
-                                    stream = bestStream,
-                                    probeResult = bestProbe,
-                                    torrServeActive = torrServeWillBeUsed,
-                                    isAr = isAr,
-                                    onPlayNow = { playStreamAction(bestStream) },
-                                    onDownloadNow = { viewModel.enqueueStreamDownload(bestStream) }
-                                )
+                            val (bestStream, bestProbe) = fastestWinner
+                            val bestAllowedByArabicFilter = !onlyArabicEmbeddedSubs ||
+                                (subtitleProbeStates[bestStream.id] as? SubtitleProbeUiState.Loaded)?.tracks?.hasArabicSubtitle == true
+                            if (bestAllowedByArabicFilter) {
+                                item(key = "fastest_spotlight") {
+                                    FastestReadySpotlightCard(
+                                        stream = bestStream,
+                                        probeResult = bestProbe,
+                                        torrServeActive = torrServeWillBeUsed,
+                                        isAr = isAr,
+                                        onPlayNow = { playStreamAction(bestStream) },
+                                        onDownloadNow = {
+                                            requestDownload(viewModel.targetTitle) { target ->
+                                                viewModel.enqueueStreamDownload(bestStream, target)
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
 
                         // Pinned "Same Preferred Source" card (inside scroll so it never crowds out links!)
                         val match = preferredMatch
                         if (match != null && !viewModel.seasonPackMode) {
-                            item(key = "preferred_source_hero") {
-                                val (prefStream, reason) = match
-                                PreferredSourceHeroCard(
-                                    stream = prefStream,
-                                    matchReason = reason,
-                                    isAr = isAr,
-                                    onPlayNow = { playStreamAction(prefStream) },
-                                    onDownload = { viewModel.enqueueStreamDownload(prefStream) },
-                                    onInspectPack = if (!prefStream.infoHash.isNullOrBlank()) {
-                                        { viewModel.inspectPack(prefStream) }
-                                    } else null,
-                                    onClearPin = { viewModel.clearPreferredSource() }
-                                )
+                            val (prefStream, reason) = match
+                            val prefAllowedByArabicFilter = !onlyArabicEmbeddedSubs ||
+                                (subtitleProbeStates[prefStream.id] as? SubtitleProbeUiState.Loaded)?.tracks?.hasArabicSubtitle == true
+                            if (prefAllowedByArabicFilter) {
+                                item(key = "preferred_source_hero") {
+                                    val prefTorrentState = prefStream.resolvedInfoHash
+                                        ?.let { torrentFileStates[it] }
+                                        ?: TorrentFileUiState.Idle
+                                    PreferredSourceHeroCard(
+                                        stream = prefStream,
+                                        matchReason = reason,
+                                        isAr = isAr,
+                                        subtitleProbeState = subtitleProbeStates[prefStream.id] ?: SubtitleProbeUiState.Idle,
+                                        torrentFileState = prefTorrentState,
+                                        onFetchTorrentFile = { force -> viewModel.fetchTorrentFileForStream(prefStream, forceRetry = force) },
+                                        onCancelTorrentFetch = { viewModel.cancelTorrentFileFetch(prefStream.resolvedInfoHash) },
+                                        onProbeSubtitles = { force -> viewModel.probeStreamSubtitles(prefStream, forceRefresh = force) },
+                                        onCancelSubtitleProbe = { viewModel.cancelSubtitleProbe(prefStream.id) },
+                                        onPlayNow = { playStreamAction(prefStream) },
+                                        onDownload = {
+                                            requestDownload(viewModel.targetTitle) { target ->
+                                                viewModel.enqueueStreamDownload(prefStream, target)
+                                            }
+                                        },
+                                        onInspectPack = if (!prefStream.infoHash.isNullOrBlank()) {
+                                            { viewModel.inspectPack(prefStream) }
+                                        } else null,
+                                        onClearPin = { viewModel.clearPreferredSource() }
+                                    )
+                                }
                             }
                         }
 
@@ -864,6 +1230,10 @@ fun StreamsScreen(
                                 )
 
                             val speedProbe = speedResults[stream.id]
+                            val subProbeState = subtitleProbeStates[stream.id] ?: SubtitleProbeUiState.Idle
+                            val cardTorrentState = stream.resolvedInfoHash
+                                ?.let { torrentFileStates[it] }
+                                ?: TorrentFileUiState.Idle
 
                             EnhancedStreamCard(
                                 stream = stream,
@@ -872,8 +1242,18 @@ fun StreamsScreen(
                                 isSeasonPackMode = viewModel.seasonPackMode,
                                 isPinnedPreferred = isPinned,
                                 speedProbe = speedProbe,
+                                subtitleProbeState = subProbeState,
+                                torrentFileState = cardTorrentState,
+                                onFetchTorrentFile = { force -> viewModel.fetchTorrentFileForStream(stream, forceRetry = force) },
+                                onCancelTorrentFetch = { viewModel.cancelTorrentFileFetch(stream.resolvedInfoHash) },
+                                onProbeSubtitles = { force -> viewModel.probeStreamSubtitles(stream, forceRefresh = force) },
+                                onCancelSubtitleProbe = { viewModel.cancelSubtitleProbe(stream.id) },
                                 onPlay = { playStreamAction(stream) },
-                                onDownload = { viewModel.enqueueStreamDownload(stream) },
+                                onDownload = {
+                                    requestDownload(viewModel.targetTitle) { target ->
+                                        viewModel.enqueueStreamDownload(stream, target)
+                                    }
+                                },
                                 onInspectPack = if (!stream.infoHash.isNullOrBlank()) {
                                     { viewModel.inspectPack(stream) }
                                 } else null,
@@ -953,16 +1333,34 @@ fun StreamsScreen(
                     onPlaySession(viewModel.buildSessionForPackFile(packState.stream, packFile))
                 },
                 onDownloadFile = { packFile ->
-                    viewModel.enqueuePackFileDownload(packState.stream, packFile)
+                    requestDownload(packFile.fileName) { target ->
+                        viewModel.enqueuePackFileDownload(packState.stream, packFile, target)
+                    }
                 },
                 onDownloadBatch = { selectedFiles ->
-                    viewModel.enqueuePackBatchDownload(packState.stream, selectedFiles)
-                    viewModel.dismissPackInspector()
+                    requestDownload("${viewModel.mediaTitle} (${selectedFiles.size})") { target ->
+                        viewModel.enqueuePackBatchDownload(packState.stream, selectedFiles, target)
+                        viewModel.dismissPackInspector()
+                    }
                 },
                 onRetry = { viewModel.inspectPack(packState.stream, forceRefresh = true) },
                 onDismiss = { viewModel.dismissPackInspector() }
             )
         }
+    }
+
+    val activeDownloadDispatch = pendingDownloadDispatch
+    if (activeDownloadDispatch != null) {
+        DownloadDestinationSheet(
+            titleLabel = pendingDownloadLabel,
+            routerSummary = routerDestination,
+            isArabic = isAr,
+            onSelectTarget = { target ->
+                pendingDownloadDispatch = null
+                activeDownloadDispatch(target)
+            },
+            onDismiss = { pendingDownloadDispatch = null }
+        )
     }
 }
 
@@ -971,6 +1369,12 @@ private fun PreferredSourceHeroCard(
     stream: ResolvedStream,
     matchReason: String,
     isAr: Boolean,
+    subtitleProbeState: SubtitleProbeUiState,
+    torrentFileState: TorrentFileUiState,
+    onFetchTorrentFile: (forceRetry: Boolean) -> Unit,
+    onCancelTorrentFetch: () -> Unit,
+    onProbeSubtitles: (forceRefresh: Boolean) -> Unit,
+    onCancelSubtitleProbe: () -> Unit,
     onPlayNow: () -> Unit,
     onDownload: () -> Unit,
     onInspectPack: (() -> Unit)?,
@@ -1036,11 +1440,46 @@ private fun PreferredSourceHeroCard(
                 }
             }
 
-            Text(
-                text = matchReason,
-                style = MaterialTheme.typography.labelSmall,
-                color = EmeraldVerified
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = matchReason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldVerified,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!stream.resolvedInfoHash.isNullOrBlank()) {
+                        TorrentFileTriggerChip(
+                            streamId = "pref_${stream.id}",
+                            state = torrentFileState,
+                            isAr = isAr,
+                            onFetchClick = onFetchTorrentFile,
+                            onCancelClick = onCancelTorrentFetch
+                        )
+                    }
+                    if (canProbeEmbeddedSubtitles(stream)) {
+                        SubtitleProbeTriggerChip(
+                            streamId = "pref_${stream.id}",
+                            probeState = subtitleProbeState,
+                            isAr = isAr,
+                            onProbeClick = {
+                                val isErr = subtitleProbeState is SubtitleProbeUiState.Error
+                                onProbeSubtitles(isErr)
+                            },
+                            onCancelClick = onCancelSubtitleProbe
+                        )
+                    }
+                }
+            }
 
             Text(
                 text = stream.filename?.takeIf { it.isNotBlank() } ?: stream.title.lineSequence().firstOrNull().orEmpty(),
@@ -1048,6 +1487,14 @@ private fun PreferredSourceHeroCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
+            )
+
+            SubtitleProbeResultStrip(
+                streamId = "pref_${stream.id}",
+                probeState = subtitleProbeState,
+                isAr = isAr,
+                onRetry = { onProbeSubtitles(true) },
+                onCancel = onCancelSubtitleProbe
             )
 
             Row(
@@ -1125,6 +1572,12 @@ private fun EnhancedStreamCard(
     isSeasonPackMode: Boolean,
     isPinnedPreferred: Boolean,
     speedProbe: StreamSpeedProbeResult?,
+    subtitleProbeState: SubtitleProbeUiState,
+    torrentFileState: TorrentFileUiState,
+    onFetchTorrentFile: (forceRetry: Boolean) -> Unit,
+    onCancelTorrentFetch: () -> Unit,
+    onProbeSubtitles: (forceRefresh: Boolean) -> Unit,
+    onCancelSubtitleProbe: () -> Unit,
     onPlay: () -> Unit,
     onDownload: () -> Unit,
     onInspectPack: (() -> Unit)?,
@@ -1133,6 +1586,7 @@ private fun EnhancedStreamCard(
     onCast: () -> Unit
 ) {
     val primaryClick = if (isSeasonPackMode && onInspectPack != null) onInspectPack else onPlay
+    val isTorrentFileReady = torrentFileState is TorrentFileUiState.Ready
 
     Surface(
         modifier = Modifier
@@ -1143,9 +1597,10 @@ private fun EnhancedStreamCard(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(16.dp),
         border = BorderStroke(
-            width = if (isPinnedPreferred || stream.isVerifiedSeasonPack) 1.3.dp else 1.dp,
+            width = if (isPinnedPreferred || stream.isVerifiedSeasonPack || isTorrentFileReady) 1.3.dp else 1.dp,
             color = when {
                 isPinnedPreferred -> GoldRating.copy(alpha = 0.8f)
+                isTorrentFileReady -> EmeraldVerified.copy(alpha = 0.72f)
                 stream.isVerifiedSeasonPack -> CyanAccent.copy(alpha = 0.72f)
                 stream.isDebridCached -> EmeraldVerified.copy(alpha = 0.5f)
                 else -> GlassBorder
@@ -1172,6 +1627,19 @@ private fun EnhancedStreamCard(
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary
                     )
+                    if (isTorrentFileReady) {
+                        val readyRec = (torrentFileState as TorrentFileUiState.Ready).record
+                        val readyBadge = if (readyRec.videoFileCount >= 2) {
+                            if (isAr) "⚡ .torrent جاهز (${readyRec.videoFileCount})" else "⚡ .torrent Ready (${readyRec.videoFileCount})"
+                        } else {
+                            if (isAr) "⚡ .torrent جاهز" else "⚡ .torrent Ready"
+                        }
+                        BadgePill(
+                            text = readyBadge,
+                            containerColor = EmeraldContainer,
+                            contentColor = EmeraldVerified
+                        )
+                    }
                     if (stream.isVerifiedSeasonPack || stream.isSeasonPack) {
                         val packLabel = when {
                             stream.isVerifiedSeasonPack && stream.packEpisodeCountHint != null ->
@@ -1270,48 +1738,90 @@ private fun EnhancedStreamCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            // Stats Row (Seeders + Size + Release Group)
-            Row(
+            // Stats Row (Seeders + Size + Release Group) + Utility Chips (.torrent & Embedded Subtitles)
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val effectiveSeeds = speedProbe?.liveSeeders ?: stream.seeders
-                if (effectiveSeeds > 0) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.People,
-                            contentDescription = null,
-                            tint = EmeraldVerified,
-                            modifier = Modifier.size(14.dp)
-                        )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val effectiveSeeds = speedProbe?.liveSeeders ?: stream.seeders
+                    if (effectiveSeeds > 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.People,
+                                contentDescription = null,
+                                tint = EmeraldVerified,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "$effectiveSeeds",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = EmeraldVerified
+                            )
+                        }
+                    }
+                    stream.fileSizeLabel?.takeIf { it.isNotBlank() }?.let { size ->
                         Text(
-                            text = "$effectiveSeeds",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = EmeraldVerified
+                            text = size,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                    stream.releaseGroup?.takeIf { it.isNotBlank() }?.let { grp ->
+                        Text(
+                            text = "• $grp",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CyanAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-                stream.fileSizeLabel?.takeIf { it.isNotBlank() }?.let { size ->
-                    Text(
-                        text = size,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                stream.releaseGroup?.takeIf { it.isNotBlank() }?.let { grp ->
-                    Text(
-                        text = "• $grp",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = CyanAccent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!stream.resolvedInfoHash.isNullOrBlank()) {
+                        TorrentFileTriggerChip(
+                            streamId = stream.id,
+                            state = torrentFileState,
+                            isAr = isAr,
+                            onFetchClick = onFetchTorrentFile,
+                            onCancelClick = onCancelTorrentFetch
+                        )
+                    }
+                    if (canProbeEmbeddedSubtitles(stream)) {
+                        SubtitleProbeTriggerChip(
+                            streamId = stream.id,
+                            probeState = subtitleProbeState,
+                            isAr = isAr,
+                            onProbeClick = {
+                                val isErr = subtitleProbeState is SubtitleProbeUiState.Error
+                                onProbeSubtitles(isErr)
+                            },
+                            onCancelClick = onCancelSubtitleProbe
+                        )
+                    }
                 }
             }
+
+            // Expandable Isolated Embedded Subtitle Inspection Result Strip (0dp when Idle)
+            SubtitleProbeResultStrip(
+                streamId = stream.id,
+                probeState = subtitleProbeState,
+                isAr = isAr,
+                onRetry = { onProbeSubtitles(true) },
+                onCancel = onCancelSubtitleProbe
+            )
 
             // Action Buttons Row
             Row(
@@ -1435,6 +1945,13 @@ private fun EnhancedStreamCard(
             }
         }
     }
+}
+
+private fun canProbeEmbeddedSubtitles(stream: ResolvedStream): Boolean {
+    if (stream.isWebEmbed || stream.isUncachedDebridDownload) return false
+    val hasDirectHttp = !stream.url.isNullOrBlank() &&
+        (stream.url.startsWith("http://", ignoreCase = true) || stream.url.startsWith("https://", ignoreCase = true))
+    return hasDirectHttp || !stream.resolvedInfoHash.isNullOrBlank()
 }
 
 private fun streamsQualityRank(badge: String): Int = when (badge.uppercase()) {

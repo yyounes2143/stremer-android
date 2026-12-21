@@ -11,10 +11,13 @@ import com.streamer.android.data.model.MediaItem
 import com.streamer.android.data.model.PersonCredit
 import com.streamer.android.data.remote.MediaEnrichmentClient
 import com.streamer.android.data.repository.StreamerRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -29,7 +32,8 @@ class MediaDetailViewModel(
     private val mediaType: String,
     private val mediaId: String,
     private val initialTitle: String,
-    private val initialPosterUrl: String
+    private val initialPosterUrl: String,
+    private val preferredSourceAddonUrl: String = ""
 ) : ViewModel() {
 
     private val _detailState = MutableStateFlow<DetailUiState>(DetailUiState.Loading)
@@ -56,19 +60,28 @@ class MediaDetailViewModel(
 
     private val translatedSeasons = mutableSetOf<Int>()
 
-    val isFavorite: StateFlow<Boolean> = repository.observeIsFavorite(mediaId)
+    private val _activeMediaId = MutableStateFlow(mediaId)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val isFavorite: StateFlow<Boolean> = _activeMediaId
+        .flatMapLatest { id ->
+            if (id.isBlank()) flowOf(false) else repository.observeIsFavorite(id)
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val preferences: StateFlow<UserPreferences> = repository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
-    val preferredSource: StateFlow<PreferredSeriesSourceEntity?> =
-        if (mediaType == "series" && mediaId.isNotBlank()) {
-            repository.observePreferredSource(mediaId)
-                .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-        } else {
-            MutableStateFlow(null)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val preferredSource: StateFlow<PreferredSeriesSourceEntity?> = _activeMediaId
+        .flatMapLatest { id ->
+            if ((mediaType.equals("series", ignoreCase = true) || mediaType.equals("anime", ignoreCase = true)) && id.isNotBlank()) {
+                repository.observePreferredSource(id)
+            } else {
+                flowOf(null)
+            }
         }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     init {
         loadDetail()
@@ -77,8 +90,15 @@ class MediaDetailViewModel(
     fun loadDetail() {
         viewModelScope.launch {
             _detailState.value = DetailUiState.Loading
-            repository.loadMediaDetail(mediaType, mediaId).fold(
+            repository.loadMediaDetail(
+                type = mediaType,
+                id = mediaId,
+                preferredBaseUrl = preferredSourceAddonUrl.takeIf { it.isNotBlank() }
+            ).fold(
                 onSuccess = { detail ->
+                    if (detail.item.id.isNotBlank() && detail.item.id != _activeMediaId.value) {
+                        _activeMediaId.value = detail.item.id
+                    }
                     if (detail.episodes.isNotEmpty()) {
                         repository.setActiveSeriesEpisodes(detail.episodes)
                     }
@@ -142,7 +162,9 @@ class MediaDetailViewModel(
                 val localized = repository.localizeMediaDetailToArabic(detail)
                 _localizedContent.value = localized
                 val seasonsSorted = detail.episodes.map { it.season }.distinct().sorted()
-                val firstSeason = seasonsSorted.firstOrNull { it > 0 } ?: seasonsSorted.firstOrNull()
+                val firstSeason = detail.initialSelectedSeason?.takeIf { it in seasonsSorted }
+                    ?: seasonsSorted.firstOrNull { it > 0 }
+                    ?: seasonsSorted.firstOrNull()
                 if (firstSeason != null) {
                     translateSeasonEpisodesIfNeeded(firstSeason)
                 }
@@ -202,9 +224,10 @@ class MediaDetailViewModel(
     }
 
     fun clearPreferredSource() {
-        if (mediaType != "series") return
+        val isEpisodic = mediaType.equals("series", ignoreCase = true) || mediaType.equals("anime", ignoreCase = true)
+        if (!isEpisodic) return
         viewModelScope.launch {
-            repository.clearPreferredSource(mediaId)
+            repository.clearPreferredSource(_activeMediaId.value)
         }
     }
 
@@ -213,7 +236,8 @@ class MediaDetailViewModel(
         private val mediaType: String,
         private val mediaId: String,
         private val initialTitle: String,
-        private val initialPosterUrl: String
+        private val initialPosterUrl: String,
+        private val preferredSourceAddonUrl: String = ""
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -222,7 +246,8 @@ class MediaDetailViewModel(
                 mediaType,
                 mediaId,
                 initialTitle,
-                initialPosterUrl
+                initialPosterUrl,
+                preferredSourceAddonUrl
             ) as T
         }
     }

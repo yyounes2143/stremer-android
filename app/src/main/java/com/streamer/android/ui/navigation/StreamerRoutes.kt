@@ -29,7 +29,8 @@ data class MediaDetailRoute(
     val type: String,
     val id: String,
     val title: String,
-    val posterUrl: String = ""
+    val posterUrl: String = "",
+    val sourceAddonUrl: String = ""
 )
 
 @Serializable
@@ -62,3 +63,13 @@ data class PersonDetailRoute(
     val role: String = "actor",
     val photoUrl: String = ""
 )
+
+@Serializable
+object AnimeReleasesRoute
+
+@Serializable
+data class RouterStorageRoute(
+    val openSetupDirectly: Boolean = false
+)
+
+

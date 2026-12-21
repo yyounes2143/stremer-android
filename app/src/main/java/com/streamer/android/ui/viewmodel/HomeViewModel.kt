@@ -7,20 +7,29 @@ import com.streamer.android.data.local.DownloadItemEntity
 import com.streamer.android.data.local.InstalledAddonEntity
 import com.streamer.android.data.local.WatchHistoryEntity
 import com.streamer.android.data.model.CatalogSection
+import com.streamer.android.data.model.EpisodeReleaseCardItem
+import com.streamer.android.data.model.LibraryUpdateFilter
 import com.streamer.android.data.model.MediaItem
+import com.streamer.android.data.model.TodayAnimeScheduleResult
 import com.streamer.android.data.repository.StreamerRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 sealed interface HomeCatalogUiState {
     data object Loading : HomeCatalogUiState
     data class Success(
         val featured: MediaItem?,
+        val featuredItems: List<MediaItem> = listOfNotNull(featured),
         val sections: List<CatalogSection>
     ) : HomeCatalogUiState
     data class Error(val message: String) : HomeCatalogUiState
@@ -68,6 +77,28 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
+    private val _todayAnimeSchedule = MutableStateFlow(TodayAnimeScheduleResult())
+    val todayAnimeSchedule: StateFlow<TodayAnimeScheduleResult> = _todayAnimeSchedule.asStateFlow()
+
+    private val _todayAnimeEpisodes = MutableStateFlow<List<EpisodeReleaseCardItem>>(emptyList())
+    val todayAnimeEpisodes: StateFlow<List<EpisodeReleaseCardItem>> = _todayAnimeEpisodes.asStateFlow()
+
+    private val _isLoadingTodayAnime = MutableStateFlow(false)
+    val isLoadingTodayAnime: StateFlow<Boolean> = _isLoadingTodayAnime.asStateFlow()
+
+    private val _libraryUpdates = MutableStateFlow<List<EpisodeReleaseCardItem>>(emptyList())
+    val libraryUpdates: StateFlow<List<EpisodeReleaseCardItem>> = _libraryUpdates.asStateFlow()
+
+    private val _isLoadingLibraryUpdates = MutableStateFlow(false)
+    val isLoadingLibraryUpdates: StateFlow<Boolean> = _isLoadingLibraryUpdates.asStateFlow()
+
+    private val _libraryUpdateFilter = MutableStateFlow(LibraryUpdateFilter.ALL)
+    val libraryUpdateFilter: StateFlow<LibraryUpdateFilter> = _libraryUpdateFilter.asStateFlow()
+
+    val librarySeriesCount: StateFlow<Int> = repository.favoritesFlow
+        .map { favs -> favs.count { !it.type.equals("movie", ignoreCase = true) } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
     val watchHistory: StateFlow<List<WatchHistoryEntity>> = repository.watchHistoryFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -85,7 +116,7 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
             consumedHistoryKeys.add(match.mediaKey)
 
             val epTag = if (dl.season != null && dl.episode != null) {
-                "S%02dE%02d".format(dl.season, dl.episode)
+                String.format(Locale.US, "S%02dE%02d", dl.season, dl.episode)
             } else null
             val subtitleText = listOfNotNull(
                 epTag,
@@ -116,7 +147,6 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
 
             val isLocalUri = entry.streamUrl.startsWith("content://") || entry.streamUrl.startsWith("file://")
             if (isLocalUri) {
-                // Check if any completed download matches this URI directly
                 val directDl = validDownloads.firstOrNull { it.savedUri == entry.streamUrl }
                 if (directDl != null) {
                     return@mapNotNull ContinueWatchingUiItem(
@@ -134,7 +164,6 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
                         historyEntry = entry
                     )
                 }
-                // Deleted local file — don't show a broken offline card on Home
                 return@mapNotNull null
             }
 
@@ -155,7 +184,6 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
         }
 
         // 3) Merge, sort by most recently watched, and keep 1 freshest card per movie/series
-        //    (when timestamps tie, prioritize the offline local file!)
         (startedOfflineItems + onlineItems)
             .sortedWith(
                 compareByDescending<ContinueWatchingUiItem> { it.updatedAt }
@@ -168,14 +196,109 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
     val installedAddons: StateFlow<List<InstalledAddonEntity>> = repository.installedAddonsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private var libraryUpdatesJob: Job? = null
+
     init {
         loadHome()
+        observeLibraryUpdates()
+    }
+
+    private fun observeLibraryUpdates() {
+        viewModelScope.launch {
+            combine(
+                repository.favoritesFlow,
+                repository.watchHistoryFlow
+            ) { favorites, history ->
+                val showKeys = favorites
+                    .filter { !it.type.equals("movie", ignoreCase = true) }
+                    .map { "${it.id}:${it.type}" }
+                // Track both episode IDs and >=85% completion transitions so finished episodes disappear immediately
+                val historyKeys = history.take(40).map { h ->
+                    val completed = h.durationMs > 0L && (h.positionMs * 100L >= h.durationMs * 85L)
+                    "${h.mediaId}:${h.episodeId.orEmpty()}:$completed"
+                }
+                Triple(showKeys to historyKeys, favorites, history)
+            }
+                .distinctUntilChanged { old, new -> old.first == new.first }
+                .collect { (_, favorites, history) ->
+                    val hasShows = favorites.any { !it.type.equals("movie", ignoreCase = true) }
+                    if (!hasShows) {
+                        _libraryUpdates.value = emptyList()
+                        _isLoadingLibraryUpdates.value = false
+                    } else {
+                        fetchLibraryUpdates(favorites, history, forceRefresh = false)
+                    }
+                    // Also refresh today's anime badges / completed-episode filter when library or history changes
+                    launch {
+                        loadTodayAnime(favorites, history)
+                    }
+                }
+        }
+    }
+
+    private fun fetchLibraryUpdates(
+        favorites: List<com.streamer.android.data.local.FavoriteEntity>,
+        history: List<WatchHistoryEntity>,
+        forceRefresh: Boolean
+    ) {
+        libraryUpdatesJob?.cancel()
+        libraryUpdatesJob = viewModelScope.launch {
+            _isLoadingLibraryUpdates.value = true
+            val updates = repository.loadLibraryNewEpisodes(
+                favorites = favorites,
+                history = history,
+                forceRefresh = forceRefresh
+            )
+            _libraryUpdates.value = updates
+            _isLoadingLibraryUpdates.value = false
+        }
+    }
+
+    private suspend fun loadTodayAnime(
+        favorites: List<com.streamer.android.data.local.FavoriteEntity>,
+        history: List<WatchHistoryEntity>
+    ) {
+        _isLoadingTodayAnime.value = true
+        val schedule = repository.loadTodayAnimeSchedule(favorites = favorites, history = history)
+        _todayAnimeSchedule.value = schedule
+        _todayAnimeEpisodes.value = schedule.airedToday
+        _isLoadingTodayAnime.value = false
+    }
+
+    fun setLibraryUpdateFilter(filter: LibraryUpdateFilter) {
+        _libraryUpdateFilter.value = filter
+    }
+
+    fun refreshLibraryUpdates() {
+        viewModelScope.launch {
+            val favs = repository.favoritesFlow.first()
+            val hist = repository.watchHistoryFlow.first()
+            fetchLibraryUpdates(favs, hist, forceRefresh = true)
+        }
+    }
+
+    fun refreshTodayAnime() {
+        viewModelScope.launch {
+            val favs = repository.favoritesFlow.first()
+            val hist = repository.watchHistoryFlow.first()
+            loadTodayAnime(favs, hist)
+        }
     }
 
     fun loadHome(isUserRefresh: Boolean = false) {
         viewModelScope.launch {
             if (isUserRefresh) _isRefreshing.value = true
             else _uiState.value = HomeCatalogUiState.Loading
+
+            // Refresh Today's Anime & Library Updates in parallel so they never block main catalogs
+            launch {
+                val favs = repository.favoritesFlow.first()
+                val hist = repository.watchHistoryFlow.first()
+                loadTodayAnime(favs, hist)
+            }
+            if (isUserRefresh) {
+                refreshLibraryUpdates()
+            }
 
             repository.initializeDefaults()
             val result = repository.loadHomeCatalogSections()
@@ -186,9 +309,21 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
                             "Unable to reach Stremio catalog addons. Check your connection or manage addons in Settings."
                         )
                     } else {
-                        val hero = sections.firstOrNull()?.items?.firstOrNull()
+                        val heroPool = buildList {
+                            // Interleave top items across first sections (movies + series) for a rich carousel
+                            val maxPerSec = 4
+                            for (i in 0 until maxPerSec) {
+                                sections.take(3).forEach { sec ->
+                                    sec.items.getOrNull(i)?.let { add(it) }
+                                }
+                            }
+                        }
+                            .distinctBy { "${it.type}:${it.id}" }
+                            .sortedByDescending { !it.backgroundUrl.isNullOrBlank() }
+                            .take(8)
                         _uiState.value = HomeCatalogUiState.Success(
-                            featured = hero,
+                            featured = heroPool.firstOrNull(),
+                            featuredItems = heroPool,
                             sections = sections
                         )
                     }

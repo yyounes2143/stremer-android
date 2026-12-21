@@ -9,6 +9,7 @@ import com.streamer.android.data.model.PersonCredit
 import com.streamer.android.data.model.PersonProfile
 import com.streamer.android.data.model.StremioCatalogResponse
 import com.streamer.android.data.model.StremioMetaResponse
+import com.streamer.android.data.power.putBounded
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -59,6 +60,14 @@ class MediaEnrichmentClient(
     private val personSnapshotCache = ConcurrentHashMap<String, PersonSnapshot>()
     private val personProfileCache = ConcurrentHashMap<String, PersonProfile>()
 
+    fun clearCaches() {
+        translationCache.clear()
+        localizationCache.clear()
+        similarCache.clear()
+        personSnapshotCache.clear()
+        personProfileCache.clear()
+    }
+
     suspend fun localizeDetailToArabic(detail: MediaDetail): LocalizedMediaContent = withContext(Dispatchers.IO) {
         val cacheKey = "${detail.item.type}:${detail.item.id}"
         localizationCache[cacheKey]?.let { return@withContext it }
@@ -103,7 +112,7 @@ class MediaEnrichmentClient(
             runtimeArabic = arabicRuntime,
             episodeOverviewsArabic = arabicEpOverviews
         )
-        localizationCache[cacheKey] = localized
+        localizationCache.putBounded(cacheKey, localized, MAX_LOCALIZATION_CACHE)
         localized
     }
 
@@ -211,7 +220,7 @@ class MediaEnrichmentClient(
             .take(16)
 
         if (ranked.isNotEmpty()) {
-            similarCache[cacheKey] = ranked
+            similarCache.putBounded(cacheKey, ranked, MAX_SIMILAR_CACHE)
         }
         ranked
     }
@@ -335,7 +344,7 @@ class MediaEnrichmentClient(
                 bioOriginal = bioOriginal,
                 works = sortedWorks
             )
-            personProfileCache[cacheKey] = profile
+            personProfileCache.putBounded(cacheKey, profile, MAX_PERSON_PROFILE_CACHE)
             profile
         }
     }
@@ -371,7 +380,7 @@ class MediaEnrichmentClient(
                 ?: people.firstOrNull()
 
             if (exact != null) {
-                personSnapshotCache[key] = exact
+                personSnapshotCache.putBounded(key, exact, MAX_PERSON_SNAPSHOT_CACHE)
             }
             exact
         }.getOrNull()
@@ -413,18 +422,20 @@ class MediaEnrichmentClient(
             val body = executeGet(url) ?: return@runCatching emptyList()
             val resp = json.decodeFromString<StremioCatalogResponse>(body)
             resp.metas.map { meta ->
-                val yearVal = meta.releaseInfo?.take(4)?.takeIf { it.all(Char::isDigit) }
+                val rel = meta.resolvedReleaseInfo
+                val yearVal = rel?.take(4)?.takeIf { it.all(Char::isDigit) }
                 MediaItem(
                     id = meta.id,
                     type = meta.type,
                     title = meta.name,
                     posterUrl = meta.poster,
                     backgroundUrl = meta.background ?: meta.poster,
-                    year = yearVal ?: meta.releaseInfo,
-                    rating = meta.imdbRating,
+                    year = yearVal ?: rel,
+                    rating = meta.resolvedImdbRating,
                     description = meta.description,
-                    genres = meta.genres,
-                    sourceAddonUrl = CINEMETA_BASE_URL
+                    genres = meta.resolvedGenres,
+                    sourceAddonUrl = CINEMETA_BASE_URL,
+                    imdbId = meta.resolvedImdbId
                 )
             }
         }.getOrElse { emptyList() }
@@ -450,7 +461,7 @@ class MediaEnrichmentClient(
                 }
             }.trim()
             if (translated.isNotBlank()) {
-                translationCache[clean] = translated
+                translationCache.putBounded(clean, translated, MAX_TRANSLATION_CACHE)
                 translated
             } else {
                 null
@@ -536,5 +547,11 @@ class MediaEnrichmentClient(
                 .replace("min", "دقيقة", ignoreCase = true)
                 .replace("h", "س", ignoreCase = true)
         }
+
+        private const val MAX_TRANSLATION_CACHE = 300
+        private const val MAX_LOCALIZATION_CACHE = 120
+        private const val MAX_SIMILAR_CACHE = 80
+        private const val MAX_PERSON_SNAPSHOT_CACHE = 150
+        private const val MAX_PERSON_PROFILE_CACHE = 80
     }
 }

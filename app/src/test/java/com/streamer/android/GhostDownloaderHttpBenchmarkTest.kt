@@ -24,6 +24,7 @@ class GhostDownloaderHttpBenchmarkTest {
     private class LocalRangeBenchmarkServer(
         private val payload: ByteArray,
         private val throttleFirstRangeRequest: Boolean = false,
+        private val stallFirstRangeRequestMs: Long = 0L,
         private val expirePath: String? = null
     ) : AutoCloseable {
         private val serverSocket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
@@ -97,6 +98,12 @@ class GhostDownloaderHttpBenchmarkTest {
                             }
                             out.write(respHeaders.toByteArray(StandardCharsets.US_ASCII))
 
+                            if (stallFirstRangeRequestMs > 0L && reqIdx == 0) {
+                                // Simulate a dead TCP peer that opens 206 headers then stalls silently!
+                                runCatching { out.flush() }
+                                runCatching { Thread.sleep(stallFirstRangeRequestMs) }
+                                return@use
+                            }
                             if (shouldThrottle) {
                                 // Intentionally throttle the very first range worker (~200 KB/s)
                                 // so Ghost-Downloader-3 dynamic work-stealing steals its upper half!
@@ -275,6 +282,51 @@ class GhostDownloaderHttpBenchmarkTest {
 
                 assertEquals(totalSize.toLong(), stagingFile.length())
                 assertEquals("Resumed v2 sidecar download must match exact SHA-256", expectedHash, sha256Hex(stagingFile))
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ghostDownloader_evictsHardStalledSocketAndCompletesWithExactSha256() = runBlocking {
+        val totalSize = 3 * 1024 * 1024 // 3 MB (tests 256KB write coalescing + atomic sidecar + stall eviction)
+        val payload = buildDeterministicPayload(totalSize)
+        val expectedHash = sha256Hex(payload)
+
+        val tempDir = Files.createTempDirectory("ghost_stall_evict_").toFile()
+        val stagingFile = File(tempDir, "stalled.mkv.part")
+        val sidecarFile = File(tempDir, "stalled.mkv.ranges")
+
+        try {
+            // Request #0 hangs for 20s (much longer than STALL_EVICT_MS = 6.5s) while readTimeout is 30s
+            LocalRangeBenchmarkServer(payload = payload, stallFirstRangeRequestMs = 20_000L).use { server ->
+                val client = OkHttpClient.Builder()
+                    .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                    .connectTimeout(5, TimeUnit.SECONDS)
+                    .readTimeout(30, TimeUnit.SECONDS)
+                    .build()
+                val downloader = SegmentedHttpDownloader(client, "Streamer-Test/4.9.2")
+                val t0 = System.nanoTime()
+
+                downloader.downloadMultiSegment(
+                    url = server.urlFor("/stalled.mkv"),
+                    stagingFile = stagingFile,
+                    sidecarFile = sidecarFile,
+                    totalBytes = totalSize.toLong(),
+                    requestedSegments = 6,
+                    isNetworkAvailable = { true },
+                    onProgress = {}
+                )
+
+                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                assertTrue(
+                    "Stall watchdog must evict hanging socket well before 20s server stall (took ${elapsedMs}ms)",
+                    elapsedMs < 16_000L
+                )
+                assertEquals(totalSize.toLong(), stagingFile.length())
+                assertEquals("Write-coalesced + stall-evicted output must match exact SHA-256", expectedHash, sha256Hex(stagingFile))
+                assertTrue(downloader.isStagingAlreadyComplete(stagingFile, sidecarFile, totalSize.toLong()))
             }
         } finally {
             tempDir.deleteRecursively()

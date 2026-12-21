@@ -2,6 +2,8 @@ package com.streamer.android.data.remote
 
 import com.streamer.android.data.model.AddonPresets
 import com.streamer.android.data.model.SubtitleTrack
+import com.streamer.android.data.torrent.EpisodeFilenameParser
+import com.streamer.android.data.torrent.EpisodeMatchResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -15,6 +17,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
+import java.util.Locale
 
 /**
  * Direct REST client for SubSource API v1 (https://api.subsource.net/api/v1)
@@ -61,18 +64,20 @@ class SubSourceApiClient(
         if (cleanKey.isBlank()) return@withContext Result.success(emptyList())
 
         runCatching {
-            // Stremio ID format: "tt1234567" for movies, "tt1234567:1:2" for series S01E02
+            // Stremio ID format: "tt1234567" for movies, "tt1234567:1:2" for series/anime S01E02
             val parts = stremioId.split(":")
             val imdbId = parts.firstOrNull()?.takeIf { it.startsWith("tt", ignoreCase = true) }
                 ?: return@runCatching emptyList()
-            val season = parts.getOrNull(1)?.toIntOrNull()
-            val episode = parts.getOrNull(2)?.toIntOrNull()
+            val (season, episode) = EpisodeFilenameParser.parseSeasonEpisodeFromId(stremioId)
+            val isEpisodic = mediaType.equals("series", ignoreCase = true) ||
+                mediaType.equals("anime", ignoreCase = true) ||
+                (season != null && episode != null)
 
             // 1) Look up movie/series ID on SubSource by IMDb ID
             val searchUrl = buildString {
                 append("$BASE_URL/movies/search?searchType=imdb&imdb=")
                 append(URLEncoder.encode(imdbId, "UTF-8"))
-                if (mediaType == "series" && season != null) {
+                if (isEpisodic && season != null) {
                     append("&season=$season")
                 }
             }
@@ -82,8 +87,8 @@ class SubSourceApiClient(
             val dataArr = searchRoot["data"] as? JsonArray ?: return@runCatching emptyList()
             if (dataArr.isEmpty()) return@runCatching emptyList()
 
-            // Pick matching season entry for series if multiple seasons returned
-            val chosenObj = if (mediaType == "series" && season != null) {
+            // Pick matching season entry for series/anime if multiple seasons returned
+            val chosenObj = if (isEpisodic && season != null) {
                 dataArr.mapNotNull { it as? JsonObject }.firstOrNull { obj ->
                     obj["season"]?.jsonPrimitive?.intOrNull == season ||
                         obj["title"]?.jsonPrimitive?.contentOrNull?.contains("Season $season", ignoreCase = true) == true
@@ -96,8 +101,8 @@ class SubSourceApiClient(
                 ?: chosenObj["id"]?.jsonPrimitive?.contentOrNull
                 ?: return@runCatching emptyList()
 
-            // 2) Fetch Arabic + English subtitles for that movieId
-            val subsUrl = "$BASE_URL/subtitles?movieId=${URLEncoder.encode(movieId, "UTF-8")}&language=arabic,english&limit=40"
+            // 2) Fetch up to 100 Arabic + English subtitles for that movieId so later episodes are never cut off
+            val subsUrl = "$BASE_URL/subtitles?movieId=${URLEncoder.encode(movieId, "UTF-8")}&language=arabic,english&limit=100"
             val subsBody = executeGet(subsUrl, cleanKey) ?: return@runCatching emptyList()
             val subsRoot = json.parseToJsonElement(subsBody).jsonObject
             val subsArr = subsRoot["data"] as? JsonArray ?: return@runCatching emptyList()
@@ -107,11 +112,9 @@ class SubSourceApiClient(
                 "Accept" to "*/*"
             )
 
+            // CRITICAL: Always format with Locale.US so Arabic device locales NEVER produce "s٠١e٠٢"!
             val episodeTokenPadded = if (season != null && episode != null) {
-                String.format("s%02de%02d", season, episode)
-            } else null
-            val episodeTokenShort = if (season != null && episode != null) {
-                "e${episode.toString().padStart(2, '0')}"
+                String.format(Locale.US, "s%02de%02d", season, episode)
             } else null
 
             val parsed = subsArr.mapNotNull { el ->
@@ -120,26 +123,71 @@ class SubSourceApiClient(
                     ?: obj["id"]?.jsonPrimitive?.contentOrNull
                     ?: return@mapNotNull null
                 val rawLang = obj["language"]?.jsonPrimitive?.contentOrNull ?: "unknown"
-                val releaseInfo = when (val ri = obj["releaseInfo"]) {
-                    is JsonArray -> ri.mapNotNull { it.jsonPrimitive.contentOrNull }.firstOrNull()
-                    else -> ri?.jsonPrimitive?.contentOrNull
-                }?.trim().orEmpty()
+                val allReleaseStrings = when (val ri = obj["releaseInfo"]) {
+                    is JsonArray -> ri.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }.filter { it.isNotBlank() }
+                    else -> listOfNotNull(ri?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() })
+                }
+                val commentary = obj["commentary"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val releaseInfo = allReleaseStrings.firstOrNull().orEmpty()
                 val author = obj["author"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
 
                 val normCode = AddonPresets.normalizeSubtitleLangCode(rawLang)
                 val displayLang = AddonPresets.subtitleLanguageDisplayName(rawLang)
                 val isArabic = normCode == "ara"
 
-                val releaseLower = releaseInfo.lowercase()
-                val episodeScore = when {
-                    episodeTokenPadded != null && releaseLower.contains(episodeTokenPadded) -> 2
-                    episodeTokenShort != null && releaseLower.contains(episodeTokenShort) -> 1
-                    episodeTokenPadded != null -> 0
-                    else -> 1
+                val matchScore = if (episode != null) {
+                    val candidatesToCheck = (allReleaseStrings + commentary).filter { it.isNotBlank() }
+                    var bestResult = EpisodeMatchResult.UNKNOWN
+                    for (txt in candidatesToCheck) {
+                        val lower = txt.lowercase(Locale.US)
+                        if (episodeTokenPadded != null && lower.contains(episodeTokenPadded)) {
+                            bestResult = EpisodeMatchResult.EXACT_MATCH
+                            break
+                        }
+                        val evaluated = EpisodeFilenameParser.evaluateEpisodeMatch(
+                            text = txt,
+                            targetSeason = season,
+                            targetEpisode = episode
+                        )
+                        when (evaluated) {
+                            EpisodeMatchResult.EXACT_MATCH -> {
+                                bestResult = EpisodeMatchResult.EXACT_MATCH
+                                break
+                            }
+                            EpisodeMatchResult.SEASON_PACK_CANDIDATE -> {
+                                if (bestResult != EpisodeMatchResult.EXACT_MATCH) {
+                                    bestResult = EpisodeMatchResult.SEASON_PACK_CANDIDATE
+                                }
+                            }
+                            EpisodeMatchResult.MISMATCH -> {
+                                if (bestResult == EpisodeMatchResult.UNKNOWN) {
+                                    bestResult = EpisodeMatchResult.MISMATCH
+                                }
+                            }
+                            EpisodeMatchResult.UNKNOWN -> Unit
+                        }
+                    }
+                    when (bestResult) {
+                        EpisodeMatchResult.EXACT_MATCH -> 3
+                        EpisodeMatchResult.SEASON_PACK_CANDIDATE -> 2
+                        EpisodeMatchResult.UNKNOWN -> 1
+                        EpisodeMatchResult.MISMATCH -> -1
+                    }
+                } else {
+                    1
+                }
+
+                // Strictly reject single-episode subtitles that clearly belong to a DIFFERENT episode
+                // (e.g., S01E01 when requesting S01E03) so Episode 1's subtitle NEVER leaks to other episodes!
+                if (episode != null && matchScore < 0) {
+                    return@mapNotNull null
                 }
 
                 val providerLabel = buildString {
                     append("SubSource")
+                    if (matchScore == 2 && episode != null) {
+                        append(" (Pack)")
+                    }
                     if (releaseInfo.isNotBlank()) {
                         append(" • ")
                         append(releaseInfo.take(52))
@@ -150,7 +198,7 @@ class SubSourceApiClient(
                 }
 
                 val downloadUrl = "$BASE_URL/subtitles/$subId/download"
-                episodeScore to SubtitleTrack(
+                matchScore to SubtitleTrack(
                     id = "subsource_$subId",
                     languageCode = normCode,
                     languageName = displayLang,
@@ -161,17 +209,15 @@ class SubSourceApiClient(
                 )
             }
 
-            // For series, prefer subtitles matching the exact episode (SxxEyy) first
-            val filteredOrSorted = if (episodeTokenPadded != null) {
-                val exactMatches = parsed.filter { it.first > 0 }
-                (if (exactMatches.isNotEmpty()) exactMatches else parsed)
+            // Rank exact episode matches first, then verified season-pack ZIPs (extracted per-episode by SubtitleParserEngine),
+            // then generic/unknown entries — NEVER wrong-episode entries!
+            if (episode != null) {
+                parsed
                     .sortedByDescending { it.first }
                     .map { it.second }
             } else {
                 parsed.map { it.second }
             }
-
-            filteredOrSorted
         }
     }
 

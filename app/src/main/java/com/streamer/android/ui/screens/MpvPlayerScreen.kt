@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,6 +73,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -88,12 +90,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -101,6 +108,7 @@ import com.streamer.android.data.local.UserPreferences
 import com.streamer.android.data.model.PlaybackSession
 import com.streamer.android.data.model.SubtitleTrack
 import com.streamer.android.data.model.TorrentPackFile
+import com.streamer.android.data.nas.DownloadStorageTarget
 import com.streamer.android.data.player.DecoderMode
 import com.streamer.android.data.player.MediaChapter
 import com.streamer.android.data.player.MediaChapterParser
@@ -110,6 +118,8 @@ import com.streamer.android.data.subtitle.SubtitleCue
 import com.streamer.android.data.torrent.EpisodeFilenameParser
 import com.streamer.android.data.torrent.TorrentStreamState
 import com.streamer.android.ui.components.BadgePill
+import com.streamer.android.ui.components.DownloadDestinationSheet
+import com.streamer.android.ui.components.RouterDestinationSummary
 import com.streamer.android.ui.i18n.LocalAppStrings
 import com.streamer.android.ui.theme.CinemaIndigo
 import com.streamer.android.ui.theme.CyanAccent
@@ -139,9 +149,15 @@ fun CinemaMpvPlayerSurface(
     repository: StreamerRepository,
     session: PlaybackSession,
     extractedHash: String?,
-    streamUrl: String,
+    streamUrl: String?,
     prefs: UserPreferences,
+    torrentState: TorrentStreamState,
     torrentTelemetry: TorrentStreamState.Ready?,
+    activeTorrentEngineId: String,
+    torrentFallbackReason: String?,
+    isResolvingDebrid: Boolean,
+    resolutionError: String?,
+    onRetryResolution: () -> Unit,
     onToggleRotate: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -150,6 +166,19 @@ fun CinemaMpvPlayerSurface(
     val strings = LocalAppStrings.current
     val isArabic = strings.isArabic
     val scope = rememberCoroutineScope()
+    val routerDestination = remember(prefs) {
+        RouterDestinationSummary.fromPreferences(prefs)
+    }
+    var pendingDownloadLabel by remember { mutableStateOf("") }
+    var pendingDownloadDispatch by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    val requestDownload: (String, (String) -> Unit) -> Unit = { label, dispatch ->
+        if (routerDestination.isReady) {
+            pendingDownloadLabel = label
+            pendingDownloadDispatch = dispatch
+        } else {
+            dispatch(DownloadStorageTarget.PHONE)
+        }
+    }
 
     val packFiles by remember(extractedHash) {
         if (extractedHash != null) repository.observePackVideoFiles(extractedHash) else flowOf(emptyList())
@@ -173,14 +202,32 @@ fun CinemaMpvPlayerSurface(
 
     val decoderMode = remember(prefs.playerDecoderMode) { DecoderMode.fromId(prefs.playerDecoderMode) }
 
-    // Single native libmpv surface instance retained cleanly for the lifetime of this player screen
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isLocalMedia = remember(session, streamUrl) {
+        session.isLocalOffline || (streamUrl != null && StreamerMpvSurfaceView.isLocalPath(streamUrl))
+    }
+    val isLoopbackTorrentSession = remember(session, extractedHash, streamUrl) {
+        !session.isRouterNasStream && (
+            extractedHash != null ||
+                (streamUrl != null && StreamerMpvSurfaceView.isLoopbackStreamUrl(streamUrl))
+            )
+    }
+
+    // Single native libmpv surface instance retained cleanly for the lifetime of this player screen.
+    // Initializes IMMEDIATELY in parallel while torrent metadata resolves so loadMedia() fires with 0ms GPU init overhead!
     val mpvView = remember(context) {
         StreamerMpvSurfaceView(context).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            initializeEngine(decoderMode, prefs)
+            initializeEngine(
+                decoderMode = decoderMode,
+                prefs = prefs,
+                isLocalOffline = isLocalMedia,
+                isRouterNasStream = session.isRouterNasStream,
+                isLoopbackStream = isLoopbackTorrentSession
+            )
         }
     }
     val mpvState by mpvView.state.collectAsStateWithLifecycle()
@@ -192,9 +239,9 @@ fun CinemaMpvPlayerSurface(
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
 
     // Chapters: prefer native libmpv chapter-list, fallback to MediaChapterParser
-    var parsedFallbackChapters by remember(streamUrl) { mutableStateOf<List<MediaChapter>>(emptyList()) }
+    var parsedFallbackChapters by remember(session) { mutableStateOf<List<MediaChapter>>(emptyList()) }
     val chapters = if (mpvState.chapters.isNotEmpty()) mpvState.chapters else parsedFallbackChapters
-    var dismissedSkipChapterIdx by remember(streamUrl) { mutableIntStateOf(-1) }
+    var dismissedSkipChapterIdx by remember(session) { mutableIntStateOf(-1) }
 
     // Scrubbing, Horizontal Swipe-to-Seek, 2x Hold & Center Double-Tap Pulse
     var isScrubbing by remember { mutableStateOf(false) }
@@ -203,10 +250,11 @@ fun CinemaMpvPlayerSurface(
     var horizontalSwipeTargetMs by remember { mutableLongStateOf(0L) }
     var horizontalSwipeDeltaMs by remember { mutableLongStateOf(0L) }
     var smoothPosMs by remember(session) { mutableLongStateOf(session.startPositionMs) }
-    var seekLockUntilMs by remember(session) { mutableLongStateOf(0L) }
-    var pendingRelativeSeekTargetMs by remember(session) { mutableStateOf<Long?>(null) }
-    var pendingRelativeSeekDeltaMs by remember(session) { mutableLongStateOf(0L) }
+    val seekAccumulator = remember(session) { RelativeSeekAccumulator() }
     var relativeSeekCommitJob by remember(session) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var directionalSeekDeltaSec by remember(session) { mutableLongStateOf(0L) }
+    var directionalSeekToken by remember(session) { mutableIntStateOf(0) }
+    var controlsInteractionToken by remember(session) { mutableIntStateOf(0) }
     var isLongPress2x by remember { mutableStateOf(false) }
     var centerPulseVisible by remember { mutableStateOf(false) }
     var centerPulseIsPlaying by remember { mutableStateOf(true) }
@@ -221,31 +269,27 @@ fun CinemaMpvPlayerSurface(
     var isSwitchingEpisode by remember { mutableStateOf(false) }
 
     val triggerDebouncedRelativeSeek: (Long) -> Unit = { stepMs ->
+        val now = System.currentTimeMillis()
         val dur = mpvView.getDurationMs()
-        val basePos = pendingRelativeSeekTargetMs ?: mpvView.getCurrentPositionMs()
-        val rawTarget = (basePos + stepMs).coerceAtLeast(0L)
-        val clampedTarget = if (dur > 0L) rawTarget.coerceAtMost(dur) else rawTarget
-        pendingRelativeSeekTargetMs = clampedTarget
-        pendingRelativeSeekDeltaMs += stepMs
-        val totalSec = pendingRelativeSeekDeltaMs / 1000L
-        seekLockUntilMs = System.currentTimeMillis() + 650L
+        val (clampedTarget, totalDeltaMs) = seekAccumulator.accumulateStep(
+            stepMs = stepMs,
+            livePositionMs = mpvView.getCurrentPositionMs(),
+            durationMs = dur,
+            nowMs = now
+        )
         smoothPosMs = clampedTarget
-        seekFeedbackText = if (totalSec >= 0L) "+${totalSec}s ⏩" else "⏪ ${totalSec}s"
+        directionalSeekDeltaSec = totalDeltaMs / 1000L
+        directionalSeekToken++
+        controlsInteractionToken++
         relativeSeekCommitJob?.cancel()
-        val isLocal = session.isLocalOffline ||
-            streamUrl.startsWith("content://", ignoreCase = true) ||
-            streamUrl.startsWith("file://", ignoreCase = true)
-        if (isLocal) {
-            mpvView.seekToMs(clampedTarget)
-            pendingRelativeSeekTargetMs = null
-            pendingRelativeSeekDeltaMs = 0L
+        if (isLocalMedia || session.isRouterNasStream) {
+            val commitTarget = seekAccumulator.consumeCommitTarget(now) ?: clampedTarget
+            mpvView.seekToMs(commitTarget)
         } else {
             relativeSeekCommitJob = scope.launch {
-                delay(220L)
-                val commitTarget = pendingRelativeSeekTargetMs ?: return@launch
-                pendingRelativeSeekTargetMs = null
-                pendingRelativeSeekDeltaMs = 0L
-                seekLockUntilMs = System.currentTimeMillis() + 650L
+                delay(180L)
+                val commitNow = System.currentTimeMillis()
+                val commitTarget = seekAccumulator.consumeCommitTarget(commitNow) ?: return@launch
                 mpvView.seekToMs(commitTarget)
             }
         }
@@ -297,32 +341,34 @@ fun CinemaMpvPlayerSurface(
         }
     }
 
-    // Track whether the current stream has rendered its first ready frame (separates initial load from seek rebuffering)
-    var hasEverReachedReady by remember(streamUrl) { mutableStateOf(false) }
-    var startupElapsedMs by remember(streamUrl) { mutableLongStateOf(0L) }
+    // Track whether the current session has rendered its first ready frame (single continuous timer across connect -> open -> frame 1)
+    var hasEverReachedReady by remember(session) { mutableStateOf(false) }
+    var startupElapsedMs by remember(session) { mutableLongStateOf(0L) }
+    val effectiveError = resolutionError ?: (torrentState as? TorrentStreamState.Error)?.message ?: mpvState.errorMessage
 
-    LaunchedEffect(mpvState.isBuffering, mpvState.durationMs, mpvState.positionMs, mpvState.isPlaying) {
-        if (!hasEverReachedReady &&
+    LaunchedEffect(streamUrl, mpvState.isBuffering, mpvState.durationMs, mpvState.positionMs, mpvState.isPlaying) {
+        if (!hasEverReachedReady && !streamUrl.isNullOrBlank() &&
             ((!mpvState.isBuffering && mpvState.durationMs > 0L) || mpvState.positionMs > 0L)
         ) {
             hasEverReachedReady = true
         }
     }
 
-    LaunchedEffect(streamUrl, hasEverReachedReady, mpvState.errorMessage) {
-        if (hasEverReachedReady || mpvState.errorMessage != null) return@LaunchedEffect
+    LaunchedEffect(session, hasEverReachedReady, effectiveError) {
+        if (hasEverReachedReady || effectiveError != null) return@LaunchedEffect
         val t0 = System.currentTimeMillis()
-        while (!hasEverReachedReady && mpvState.errorMessage == null) {
+        while (!hasEverReachedReady && effectiveError == null) {
             startupElapsedMs = System.currentTimeMillis() - t0
             delay(100L)
         }
     }
 
-    // Load media into native libmpv whenever streamUrl changes
+    // Load media into native libmpv immediately once streamUrl becomes ready
     LaunchedEffect(streamUrl) {
+        val url = streamUrl ?: return@LaunchedEffect
         smoothPosMs = session.startPositionMs
         mpvView.loadMedia(
-            streamUrl = streamUrl,
+            streamUrl = url,
             startPositionMs = session.startPositionMs,
             headers = session.proxyHeaders
         )
@@ -332,10 +378,11 @@ fun CinemaMpvPlayerSurface(
     // libmpv natively reads MKV/MP4 chapters from the active stream without extra requests!)
     LaunchedEffect(streamUrl) {
         parsedFallbackChapters = emptyList()
-        val isLocalFile = streamUrl.startsWith("file://", ignoreCase = true) ||
-            streamUrl.startsWith("content://", ignoreCase = true)
+        val url = streamUrl ?: return@LaunchedEffect
+        val isLocalFile = url.startsWith("file://", ignoreCase = true) ||
+            url.startsWith("content://", ignoreCase = true)
         if (isLocalFile) {
-            val parsed = MediaChapterParser.extractChapters(context, streamUrl, session.proxyHeaders)
+            val parsed = MediaChapterParser.extractChapters(context, url, session.proxyHeaders)
             if (parsed.isNotEmpty()) {
                 parsedFallbackChapters = parsed
             }
@@ -363,30 +410,71 @@ fun CinemaMpvPlayerSurface(
         mpvView.applySubtitleStyle(prefs, subtitleDelayMs)
     }
 
-    // Poll exact smooth position (every 120ms) for accurate external subtitle sync & save watch progress
+    // Poll exact smooth position (120ms while playing/scrubbing; relaxed 650ms while paused to save battery)
     LaunchedEffect(mpvView, session) {
         var tick = 0
+        var lastSavedPosMs = -1L
         while (true) {
+            val activeNow = mpvView.state.value.isPlaying || isScrubbing || isHorizontalSwiping
             val livePos = mpvView.getCurrentPositionMs()
             val liveDur = mpvView.getDurationMs()
-            if (!isScrubbing && !isHorizontalSwiping && System.currentTimeMillis() >= seekLockUntilMs) {
-                smoothPosMs = livePos
+            if (!isScrubbing && !isHorizontalSwiping && !seekAccumulator.isLocked(System.currentTimeMillis())) {
+                if (smoothPosMs != livePos) {
+                    smoothPosMs = livePos
+                }
             }
-            tick++
-            if (tick % 45 == 0 && liveDur > 0L) {
-                repository.saveWatchProgress(
-                    mediaId = session.mediaId,
-                    episodeId = session.episodeId.ifBlank { null },
-                    type = session.mediaType,
-                    title = session.title,
-                    subtitle = session.subtitleLabel.ifBlank { null },
-                    posterUrl = session.posterUrl.ifBlank { null },
-                    streamUrl = session.magnetUrl ?: session.streamUrl,
-                    positionMs = livePos,
-                    durationMs = liveDur
-                )
+            if (activeNow) {
+                tick++
+                if (tick % 45 == 0 && liveDur > 0L && livePos != lastSavedPosMs) {
+                    lastSavedPosMs = livePos
+                    repository.saveWatchProgress(
+                        mediaId = session.mediaId,
+                        episodeId = session.episodeId.ifBlank { null },
+                        type = session.mediaType,
+                        title = session.title,
+                        subtitle = session.subtitleLabel.ifBlank { null },
+                        posterUrl = session.posterUrl.ifBlank { null },
+                        streamUrl = session.magnetUrl ?: session.streamUrl,
+                        positionMs = livePos,
+                        durationMs = liveDur
+                    )
+                }
+                delay(120L)
+            } else {
+                delay(650L)
             }
-            delay(120L)
+        }
+    }
+
+    // Auto-pause & save watch progress when app goes to background or screen locks (saves battery & codec power)
+    DisposableEffect(lifecycleOwner, mpvView, session) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                val pos = mpvView.getCurrentPositionMs()
+                val dur = mpvView.getDurationMs()
+                if (mpvView.state.value.isPlaying) {
+                    mpvView.setPlaying(false)
+                }
+                if (dur > 0L) {
+                    scope.launch {
+                        repository.saveWatchProgress(
+                            mediaId = session.mediaId,
+                            episodeId = session.episodeId.ifBlank { null },
+                            type = session.mediaType,
+                            title = session.title,
+                            subtitle = session.subtitleLabel.ifBlank { null },
+                            posterUrl = session.posterUrl.ifBlank { null },
+                            streamUrl = session.magnetUrl ?: session.streamUrl,
+                            positionMs = pos,
+                            durationMs = dur
+                        )
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -419,13 +507,15 @@ fun CinemaMpvPlayerSurface(
     // active unless a user-saved local subtitle exists or the user selects an external subtitle!
     LaunchedEffect(session.mediaId, session.episodeId, session.downloadId) {
         val savedLocalTracks = if (!session.downloadId.isNullOrBlank()) {
-            repository.getSubtitlesForDownload(session.downloadId).map { sub ->
+            val savedList = repository.getSubtitlesForDownload(session.downloadId)
+            savedList.mapIndexed { idx, sub ->
+                val numTag = if (savedList.size > 1) "#${idx + 1} • " else ""
                 SubtitleTrack(
                     id = "offline_sub_${sub.id}",
                     languageCode = sub.languageCode,
                     languageName = sub.languageName,
                     url = sub.savedUri,
-                    providerName = if (isArabic) "محفوظة (${sub.providerName})" else "Saved (${sub.providerName})",
+                    providerName = if (isArabic) "محفوظة ($numTag${sub.providerName})" else "Saved ($numTag${sub.providerName})",
                     isArabic = sub.languageCode.startsWith("ar", ignoreCase = true) || sub.languageName.contains("عرب"),
                     isLocalFile = true
                 )
@@ -434,12 +524,31 @@ fun CinemaMpvPlayerSurface(
             emptyList()
         }
 
-        if (savedLocalTracks.isNotEmpty()) {
-            availableSubtitles = savedLocalTracks
-            val defaultLocal = savedLocalTracks.first()
+        val routerSidecars = session.routerSidecarSubtitles
+        val combinedInitialTracks = (savedLocalTracks + routerSidecars).distinctBy { it.id }
+
+        if (combinedInitialTracks.isNotEmpty()) {
+            availableSubtitles = combinedInitialTracks
+            val defaultLocal = combinedInitialTracks.firstOrNull { it.isArabic } ?: combinedInitialTracks.first()
             if (activeSubtitleId == null) {
+                // Never compete with Frame-1 video startup over the router link when loading sidecar SRTs!
+                if (!defaultLocal.isLocalFile && session.isRouterNasStream) {
+                    val waitStart = System.currentTimeMillis()
+                    while (!hasEverReachedReady && System.currentTimeMillis() - waitStart < 700L) {
+                        delay(60L)
+                    }
+                }
                 isLoadingSub = true
-                repository.subtitleParser.loadAndParseLocalUri(context, Uri.parse(defaultLocal.url)).onSuccess { cues ->
+                val parsedRes = if (defaultLocal.isLocalFile) {
+                    repository.subtitleParser.loadAndParseLocalUri(context, Uri.parse(defaultLocal.url))
+                } else {
+                    repository.subtitleParser.fetchAndParseUrl(
+                        url = defaultLocal.url,
+                        extraHeaders = defaultLocal.extraHeaders,
+                        videoFileName = session.title
+                    )
+                }
+                parsedRes.onSuccess { cues ->
                     parsedExternalCues = cues
                     activeSubtitleId = defaultLocal.id
                     mpvView.disableSubtitles()
@@ -450,15 +559,18 @@ fun CinemaMpvPlayerSurface(
         }
 
         val targetSubId = session.episodeId.ifBlank { session.mediaId }
-        val cachedOnline = if (targetSubId.isNotBlank()) {
+        val cachedOnline = if (!session.isRouterNasStream && targetSubId.isNotBlank()) {
             repository.getCachedSubtitles(session.mediaType, targetSubId)
         } else {
             null
         }
 
-        // Never compete with libmpv Frame-1 network fetch: wait for ready frame (or 2.2s cap) if not already cached!
+        // Never wake up Wi-Fi/cellular radio during offline downloaded playback (manual refresh button still works!)
+        // For online streams, never compete with Frame-1 fetch: wait for ready frame (or 2.2s cap) if uncached.
         val fetchedOnline = if (cachedOnline != null) {
             cachedOnline
+        } else if (session.isLocalOffline || session.isRouterNasStream) {
+            emptyList()
         } else {
             val waitStart = System.currentTimeMillis()
             while (!hasEverReachedReady && System.currentTimeMillis() - waitStart < 2_200L) {
@@ -469,7 +581,7 @@ fun CinemaMpvPlayerSurface(
             }.getOrDefault(emptyList())
         }
 
-        availableSubtitles = (savedLocalTracks + fetchedOnline).distinctBy { it.id }
+        availableSubtitles = (combinedInitialTracks + fetchedOnline).distinctBy { it.id }
 
         // Only auto-pick online subtitle if no saved subtitle AND no embedded Arabic track is already playing in libass
         val autoPick = fetchedOnline.firstOrNull { it.languageCode == prefs.preferredSubtitleLang }
@@ -484,7 +596,13 @@ fun CinemaMpvPlayerSurface(
             }
             if (!hasEmbeddedArabicActive && activeSubtitleId == null) {
                 isLoadingSub = true
-                repository.subtitleParser.fetchAndParseUrl(autoPick.url, autoPick.extraHeaders).onSuccess { cues ->
+                repository.subtitleParser.fetchAndParseUrl(
+                    url = autoPick.url,
+                    extraHeaders = autoPick.extraHeaders,
+                    targetSeason = session.season,
+                    targetEpisode = session.episode,
+                    videoFileName = session.title
+                ).onSuccess { cues ->
                     parsedExternalCues = cues
                     activeSubtitleId = autoPick.id
                     mpvView.disableSubtitles()
@@ -558,19 +676,19 @@ fun CinemaMpvPlayerSurface(
     }
 
     val triggerNextEpisode: () -> Unit = {
-        if (!isSwitchingEpisode && session.mediaType == "series") {
+        if (!isSwitchingEpisode && (session.mediaType == "series" || session.isRouterNasStream)) {
             scope.launch {
                 isSwitchingEpisode = true
                 saveCurrentProgressBeforeSwitch()
-                episodeSwitchFeedback = if (session.isLocalOffline) {
-                    if (isArabic) "جاري فتح الحلقة المحمّلة التالية..." else "Loading next downloaded episode..."
-                } else {
-                    if (isArabic) "جاري تجهيز الحلقة التالية من نفس المصدر..." else "Loading next episode from same source..."
+                episodeSwitchFeedback = when {
+                    session.isRouterNasStream -> if (isArabic) "جاري فتح الفيديو التالي من القرص..." else "Loading next video from Router HDD..."
+                    session.isLocalOffline -> if (isArabic) "جاري فتح الحلقة المحمّلة التالية..." else "Loading next downloaded episode..."
+                    else -> if (isArabic) "جاري تجهيز الحلقة التالية من نفس المصدر..." else "Loading next episode from same source..."
                 }
-                val result = if (session.isLocalOffline) {
-                    repository.resolveNextOfflineEpisodeSession(session)
-                } else {
-                    repository.resolveNextEpisodeSession(session)
+                val result = when {
+                    session.isRouterNasStream -> repository.resolveAdjacentRouterEpisodeSession(session, +1)
+                    session.isLocalOffline -> repository.resolveNextOfflineEpisodeSession(session)
+                    else -> repository.resolveNextEpisodeSession(session)
                 }
                 result.fold(
                     onSuccess = { nextSession ->
@@ -588,19 +706,19 @@ fun CinemaMpvPlayerSurface(
     }
 
     val triggerPreviousEpisode: () -> Unit = {
-        if (!isSwitchingEpisode && session.mediaType == "series") {
+        if (!isSwitchingEpisode && (session.mediaType == "series" || session.isRouterNasStream)) {
             scope.launch {
                 isSwitchingEpisode = true
                 saveCurrentProgressBeforeSwitch()
-                episodeSwitchFeedback = if (session.isLocalOffline) {
-                    if (isArabic) "جاري فتح الحلقة المحمّلة السابقة..." else "Loading previous downloaded episode..."
-                } else {
-                    if (isArabic) "جاري تجهيز الحلقة السابقة من نفس المصدر..." else "Loading previous episode..."
+                episodeSwitchFeedback = when {
+                    session.isRouterNasStream -> if (isArabic) "جاري فتح الفيديو السابق من القرص..." else "Loading previous video from Router HDD..."
+                    session.isLocalOffline -> if (isArabic) "جاري فتح الحلقة المحمّلة السابقة..." else "Loading previous downloaded episode..."
+                    else -> if (isArabic) "جاري تجهيز الحلقة السابقة من نفس المصدر..." else "Loading previous episode..."
                 }
-                val result = if (session.isLocalOffline) {
-                    repository.resolvePreviousOfflineEpisodeSession(session)
-                } else {
-                    repository.resolvePreviousEpisodeSession(session)
+                val result = when {
+                    session.isRouterNasStream -> repository.resolveAdjacentRouterEpisodeSession(session, -1)
+                    session.isLocalOffline -> repository.resolvePreviousOfflineEpisodeSession(session)
+                    else -> repository.resolvePreviousEpisodeSession(session)
                 }
                 result.fold(
                     onSuccess = { prevSession ->
@@ -660,6 +778,7 @@ fun CinemaMpvPlayerSurface(
     // Auto-hide controls after 4.5s while playing (paused while scrubbing, holding 2x, or any sheet is open)
     LaunchedEffect(
         controlsVisible,
+        controlsInteractionToken,
         mpvState.isPlaying,
         isScrubbing,
         isLongPress2x,
@@ -687,6 +806,13 @@ fun CinemaMpvPlayerSurface(
         ) {
             delay(4500L)
             controlsVisible = false
+        }
+    }
+
+    LaunchedEffect(directionalSeekToken) {
+        if (directionalSeekToken > 0) {
+            delay(1_050L)
+            directionalSeekDeltaSec = 0L
         }
     }
 
@@ -723,7 +849,7 @@ fun CinemaMpvPlayerSurface(
     val isPlaying = mpvState.isPlaying
     val isBuffering = mpvState.isBuffering
     val isEnded = mpvState.isEnded
-    val playbackError = mpvState.errorMessage
+    val playbackError = effectiveError
 
     val activeSubtitleText = remember(
         parsedExternalCues,
@@ -761,6 +887,7 @@ fun CinemaMpvPlayerSurface(
             factory = { mpvView },
             update = { view ->
                 view.setAspectResizeMode(resizeMode)
+                view.keepScreenOn = mpvState.isPlaying && !mpvState.isEnded
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -790,7 +917,8 @@ fun CinemaMpvPlayerSurface(
                 horizontalSwipeDeltaMs = deltaMs
             },
             onHorizontalSwipeCommit = { finalTarget ->
-                seekLockUntilMs = System.currentTimeMillis() + 600L
+                relativeSeekCommitJob?.cancel()
+                seekAccumulator.lockExplicitSeek(finalTarget, System.currentTimeMillis())
                 smoothPosMs = finalTarget
                 mpvView.seekToMs(finalTarget, exact = true)
                 isHorizontalSwiping = false
@@ -808,6 +936,19 @@ fun CinemaMpvPlayerSurface(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Directional Left/Right Multi-Tap ±10s Seek Feedback (forced LTR so +10s is always Right and -10s always Left)
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                DirectionalSeekFeedbackBadge(
+                    deltaSec = directionalSeekDeltaSec,
+                    visible = directionalSeekDeltaSec != 0L && !isLocked && !isHorizontalSwiping,
+                    modifier = Modifier
+                        .align(if (directionalSeekDeltaSec >= 0L) Alignment.CenterEnd else Alignment.CenterStart)
+                        .padding(horizontal = 44.dp)
+                )
+            }
+        }
 
         // Subtle Center Double-Tap Play/Pause Pulse (shown only when controls are hidden)
         InstantCenterPlayPausePulse(
@@ -865,19 +1006,30 @@ fun CinemaMpvPlayerSurface(
             }
         }
 
-        // Live Startup Stage HUD before first frame; compact spinner during mid-playback seek rebuffering
-        if (isBuffering && playbackError == null) {
+        // Single Unified Live Startup Stage HUD before first frame; compact spinner during mid-playback seek rebuffering
+        if ((streamUrl == null || isBuffering) && playbackError == null) {
             if (!hasEverReachedReady) {
                 val startupStage = when {
                     durationMs > 0L -> 3
-                    startupElapsedMs >= 700L || torrentTelemetry != null -> 2
+                    streamUrl != null || torrentTelemetry != null -> 2
                     else -> 1
                 }
-                val engineBadge = when {
-                    torrentTelemetry != null && torrentTelemetry.fileName.contains("TorrServ", ignoreCase = true) -> "MPV • TorrServer"
-                    torrentTelemetry != null -> "MPV • BitTorrent"
-                    session.isLocalOffline -> "MPV • Offline"
-                    else -> "MPV • Direct"
+                val engineBadge = resolvePlayerEngineBadge(
+                    playerLabel = "MPV",
+                    isLocalOffline = session.isLocalOffline,
+                    isRouterNasStream = session.isRouterNasStream,
+                    isTorrentMode = extractedHash != null,
+                    activeTorrentEngineId = activeTorrentEngineId,
+                    torrentTelemetry = torrentTelemetry
+                )
+                val statusDetail = when {
+                    isResolvingDebrid -> if (isArabic) "جاري فك الرابط عبر Debrid..." else "Resolving Debrid link..."
+                    streamUrl == null && torrentState is TorrentStreamState.Connecting -> torrentState.message
+                    streamUrl == null && torrentState is TorrentStreamState.Buffering -> torrentState.fileName
+                    else -> null
+                }
+                val fallbackNotice = torrentFallbackReason?.takeIf { extractedHash != null }?.let { reason ->
+                    if (isArabic) "التشغيل عبر البديل: $reason" else "Fallback: $reason"
                 }
                 PlayerStartupStageHud(
                     isArabic = isArabic,
@@ -885,16 +1037,22 @@ fun CinemaMpvPlayerSurface(
                     stageIndex = startupStage,
                     elapsedMs = startupElapsedMs,
                     torrentTelemetry = torrentTelemetry,
+                    statusDetail = statusDetail,
+                    fallbackNotice = fallbackNotice,
                     alternateEngineLabel = if (isArabic) "التبديل إلى ExoPlayer" else "Switch to ExoPlayer",
                     onSwitchEngine = {
                         scope.launch { repository.setPlayerEngine("EXO") }
                     },
                     onReconnect = {
-                        mpvView.loadMedia(
-                            streamUrl = streamUrl,
-                            startPositionMs = smoothPosMs,
-                            headers = session.proxyHeaders
-                        )
+                        if (streamUrl.isNullOrBlank()) {
+                            onRetryResolution()
+                        } else {
+                            mpvView.loadMedia(
+                                streamUrl = streamUrl,
+                                startPositionMs = smoothPosMs,
+                                headers = session.proxyHeaders
+                            )
+                        }
                     },
                     modifier = Modifier.align(Alignment.Center)
                 )
@@ -1141,6 +1299,8 @@ fun CinemaMpvPlayerSurface(
             if (targetNext != null && activeChapter != null) {
                 Surface(
                     onClick = {
+                        relativeSeekCommitJob?.cancel()
+                        seekAccumulator.lockExplicitSeek(targetNext.startMs, System.currentTimeMillis())
                         smoothPosMs = targetNext.startMs
                         mpvView.seekToMs(targetNext.startMs, exact = true)
                         seekFeedbackText = "⏭ ${targetNext.title}"
@@ -1274,15 +1434,31 @@ fun CinemaMpvPlayerSurface(
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
                             }
-                            if (session.isLocalOffline) {
+                            val nasStats by repository.routerStreamStatsFlow.collectAsStateWithLifecycle()
+                            if (session.isRouterNasStream) {
+                                val speedPart = if (nasStats.currentReadSpeedBps > 0L) {
+                                    " • ${formatSpeed(nasStats.currentReadSpeedBps)}"
+                                } else ""
+                                val bufMb = (nasStats.bufferFillBytes / (1024L * 1024L)).coerceAtLeast(0L)
+                                BadgePill(
+                                    text = "HDD ${nasStats.protocol.key}$speedPart • ${bufMb}MB",
+                                    containerColor = EmeraldContainer.copy(alpha = 0.85f),
+                                    contentColor = EmeraldVerified
+                                )
+                            } else if (session.isLocalOffline) {
                                 BadgePill(
                                     text = if (isArabic) "محمّل" else "Offline",
                                     containerColor = EmeraldContainer.copy(alpha = 0.85f),
                                     contentColor = EmeraldVerified
                                 )
                             } else if (torrentTelemetry != null) {
+                                val p2pLabel = if (torrentTelemetry.downloadSpeedBps > 0L) {
+                                    "P2P • ${torrentTelemetry.seeds} • ${formatSpeed(torrentTelemetry.downloadSpeedBps)}"
+                                } else {
+                                    "P2P • ${torrentTelemetry.seeds}"
+                                }
                                 BadgePill(
-                                    text = "P2P • ${torrentTelemetry.seeds}",
+                                    text = p2pLabel,
                                     containerColor = EmeraldContainer.copy(alpha = 0.85f),
                                     contentColor = EmeraldVerified
                                 )
@@ -1292,6 +1468,43 @@ fun CinemaMpvPlayerSurface(
                                 containerColor = CinemaIndigo.copy(alpha = 0.35f),
                                 contentColor = CyanAccent
                             )
+                        }
+                    }
+
+                    // Active Chapter Pill in Top Bar (keeps center video & subtitles completely clear!)
+                    if (activeChapter != null && chapters.isNotEmpty()) {
+                        Surface(
+                            onClick = {
+                                controlsInteractionToken++
+                                showChaptersSheet = true
+                            },
+                            color = Color(0x88101626),
+                            shape = RoundedCornerShape(21.dp),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                            modifier = Modifier
+                                .height(40.dp)
+                                .widthIn(max = 136.dp)
+                                .testTag("player_current_chapter_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Bookmarks,
+                                    contentDescription = if (isArabic) "الفصل الحالي" else "Current chapter",
+                                    tint = CyanAccent,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = activeChapter.title,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
 
@@ -1368,91 +1581,102 @@ fun CinemaMpvPlayerSurface(
                     )
                 }
 
-                // Center Transport Controls (hidden while Error Card is displayed)
-                if (playbackError == null) {
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(22.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (chapters.size > 1) {
-                            val prevCh = activeChapter?.let { ch -> chapters.getOrNull(ch.index - 1) }
-                            GlassCircleIconButton(
-                                icon = Icons.Filled.SkipPrevious,
-                                contentDescription = if (isArabic) "الفصل السابق" else "Previous chapter",
-                                size = 44.dp,
-                                iconSize = 22.dp,
-                                tint = if (prevCh != null) Color.White else Color.White.copy(alpha = 0.35f),
-                                onClick = {
-                                    val target = prevCh ?: activeChapter
-                                    if (target != null) {
-                                        smoothPosMs = target.startMs
-                                        mpvView.seekToMs(target.startMs, exact = true)
-                                        seekFeedbackText = "⏮ ${target.title}"
-                                    }
-                                },
-                                modifier = Modifier.testTag("player_prev_chapter_button")
-                            )
-                        }
-
-                        GlassCircleIconButton(
-                            icon = Icons.Filled.Replay10,
-                            contentDescription = "Rewind 10s",
-                            size = 54.dp,
-                            iconSize = 30.dp,
-                            onClick = {
-                                triggerDebouncedRelativeSeek(-10_000L)
-                            },
-                            modifier = Modifier.testTag("player_replay_10")
-                        )
-
-                        Surface(
-                            onClick = { mpvView.togglePlayPause() },
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primary,
-                            border = BorderStroke(2.dp, Color.White.copy(alpha = 0.32f)),
-                            modifier = Modifier
-                                .size(72.dp)
-                                .testTag("player_play_pause")
+                // Center Transport Controls (hidden behind Startup HUD until Frame 1 renders)
+                if (playbackError == null && hasEverReachedReady) {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalArrangement = Arrangement.spacedBy(22.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    contentDescription = if (isPlaying) "Pause" else "Play",
-                                    tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(40.dp)
+                            if (chapters.size > 1) {
+                                val prevCh = activeChapter?.let { ch -> chapters.getOrNull(ch.index - 1) }
+                                GlassCircleIconButton(
+                                    icon = Icons.Filled.SkipPrevious,
+                                    contentDescription = if (isArabic) "الفصل السابق" else "Previous chapter",
+                                    size = 44.dp,
+                                    iconSize = 22.dp,
+                                    tint = if (prevCh != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                    onClick = {
+                                        val target = prevCh ?: activeChapter
+                                        if (target != null) {
+                                            controlsInteractionToken++
+                                            relativeSeekCommitJob?.cancel()
+                                            seekAccumulator.lockExplicitSeek(target.startMs, System.currentTimeMillis())
+                                            smoothPosMs = target.startMs
+                                            mpvView.seekToMs(target.startMs, exact = true)
+                                            seekFeedbackText = "⏮ ${target.title}"
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("player_prev_chapter_button")
                                 )
                             }
-                        }
 
-                        GlassCircleIconButton(
-                            icon = Icons.Filled.Forward10,
-                            contentDescription = "Forward 10s",
-                            size = 54.dp,
-                            iconSize = 30.dp,
-                            onClick = {
-                                triggerDebouncedRelativeSeek(10_000L)
-                            },
-                            modifier = Modifier.testTag("player_forward_10")
-                        )
-
-                        if (chapters.size > 1) {
-                            val nextCh = nextChapterAfterActive
                             GlassCircleIconButton(
-                                icon = Icons.Filled.SkipNext,
-                                contentDescription = if (isArabic) "الفصل التالي" else "Next chapter",
-                                size = 44.dp,
-                                iconSize = 22.dp,
-                                tint = if (nextCh != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                icon = Icons.Filled.Replay10,
+                                contentDescription = "Rewind 10s",
+                                size = 54.dp,
+                                iconSize = 30.dp,
                                 onClick = {
-                                    if (nextCh != null) {
-                                        smoothPosMs = nextCh.startMs
-                                        mpvView.seekToMs(nextCh.startMs, exact = true)
-                                        seekFeedbackText = "⏭ ${nextCh.title}"
-                                    }
+                                    triggerDebouncedRelativeSeek(-10_000L)
                                 },
-                                modifier = Modifier.testTag("player_next_chapter_button")
+                                modifier = Modifier.testTag("player_replay_10")
                             )
+
+                            Surface(
+                                onClick = {
+                                    controlsInteractionToken++
+                                    mpvView.togglePlayPause()
+                                },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                border = BorderStroke(2.dp, Color.White.copy(alpha = 0.32f)),
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .testTag("player_play_pause")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = if (isPlaying) "Pause" else "Play",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(40.dp)
+                                    )
+                                }
+                            }
+
+                            GlassCircleIconButton(
+                                icon = Icons.Filled.Forward10,
+                                contentDescription = "Forward 10s",
+                                size = 54.dp,
+                                iconSize = 30.dp,
+                                onClick = {
+                                    triggerDebouncedRelativeSeek(10_000L)
+                                },
+                                modifier = Modifier.testTag("player_forward_10")
+                            )
+
+                            if (chapters.size > 1) {
+                                val nextCh = nextChapterAfterActive
+                                GlassCircleIconButton(
+                                    icon = Icons.Filled.SkipNext,
+                                    contentDescription = if (isArabic) "الفصل التالي" else "Next chapter",
+                                    size = 44.dp,
+                                    iconSize = 22.dp,
+                                    tint = if (nextCh != null) Color.White else Color.White.copy(alpha = 0.35f),
+                                    onClick = {
+                                        if (nextCh != null) {
+                                            controlsInteractionToken++
+                                            relativeSeekCommitJob?.cancel()
+                                            seekAccumulator.lockExplicitSeek(nextCh.startMs, System.currentTimeMillis())
+                                            smoothPosMs = nextCh.startMs
+                                            mpvView.seekToMs(nextCh.startMs, exact = true)
+                                            seekFeedbackText = "⏭ ${nextCh.title}"
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("player_next_chapter_button")
+                                )
+                            }
                         }
                     }
                 }
@@ -1476,54 +1700,19 @@ fun CinemaMpvPlayerSurface(
                         isHorizontalSwiping -> horizontalSwipeTargetMs
                         else -> currentPosMs
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatMpvDuration(displayPosMs),
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                            color = if (isScrubbing || isHorizontalSwiping) CyanAccent else Color.White
-                        )
-
+                    // Forced LTR timestamp row so elapsed time aligns with left start and total duration with right end of ChapterSeekBar
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 10.dp)
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Spacer(modifier = Modifier.weight(1f))
-                            if (activeChapter != null && chapters.isNotEmpty()) {
-                                Surface(
-                                    onClick = { showChaptersSheet = true },
-                                    color = Color(0x88121828),
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.18f)),
-                                    modifier = Modifier.testTag("player_current_chapter_pill")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Bookmarks,
-                                            contentDescription = null,
-                                            tint = CyanAccent,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                        Text(
-                                            text = activeChapter.title,
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = Color.White,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                            }
+                            Text(
+                                text = formatMpvDuration(displayPosMs),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = if (isScrubbing || isHorizontalSwiping) CyanAccent else Color.White
+                            )
+
                             if (subtitleDelayMs != 0L) {
                                 val sign = if (subtitleDelayMs > 0) "+" else ""
                                 Text(
@@ -1532,14 +1721,13 @@ fun CinemaMpvPlayerSurface(
                                     color = CyanAccent
                                 )
                             }
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
 
-                        Text(
-                            text = formatMpvDuration(durationMs),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Color.White.copy(alpha = 0.78f)
-                        )
+                            Text(
+                                text = formatMpvDuration(durationMs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White.copy(alpha = 0.78f)
+                            )
+                        }
                     }
 
                     ChapterSeekBar(
@@ -1553,7 +1741,8 @@ fun CinemaMpvPlayerSurface(
                             controlsVisible = true
                         },
                         onScrubFinish = { finalTarget ->
-                            seekLockUntilMs = System.currentTimeMillis() + 600L
+                            relativeSeekCommitJob?.cancel()
+                            seekAccumulator.lockExplicitSeek(finalTarget, System.currentTimeMillis())
                             smoothPosMs = finalTarget
                             mpvView.seekToMs(finalTarget, exact = true)
                             isScrubbing = false
@@ -1795,8 +1984,9 @@ fun CinemaMpvPlayerSurface(
             }
         }
 
-        // Unobstructed Error Card (with instant ExoPlayer fallback + Retry + External Player)
+        // Unobstructed Error Card (covers torrent, debrid & MPV errors cleanly with instant ExoPlayer fallback + Retry + External Player)
         playbackError?.let { err ->
+            val externalTargetUrl = streamUrl ?: session.magnetUrl ?: session.streamUrl
             Surface(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -1829,7 +2019,11 @@ fun CinemaMpvPlayerSurface(
                     ) {
                         Button(
                             onClick = {
-                                mpvView.loadMedia(streamUrl, currentPosMs, session.proxyHeaders)
+                                if (streamUrl.isNullOrBlank()) {
+                                    onRetryResolution()
+                                } else {
+                                    mpvView.loadMedia(streamUrl, currentPosMs, session.proxyHeaders)
+                                }
                             }
                         ) {
                             Text(if (isArabic) "إعادة المحاولة" else "Retry")
@@ -1841,12 +2035,14 @@ fun CinemaMpvPlayerSurface(
                         ) {
                             Text(if (isArabic) "التبديل إلى ExoPlayer" else "Switch to ExoPlayer")
                         }
-                        OutlinedButton(
-                            onClick = {
-                                ExternalPlayerHelper.launchExternalPlayer(context, streamUrl, session.title)
+                        if (externalTargetUrl.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    ExternalPlayerHelper.launchExternalPlayer(context, externalTargetUrl, session.title)
+                                }
+                            ) {
+                                Text(if (isArabic) "VLC / MX" else strings.openInExternalPlayer)
                             }
-                        ) {
-                            Text(if (isArabic) "VLC / MX" else strings.openInExternalPlayer)
                         }
                         OutlinedButton(onClick = onBack) {
                             Text(if (isArabic) "رجوع" else strings.back)
@@ -1884,9 +2080,21 @@ fun CinemaMpvPlayerSurface(
                         subStatusMsg = null
                         val isLocal = sub.isLocalFile || sub.url.startsWith("content://") || sub.url.startsWith("file://")
                         val parsedResult = if (isLocal) {
-                            repository.subtitleParser.loadAndParseLocalUri(context, Uri.parse(sub.url))
+                            repository.subtitleParser.loadAndParseLocalUri(
+                                context = context,
+                                uri = Uri.parse(sub.url),
+                                targetSeason = session.season,
+                                targetEpisode = session.episode,
+                                videoFileName = session.title
+                            )
                         } else {
-                            repository.subtitleParser.fetchAndParseUrl(sub.url, sub.extraHeaders)
+                            repository.subtitleParser.fetchAndParseUrl(
+                                url = sub.url,
+                                extraHeaders = sub.extraHeaders,
+                                targetSeason = session.season,
+                                targetEpisode = session.episode,
+                                videoFileName = session.title
+                            )
                         }
                         parsedResult.fold(
                             onSuccess = { cues ->
@@ -2029,6 +2237,8 @@ fun CinemaMpvPlayerSurface(
                 onTogglePlayPause = { mpvView.togglePlayPause() },
                 onRewind5s = {
                     val t = (mpvView.getCurrentPositionMs() - 5_000L).coerceAtLeast(0L)
+                    relativeSeekCommitJob?.cancel()
+                    seekAccumulator.lockExplicitSeek(t, System.currentTimeMillis())
                     smoothPosMs = t
                     mpvView.seekToMs(t)
                 },
@@ -2109,6 +2319,8 @@ fun CinemaMpvPlayerSurface(
                 currentPositionMs = currentPosMs,
                 durationMs = durationMs,
                 onJumpToChapter = { ch ->
+                    relativeSeekCommitJob?.cancel()
+                    seekAccumulator.lockExplicitSeek(ch.startMs, System.currentTimeMillis())
                     smoothPosMs = ch.startMs
                     mpvView.seekToMs(ch.startMs, exact = true)
                     seekFeedbackText = ch.title
@@ -2142,10 +2354,16 @@ fun CinemaMpvPlayerSurface(
                 },
                 onToggleOrientation = onToggleRotate,
                 onCastStream = {
-                    ExternalPlayerHelper.shareOrCastStream(context, streamUrl, session.title)
+                    val target = streamUrl ?: session.magnetUrl ?: session.streamUrl
+                    if (target.isNotBlank()) {
+                        ExternalPlayerHelper.shareOrCastStream(context, target, session.title)
+                    }
                 },
                 onOpenExternalPlayer = {
-                    ExternalPlayerHelper.launchExternalPlayer(context, streamUrl, session.title)
+                    val target = streamUrl ?: session.magnetUrl ?: session.streamUrl
+                    if (target.isNotBlank()) {
+                        ExternalPlayerHelper.launchExternalPlayer(context, target, session.title)
+                    }
                 },
                 onDismiss = { showMoreSheet = false }
             )
@@ -2265,52 +2483,84 @@ fun CinemaMpvPlayerSurface(
                     repository.startPlaybackSession(nextSession)
                 },
                 onDownloadFile = { packFile ->
-                    scope.launch {
-                        repository.enqueuePackFilesDownload(
-                            mediaType = session.mediaType,
-                            mediaId = session.mediaId,
-                            mediaTitle = session.title,
-                            posterUrl = session.posterUrl,
-                            infoHash = extractedHash,
-                            magnetUrl = session.magnetUrl,
-                            sources = session.sources,
-                            addonName = session.addonName,
-                            qualityBadge = session.qualityBadge,
-                            codecTag = session.codecTag,
-                            releaseGroup = session.releaseGroup,
-                            files = listOf(packFile),
-                            fallbackSeason = session.season
-                        )
-                        episodeSwitchFeedback = if (isArabic) "تمت إضافة الحلقة لقائمة التنزيلات ⬇" else "Episode queued for download ⬇"
+                    requestDownload(packFile.fileName) { target ->
+                        scope.launch {
+                            repository.enqueuePackFilesDownload(
+                                mediaType = session.mediaType,
+                                mediaId = session.mediaId,
+                                mediaTitle = session.title,
+                                posterUrl = session.posterUrl,
+                                infoHash = extractedHash,
+                                magnetUrl = session.magnetUrl,
+                                sources = session.sources,
+                                addonName = session.addonName,
+                                qualityBadge = session.qualityBadge,
+                                codecTag = session.codecTag,
+                                releaseGroup = session.releaseGroup,
+                                files = listOf(packFile),
+                                fallbackSeason = session.season,
+                                storageTarget = target
+                            )
+                            episodeSwitchFeedback = if (target == DownloadStorageTarget.ROUTER_HDD) {
+                                if (isArabic) "بدأ تنزيل الحلقة مباشرة إلى قرص الراوتر HDD ⚡" else "Episode direct HDD download started ⚡"
+                            } else {
+                                if (isArabic) "تمت إضافة الحلقة لقائمة التنزيلات ⬇" else "Episode queued for download ⬇"
+                            }
+                        }
                     }
                 },
                 onDownloadBatch = { selectedFiles ->
-                    showPackInspector = false
-                    scope.launch {
-                        repository.enqueuePackFilesDownload(
-                            mediaType = session.mediaType,
-                            mediaId = session.mediaId,
-                            mediaTitle = session.title,
-                            posterUrl = session.posterUrl,
-                            infoHash = extractedHash,
-                            magnetUrl = session.magnetUrl,
-                            sources = session.sources,
-                            addonName = session.addonName,
-                            qualityBadge = session.qualityBadge,
-                            codecTag = session.codecTag,
-                            releaseGroup = session.releaseGroup,
-                            files = selectedFiles,
-                            fallbackSeason = session.season
-                        )
-                        episodeSwitchFeedback = if (isArabic) {
-                            "تمت إضافة ${selectedFiles.size} حلقات للتنزيل المشترك ⬇"
-                        } else {
-                            "Queued ${selectedFiles.size} episodes for batch download ⬇"
+                    requestDownload("${session.title} (${selectedFiles.size})") { target ->
+                        showPackInspector = false
+                        scope.launch {
+                            repository.enqueuePackFilesDownload(
+                                mediaType = session.mediaType,
+                                mediaId = session.mediaId,
+                                mediaTitle = session.title,
+                                posterUrl = session.posterUrl,
+                                infoHash = extractedHash,
+                                magnetUrl = session.magnetUrl,
+                                sources = session.sources,
+                                addonName = session.addonName,
+                                qualityBadge = session.qualityBadge,
+                                codecTag = session.codecTag,
+                                releaseGroup = session.releaseGroup,
+                                files = selectedFiles,
+                                fallbackSeason = session.season,
+                                storageTarget = target
+                            )
+                            episodeSwitchFeedback = if (target == DownloadStorageTarget.ROUTER_HDD) {
+                                if (isArabic) {
+                                    "تمت إضافة ${selectedFiles.size} حلقات للتنزيل المباشر إلى قرص الراوتر HDD ⚡"
+                                } else {
+                                    "Queued ${selectedFiles.size} episodes for direct Router HDD download ⚡"
+                                }
+                            } else {
+                                if (isArabic) {
+                                    "تمت إضافة ${selectedFiles.size} حلقات للتنزيل المشترك ⬇"
+                                } else {
+                                    "Queued ${selectedFiles.size} episodes for batch download ⬇"
+                                }
+                            }
                         }
                     }
                 },
                 onRetry = { openPackInspector(true) },
                 onDismiss = { showPackInspector = false }
+            )
+        }
+
+        val activeDownloadDispatch = pendingDownloadDispatch
+        if (activeDownloadDispatch != null) {
+            DownloadDestinationSheet(
+                titleLabel = pendingDownloadLabel,
+                routerSummary = routerDestination,
+                isArabic = isArabic,
+                onSelectTarget = { target ->
+                    pendingDownloadDispatch = null
+                    activeDownloadDispatch(target)
+                },
+                onDismiss = { pendingDownloadDispatch = null }
             )
         }
     }

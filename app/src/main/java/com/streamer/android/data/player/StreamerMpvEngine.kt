@@ -100,12 +100,15 @@ class StreamerMpvSurfaceView(
 
     init {
         holder.addCallback(this)
-        keepScreenOn = true
+        keepScreenOn = false
     }
 
     fun initializeEngine(
         decoderMode: DecoderMode,
-        prefs: UserPreferences
+        prefs: UserPreferences,
+        isLocalOffline: Boolean = false,
+        isRouterNasStream: Boolean = false,
+        isLoopbackStream: Boolean = false
     ): Boolean {
         if (destroyed.get()) return false
         if (initialized.get()) return true
@@ -116,11 +119,16 @@ class StreamerMpvSurfaceView(
             val fontsDir = ensureBundledArabicFonts(context)
             val shaderCacheDir = File(context.cacheDir, "mpv_shaders").apply { mkdirs() }
             val configDir = File(context.filesDir, "mpv_config").apply { mkdirs() }
+            // Keep config-dir/subfont.ttf & config-dir/fonts/ synced with an Arabic+Latin TrueType font
+            // BEFORE MPVLib.init() so libass ALWAYS has full Arabic glyph coverage (zero tofu boxes!).
+            syncMpvConfigFonts(context, configDir, prefs.subtitleFontId)
 
             MPVLib.create(context.applicationContext)
 
             // Core rendering & audio pipeline (REX-Player / mpvKt battle-tested defaults + persistent shader cache)
-            MPVLib.setOptionString("config", "no")
+            // Keep config=yes pointing to our clean app-private configDir (no user mpv.conf) so mpv's
+            // mp_find_config_file("subfont.ttf") ALWAYS discovers our bundled Arabic+Latin subfont.ttf!
+            MPVLib.setOptionString("config", "yes")
             MPVLib.setOptionString("config-dir", configDir.absolutePath)
             MPVLib.setOptionString("load-scripts", "no")
             MPVLib.setOptionString("load-auto-profiles", "no")
@@ -149,42 +157,113 @@ class StreamerMpvSurfaceView(
             runCatching { MPVLib.setOptionString("cache-on-disk", "no") }
             runCatching { MPVLib.setOptionString("cache-pause", "yes") }
             MPVLib.setOptionString("cache-pause-initial", "no")
-            runCatching { MPVLib.setOptionString("cache-pause-wait", "0.25") }
-            MPVLib.setOptionString("cache-secs", "12")
-            MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
-            MPVLib.setOptionString("demuxer-max-back-bytes", "24MiB")
-            MPVLib.setOptionString("demuxer-readahead-secs", "10")
+            // Zero-Delay Instant-Start + Background Readahead Pipeline (ALL Sources):
+            // - NEVER stall playback waiting for a 3-second buffer before Frame 1!
+            // - Open & render Frame 1 the millisecond the first keyframe arrives (`cache-pause-initial=no`,
+            //   tiny `cache-pause-wait` 0.1s..0.35s), while `demuxer-readahead-secs` + `demuxer-max-bytes`
+            //   continuously download upcoming segments smoothly in the background!
+            val isFastLoopback = isRouterNasStream || isLoopbackStream
+            val isLoopbackTorrent = isLoopbackStream && !isLocalOffline && !isRouterNasStream
+            val pauseWait = when {
+                isLocalOffline || isRouterNasStream -> "0.1"
+                isLoopbackTorrent -> "0.15"
+                else -> "0.35"
+            }
+            val cacheSecs = when {
+                isLocalOffline -> "2"
+                isRouterNasStream -> "8"
+                isLoopbackTorrent -> LOOPBACK_TORRENT_CACHE_SECS
+                else -> "45"
+            }
+            val maxBytes = when {
+                isLocalOffline -> "8MiB"
+                isRouterNasStream -> "48MiB"
+                isLoopbackTorrent -> LOOPBACK_TORRENT_MAX_BYTES
+                else -> "96MiB"
+            }
+            val maxBackBytes = when {
+                isLocalOffline -> "4MiB"
+                isRouterNasStream -> "16MiB"
+                isLoopbackTorrent -> LOOPBACK_TORRENT_MAX_BACK_BYTES
+                else -> "32MiB"
+            }
+            val readaheadSecs = when {
+                isLocalOffline -> "2"
+                isRouterNasStream -> "10"
+                isLoopbackTorrent -> LOOPBACK_TORRENT_READAHEAD_SECS
+                else -> "45"
+            }
+            val probeSize = when {
+                isLocalOffline || isRouterNasStream -> NAS_PROBESIZE_BYTES
+                isLoopbackTorrent -> LOOPBACK_TORRENT_PROBESIZE_BYTES
+                else -> FAST_PROBESIZE_BYTES
+            }
+            val analyzeDur = when {
+                isLocalOffline || isRouterNasStream -> NAS_ANALYZE_DURATION_SEC
+                isLoopbackTorrent -> LOOPBACK_TORRENT_ANALYZE_DURATION_SEC
+                else -> FAST_ANALYZE_DURATION_SEC
+            }
+            // CRITICAL FOR BOTH libtorrent4j AND Webtor-Core:
+            // MPV's native `demux_mkv` ignores `demuxer-lavf-*` and eagerly seeks to EOF `Cues`
+            // on HTTP 206 streams BEFORE Frame 1, forcing a 2-16 MB tail download stall!
+            // FFmpeg `lavf` parses MKV sequentially and loads Cues lazily on seek — matching ExoPlayer/Stremio!
+            runCatching {
+                MPVLib.setOptionString(
+                    "demuxer",
+                    if (isLoopbackTorrent) LOOPBACK_TORRENT_DEMUXER else DEFAULT_AUTO_DEMUXER
+                )
+            }
+            runCatching { MPVLib.setOptionString("cache-pause-wait", pauseWait) }
+            MPVLib.setOptionString("cache-secs", cacheSecs)
+            MPVLib.setOptionString("demuxer-max-bytes", maxBytes)
+            MPVLib.setOptionString("demuxer-max-back-bytes", maxBackBytes)
+            MPVLib.setOptionString("demuxer-readahead-secs", readaheadSecs)
             runCatching { MPVLib.setOptionString("demuxer-seekable-cache", "yes") }
-            runCatching { MPVLib.setOptionString("demuxer-lavf-probesize", FAST_PROBESIZE_BYTES.toString()) }
-            runCatching { MPVLib.setOptionString("demuxer-lavf-analyzeduration", FAST_ANALYZE_DURATION_SEC) }
+            runCatching { MPVLib.setOptionString("demuxer-lavf-probesize", probeSize.toString()) }
+            runCatching { MPVLib.setOptionString("demuxer-lavf-analyzeduration", analyzeDur) }
             runCatching { MPVLib.setOptionString("demuxer-lavf-probe-info", "no") }
             runCatching { MPVLib.setOptionString("demuxer-mkv-probe-video-duration", "no") }
             runCatching { MPVLib.setOptionString("demuxer-mkv-probe-start-time", "no") }
-            runCatching { MPVLib.setOptionString("demuxer-lavf-o", "fflags=+fastseek") }
+            runCatching {
+                MPVLib.setOptionString(
+                    "demuxer-lavf-o",
+                    if (isLoopbackTorrent) LOOPBACK_TORRENT_DEMUXER_LAVF_OPTIONS else "fflags=+fastseek"
+                )
+            }
             runCatching {
                 MPVLib.setOptionString(
                     "stream-lavf-o",
-                    FAST_STREAM_LAVF_OPTIONS
+                    when {
+                        isRouterNasStream -> NAS_STREAM_LAVF_OPTIONS
+                        isLoopbackTorrent -> LOOPBACK_TORRENT_LAVF_OPTIONS
+                        else -> FAST_STREAM_LAVF_OPTIONS
+                    }
                 )
             }
             MPVLib.setOptionString("tls-verify", "no")
-            MPVLib.setOptionString("network-timeout", "15")
+            MPVLib.setOptionString("network-timeout", if (isFastLoopback) "20" else "30")
             MPVLib.setOptionString("force-seekable", "yes")
             MPVLib.setOptionString("keep-open", "yes")
             MPVLib.setOptionString("save-position-on-quit", "no")
 
-            // Native libass subtitle rendering (HarfBuzz + FriBidi Arabic shaping).
-            // Default embeddedfonts=no for network streams so 20-60MB anime font attachments
-            // NEVER block frame 1 or duration detection; re-enabled dynamically for local files!
+            // Native libass subtitle rendering (HarfBuzz + FriBidi Arabic shaping):
+            // 1) Disable broken Android system font provider (which returns Latin-only Roboto -> tofu boxes!)
+            // 2) Point libass to our bundled Arabic+Latin TTF directory + configDir/subfont.ttf fallback
+            // 3) Support both UTF-8 and legacy Windows-1256 Arabic SRT/SSA tracks
+            // 4) Keep sub-ass-override=no so anime ASS signs, colors & positioning stay 100% intact!
             MPVLib.setOptionString("sub-auto", "no")
-            MPVLib.setOptionString("sub-codepage", "UTF-8")
+            MPVLib.setOptionString("sub-codepage", SUB_CODEPAGE_ARABIC)
             MPVLib.setOptionString("sub-fix-timing", "yes")
-            MPVLib.setOptionString("embeddedfonts", "no")
+            MPVLib.setOptionString("embeddedfonts", "yes")
+            MPVLib.setOptionString("sub-font-provider", SUB_FONT_PROVIDER_ANDROID)
             MPVLib.setOptionString("sub-fonts-dir", fontsDir.absolutePath)
+            runCatching { MPVLib.setOptionString("osd-fonts-dir", fontsDir.absolutePath) }
+            val initialSubFont = resolveSubFontName(prefs.subtitleFontId)
+            MPVLib.setOptionString("sub-font", initialSubFont)
+            runCatching { MPVLib.setOptionString("osd-font", initialSubFont) }
             MPVLib.setOptionString("sub-use-margins", "yes")
             MPVLib.setOptionString("blend-subtitles", "no")
             MPVLib.setOptionString("sub-ass-force-margins", "yes")
-            // Keep anime ASS typesetting/signs intact while allowing clean scaling & positioning
             MPVLib.setOptionString("sub-ass-override", "no")
             // Auto-prefer Arabic audio/subtitle if available in container
             MPVLib.setOptionString("slang", "ara,ar,arabic,eng,en")
@@ -213,7 +292,7 @@ class StreamerMpvSurfaceView(
     }
 
     private fun observeMpvProperties() {
-        MPVLib.observeProperty("time-pos", MPVLib.mpvFormat.MPV_FORMAT_INT64)
+        MPVLib.observeProperty("time-pos", MPVLib.mpvFormat.MPV_FORMAT_DOUBLE)
         MPVLib.observeProperty("duration", MPVLib.mpvFormat.MPV_FORMAT_DOUBLE)
         MPVLib.observeProperty("demuxer-cache-time", MPVLib.mpvFormat.MPV_FORMAT_INT64)
         MPVLib.observeProperty("pause", MPVLib.mpvFormat.MPV_FORMAT_FLAG)
@@ -285,9 +364,78 @@ class StreamerMpvSurfaceView(
         if (destroyed.get() || !initialized.get()) return
         runCatching {
             val isLocalFile = isLocalPath(path)
-            // Keep embedded fonts enabled for instant local disk playback, but disabled for
-            // network/TorrServer/P2P streams so 20-60MB MKV font attachments never block Frame 1!
-            runCatching { MPVLib.setPropertyString("embeddedfonts", if (isLocalFile) "yes" else "no") }
+            val isRouterNas = isRouterNasUrl(path)
+            val isLoopbackTorrent = isLoopbackStreamUrl(path) && !isLocalFile && !isRouterNas
+            // Always keep embeddedfonts=yes so anime MKV ASS signs retain their embedded fonts
+            // both online and offline, while unstyled SRT/ASS tracks use our full Arabic+Latin TTFs.
+            runCatching { MPVLib.setPropertyString("embeddedfonts", "yes") }
+            runCatching {
+                MPVLib.setPropertyString(
+                    "demuxer",
+                    if (isLoopbackTorrent) LOOPBACK_TORRENT_DEMUXER else DEFAULT_AUTO_DEMUXER
+                )
+            }
+            runCatching {
+                MPVLib.setPropertyString(
+                    "demuxer-lavf-o",
+                    if (isLoopbackTorrent) LOOPBACK_TORRENT_DEMUXER_LAVF_OPTIONS else "fflags=+fastseek"
+                )
+            }
+            runCatching { MPVLib.setPropertyString("cache-pause-initial", "no") }
+            runCatching {
+                MPVLib.setPropertyString(
+                    "cache-pause-wait",
+                    when {
+                        isLocalFile || isRouterNas -> "0.1"
+                        isLoopbackTorrent -> "0.15"
+                        else -> "0.35"
+                    }
+                )
+            }
+            runCatching {
+                MPVLib.setPropertyString(
+                    "cache-secs",
+                    when {
+                        isLocalFile -> "2"
+                        isRouterNas -> "8"
+                        isLoopbackTorrent -> LOOPBACK_TORRENT_CACHE_SECS
+                        else -> "45"
+                    }
+                )
+            }
+            runCatching {
+                MPVLib.setPropertyString(
+                    "demuxer-max-bytes",
+                    when {
+                        isLocalFile -> "8MiB"
+                        isRouterNas -> "48MiB"
+                        isLoopbackTorrent -> LOOPBACK_TORRENT_MAX_BYTES
+                        else -> "96MiB"
+                    }
+                )
+            }
+            runCatching {
+                MPVLib.setPropertyString(
+                    "demuxer-max-back-bytes",
+                    when {
+                        isLocalFile -> "4MiB"
+                        isRouterNas -> "16MiB"
+                        isLoopbackTorrent -> LOOPBACK_TORRENT_MAX_BACK_BYTES
+                        else -> "32MiB"
+                    }
+                )
+            }
+            runCatching {
+                MPVLib.setPropertyString(
+                    "demuxer-readahead-secs",
+                    when {
+                        isLocalFile -> "2"
+                        isRouterNas -> "10"
+                        isLoopbackTorrent -> LOOPBACK_TORRENT_READAHEAD_SECS
+                        else -> "45"
+                    }
+                )
+            }
             if (startSec > 1.0) {
                 MPVLib.setOptionString("start", String.format(Locale.US, "+%.2f", startSec))
             } else {
@@ -342,7 +490,8 @@ class StreamerMpvSurfaceView(
 
     fun seekToMs(targetMs: Long, exact: Boolean = false) {
         if (destroyed.get() || !initialized.get()) return
-        val clamped = targetMs.coerceAtLeast(0L)
+        val dur = getDurationMs()
+        val clamped = if (dur > 0L) targetMs.coerceIn(0L, dur) else targetMs.coerceAtLeast(0L)
         val secStr = String.format(Locale.US, "%.3f", clamped / 1000.0)
         // On network / loopback torrent streams, absolute+exact forces decoding 10-30MB of extra
         // frames before the seek timestamp; keyframe seeking lands 3-5x faster with zero extra stall!
@@ -451,17 +600,16 @@ class StreamerMpvSurfaceView(
     }
 
     fun applySubtitleStyle(prefs: UserPreferences, delayMs: Long = lastSubtitleDelayMs) {
+        val prevFontId = lastSubtitlePrefs?.subtitleFontId
         lastSubtitlePrefs = prefs
         lastSubtitleDelayMs = delayMs
         if (destroyed.get() || !initialized.get()) return
 
         runCatching {
-            val fontName = when (prefs.subtitleFontId) {
-                1 -> "Tajawal"
-                2 -> "Almarai"
-                3 -> "Noto Sans Arabic"
-                4 -> "Amiri"
-                else -> "Cairo"
+            val fontName = resolveSubFontName(prefs.subtitleFontId)
+            if (prevFontId != null && prevFontId != prefs.subtitleFontId) {
+                val configDir = File(context.filesDir, "mpv_config").apply { mkdirs() }
+                syncMpvConfigFonts(context, configDir, prefs.subtitleFontId)
             }
             val textColorHex = when (prefs.subtitleColorIndex) {
                 1 -> "#FFFFE066"
@@ -515,6 +663,7 @@ class StreamerMpvSurfaceView(
 
     fun destroyEngine() {
         if (!destroyed.compareAndSet(false, true)) return
+        keepScreenOn = false
         runCatching { holder.removeCallback(this) }
         if (initialized.compareAndSet(true, false)) {
             runCatching { MPVLib.removeObserver(this) }
@@ -524,6 +673,12 @@ class StreamerMpvSurfaceView(
                 runCatching { MPVLib.detachSurface() }
             }
             runCatching { MPVLib.destroy() }
+        }
+        // Clean up temporary external subtitle files written during this session
+        runCatching {
+            com.streamer.android.data.power.StorageCacheCleaner.sweepDirectoryContents(
+                File(context.cacheDir, "mpv_subs")
+            )
         }
     }
 
@@ -827,10 +982,28 @@ class StreamerMpvSurfaceView(
         private const val TAG = "StreamerMpvEngine"
         const val FAST_PROBESIZE_BYTES: Int = 131_072 // 128 KB ultra-fast container probe
         const val FAST_ANALYZE_DURATION_SEC: String = "0.25"
+        const val NAS_PROBESIZE_BYTES: Int = 65_536   // 64 KB instant local loopback probe (VLC-speed start)
+        const val NAS_ANALYZE_DURATION_SEC: String = "0.15"
+        const val DEFAULT_AUTO_DEMUXER: String = "" // libmpv auto-detect MUST be empty string (NEVER "auto"!)
+        const val LOOPBACK_TORRENT_DEMUXER: String = "lavf"
+        const val LOOPBACK_TORRENT_PROBESIZE_BYTES: Int = 131_072
+        const val LOOPBACK_TORRENT_ANALYZE_DURATION_SEC: String = "0.25"
+        const val LOOPBACK_TORRENT_CACHE_SECS: String = "15"
+        const val LOOPBACK_TORRENT_MAX_BYTES: String = "32MiB"
+        const val LOOPBACK_TORRENT_MAX_BACK_BYTES: String = "8MiB"
+        const val LOOPBACK_TORRENT_READAHEAD_SECS: String = "12"
+        const val LOOPBACK_TORRENT_DEMUXER_LAVF_OPTIONS: String = "fflags=+fastseek+nobuffer"
         const val FAST_STREAM_LAVF_OPTIONS: String =
-            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,rw_timeout=15000000"
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=4,rw_timeout=45000000"
+        const val NAS_STREAM_LAVF_OPTIONS: String = "rw_timeout=15000000"
+        const val LOOPBACK_TORRENT_LAVF_OPTIONS: String =
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,rw_timeout=20000000"
+        const val SUB_FONT_PROVIDER_ANDROID: String = "none"
+        const val SUB_CODEPAGE_ARABIC: String = "utf8:cp1256"
+        const val BUNDLED_FONTS_SCHEMA_VERSION: String = "v4_full_arabic_glyphs_24_fonts_2026"
 
         private val fontsExtractedOnce = AtomicBoolean(false)
+        @Volatile private var lastSyncedSubfontId: Int = -1
 
         fun isLocalPath(path: String): Boolean {
             return path.startsWith("fdclose://", ignoreCase = true) ||
@@ -839,23 +1012,49 @@ class StreamerMpvSurfaceView(
                 path.startsWith("/")
         }
 
-        private val BUNDLED_FONT_RES = listOf(
-            R.font.cairo to "Cairo.ttf",
-            R.font.tajawal to "Tajawal.ttf",
-            R.font.almarai to "Almarai.ttf",
-            R.font.noto_sans_arabic to "NotoSansArabic.ttf",
-            R.font.amiri to "Amiri.ttf"
-        )
+        fun isRouterNasUrl(path: String): Boolean {
+            return path.startsWith("http://127.0.0.1:", ignoreCase = true) &&
+                path.contains("/nas/", ignoreCase = true)
+        }
+
+        fun isLoopbackStreamUrl(path: String): Boolean {
+            return path.startsWith("http://127.0.0.1:", ignoreCase = true) ||
+                path.startsWith("http://localhost:", ignoreCase = true)
+        }
+
+        fun resolveSubFontName(fontId: Int): String =
+            com.streamer.android.ui.theme.SubtitleFontCatalog.byId(fontId).mpvFontName
+
+        /**
+         * Selects a complete Arabic + Latin TrueType font for `<config-dir>/subfont.ttf` fallback.
+         * All 24 bundled Arabic fonts include full Arabic + Latin + punctuation coverage.
+         */
+        fun resolveSubfontFallbackResId(fontId: Int): Int =
+            com.streamer.android.ui.theme.SubtitleFontCatalog.byId(fontId).resId
+
+        private val BUNDLED_FONT_RES: List<Pair<Int, String>>
+            get() = com.streamer.android.ui.theme.SubtitleFontCatalog.all.map { it.resId to it.ttfFileName }
+
+        private fun isFontSchemaUpToDate(dir: File): Boolean {
+            val stamp = File(dir, ".fonts_schema_version")
+            return stamp.exists() && runCatching { stamp.readText().trim() }.getOrNull() == BUNDLED_FONTS_SCHEMA_VERSION
+        }
+
+        private fun markFontSchemaUpToDate(dir: File) {
+            runCatching { File(dir, ".fonts_schema_version").writeText(BUNDLED_FONTS_SCHEMA_VERSION) }
+        }
 
         fun ensureBundledArabicFonts(context: Context): File {
             val dir = File(context.filesDir, "mpv_fonts")
-            if (fontsExtractedOnce.get() && dir.exists()) {
+            val schemaOk = isFontSchemaUpToDate(dir)
+            if (fontsExtractedOnce.get() && schemaOk && dir.exists() && dir.listFiles()?.isNotEmpty() == true) {
                 return dir
             }
             dir.mkdirs()
+            val forceOverwrite = !schemaOk
             BUNDLED_FONT_RES.forEach { (resId, fileName) ->
                 val out = File(dir, fileName)
-                if (!out.exists() || out.length() == 0L) {
+                if (forceOverwrite || !out.exists() || out.length() == 0L) {
                     runCatching {
                         context.resources.openRawResource(resId).use { input ->
                             out.outputStream().use { output -> input.copyTo(output) }
@@ -863,8 +1062,44 @@ class StreamerMpvSurfaceView(
                     }
                 }
             }
+            markFontSchemaUpToDate(dir)
             fontsExtractedOnce.set(true)
             return dir
+        }
+
+        /**
+         * Ensures `<config-dir>/subfont.ttf` AND `<config-dir>/fonts/` TTF files exist and match a
+         * complete Arabic+Latin TrueType font so `libass` NEVER draws missing-glyph tofu boxes (`□□□`).
+         * Uses a schema version stamp so upgrading from older APKs forcefully overwrites stale cached TTFs!
+         */
+        fun syncMpvConfigFonts(context: Context, configDir: File, fontId: Int) {
+            configDir.mkdirs()
+            val schemaOk = isFontSchemaUpToDate(configDir)
+            val forceOverwrite = !schemaOk
+            val configFontsDir = File(configDir, "fonts").apply { mkdirs() }
+            BUNDLED_FONT_RES.forEach { (resId, fileName) ->
+                val out = File(configFontsDir, fileName)
+                if (forceOverwrite || !out.exists() || out.length() == 0L) {
+                    runCatching {
+                        context.resources.openRawResource(resId).use { input ->
+                            out.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                }
+            }
+            val subfontFile = File(configDir, "subfont.ttf")
+            val targetResId = resolveSubfontFallbackResId(fontId)
+            if (forceOverwrite || !subfontFile.exists() || subfontFile.length() == 0L || lastSyncedSubfontId != targetResId) {
+                runCatching {
+                    context.resources.openRawResource(targetResId).use { input ->
+                        subfontFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    lastSyncedSubfontId = targetResId
+                }
+            }
+            if (forceOverwrite) {
+                markFontSchemaUpToDate(configDir)
+            }
         }
 
         /**

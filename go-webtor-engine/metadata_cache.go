@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -14,13 +15,28 @@ import (
 const maxTorrentMetaBytes = 12 * 1024 * 1024
 
 var metaFastHTTPClient = &http.Client{
-	Timeout: 2200 * time.Millisecond,
+	Timeout: 3200 * time.Millisecond,
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   2500 * time.Millisecond,
+			KeepAlive: 30 * time.Second,
+			Resolver:  androidDNSResolver,
+		}).DialContext,
+		TLSHandshakeTimeout: 2500 * time.Millisecond,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     30 * time.Second,
+	},
 }
 
-// fetchFastMetainfo races public HTTPS .torrent metadata caches in parallel (strict 2.0s budget).
+type fetchedMetainfo struct {
+	mi  *metainfo.MetaInfo
+	raw []byte
+}
+
+// fetchFastMetainfo races public HTTPS .torrent metadata caches in parallel.
 // When a torrent is cached, this resolves ALL file names, sizes, and piece hashes in ~250ms
-// instead of waiting 15–30 seconds for mobile DHT + peer ut_metadata exchange!
-func fetchFastMetainfo(parentCtx context.Context, hexHash string) *metainfo.MetaInfo {
+// instead of waiting for mobile DHT + peer ut_metadata exchange!
+func fetchFastMetainfo(parentCtx context.Context, hexHash string) *fetchedMetainfo {
 	clean := strings.TrimSpace(hexHash)
 	if len(clean) != 40 {
 		return nil
@@ -33,27 +49,27 @@ func fetchFastMetainfo(parentCtx context.Context, hexHash string) *metainfo.Meta
 		"https://itorrents.org/torrent/" + upper + ".torrent",
 		"https://btcache.me/torrent/" + upper,
 		"https://torrage.info/torrent.php?h=" + upper,
+		"https://watercache.libertycorp.org/get/" + upper + "/file.torrent",
 		"https://itorrents.org/torrent/" + lower + ".torrent",
 	}
 
-	ctx, cancel := context.WithTimeout(parentCtx, 2000*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parentCtx, 3200*time.Millisecond)
 	defer cancel()
 
-	resCh := make(chan *metainfo.MetaInfo, len(mirrors))
+	resCh := make(chan *fetchedMetainfo, len(mirrors))
 	for _, u := range mirrors {
 		mirrorURL := u
 		go func() {
-			mi := downloadAndVerifyMetainfo(ctx, mirrorURL, expectedHash)
-			resCh <- mi
+			resCh <- downloadAndVerifyMetainfo(ctx, mirrorURL, expectedHash)
 		}()
 	}
 
 	for i := 0; i < len(mirrors); i++ {
 		select {
-		case mi := <-resCh:
-			if mi != nil {
+		case res := <-resCh:
+			if res != nil {
 				cancel()
-				return mi
+				return res
 			}
 		case <-ctx.Done():
 			return nil
@@ -62,12 +78,12 @@ func fetchFastMetainfo(parentCtx context.Context, hexHash string) *metainfo.Meta
 	return nil
 }
 
-func downloadAndVerifyMetainfo(ctx context.Context, mirrorURL string, expectedHash metainfo.Hash) *metainfo.MetaInfo {
+func downloadAndVerifyMetainfo(ctx context.Context, mirrorURL string, expectedHash metainfo.Hash) *fetchedMetainfo {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mirrorURL, nil)
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) StreamerWebtorCore/1.0")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 14) StreamerWebtorCore/2.1")
 	req.Header.Set("Accept", "application/x-bittorrent, application/octet-stream, */*")
 
 	resp, err := metaFastHTTPClient.Do(req)
@@ -99,5 +115,5 @@ func downloadAndVerifyMetainfo(ctx context.Context, mirrorURL string, expectedHa
 	if mi.HashInfoBytes() != expectedHash {
 		return nil
 	}
-	return mi
+	return &fetchedMetainfo{mi: mi, raw: raw}
 }

@@ -68,7 +68,7 @@ func (lm *lingerManager) HoldWindow(t *torrent.Torrent, startPiece, endPiece int
 
 	for i := startPiece; i <= endPiece; i++ {
 		p := t.Piece(i)
-		if p != nil && !p.State().Complete {
+		if !p.State().Complete {
 			p.SetPriority(torrent.PiecePriorityNormal)
 		}
 	}
@@ -131,8 +131,8 @@ func (lm *lingerManager) releaseEntryLocked(entry *lingerEntry) {
 	if entry.t != nil && entry.t.Info() != nil {
 		numPieces := entry.t.NumPieces()
 		for i := entry.startPiece; i <= entry.endPiece && i < numPieces; i++ {
-			if p := entry.t.Piece(i); p != nil {
-				p.SetPriority(torrent.PiecePriorityNone)
+			if i >= 0 {
+				entry.t.Piece(i).SetPriority(torrent.PiecePriorityNone)
 			}
 		}
 	}

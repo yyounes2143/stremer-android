@@ -13,12 +13,22 @@ import com.streamer.android.data.local.PreferencesManager
 import com.streamer.android.data.local.StreamerDao
 import com.streamer.android.data.model.DownloadStatus
 import com.streamer.android.data.model.SubtitleTrack
+import com.streamer.android.data.nas.FtpResumeMismatchException
+import com.streamer.android.data.nas.RouterDownloadPathBuilder
+import com.streamer.android.data.nas.RouterPathUtils
+import com.streamer.android.data.nas.RouterRemoteWriteTarget
+import com.streamer.android.data.nas.RouterStorageClient
+import com.streamer.android.data.nas.RouterStorageConfig
+import com.streamer.android.data.nas.SmbRemoteWriteTarget
+import com.streamer.android.data.power.StorageCacheCleaner
 import com.streamer.android.data.probe.AdaptiveNetworkProfile
 import com.streamer.android.data.probe.NetworkProfileHelper
 import com.streamer.android.data.subtitle.SubtitleParserEngine
 import com.streamer.android.data.torrent.TorrServerClient
 import com.streamer.android.data.torrent.TorrServerStatus
 import com.streamer.android.data.torrent.TorrentDownloadEngineMode
+import com.streamer.android.data.torrent.TorrentFetchTier
+import com.streamer.android.data.torrent.TorrentFileCacheStore
 import com.streamer.android.data.torrent.TorrentMetadataFastFetcher
 import com.streamer.android.data.torrent.VerifiedPublicTrackers
 import kotlinx.coroutines.CancellationException
@@ -31,6 +41,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +58,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.libtorrent4j.AddTorrentParams
+import org.libtorrent4j.AlertListener
 import org.libtorrent4j.AnnounceEntry
 import org.libtorrent4j.Priority
 import org.libtorrent4j.SessionManager
@@ -56,9 +69,13 @@ import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
+import org.libtorrent4j.alerts.Alert
+import org.libtorrent4j.alerts.AlertType
+import org.libtorrent4j.alerts.SaveResumeDataAlert
 import org.libtorrent4j.swig.settings_pack
 import org.libtorrent4j.swig.torrent_flags_t
 import java.io.File
+import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -128,7 +145,9 @@ class DownloadManagerEngine(
     private val fetchSubtitlesProvider: suspend (String, String) -> List<SubtitleTrack>,
     private val cachedCdnUrlProvider: (String) -> String? = { null },
     private val torrServerClient: TorrServerClient? = null,
-    private val ensureTorrServerReadyProvider: (suspend () -> TorrServerStatus)? = null
+    private val ensureTorrServerReadyProvider: (suspend () -> TorrServerStatus)? = null,
+    private val routerStorageClient: RouterStorageClient? = null,
+    private val routerConfigProvider: (suspend () -> RouterStorageConfig)? = null
 ) {
     private val coroutineErrorHandler = CoroutineExceptionHandler { _, throwable ->
         Log.e(TAG, "Unhandled coroutine error in DownloadManagerEngine", throwable)
@@ -161,10 +180,30 @@ class DownloadManagerEngine(
     private val segmentedHttpDownloader = SegmentedHttpDownloader(okHttpClient, DOWNLOAD_UA)
     private val torrServerStreamDownloader: TorrServerStreamDownloader? =
         torrServerClient?.let { TorrServerStreamDownloader(okHttpClient, it) }
+    private val routerDirectDownloadEngine: RouterDirectDownloadEngine? =
+        torrServerClient?.let { RouterDirectDownloadEngine(okHttpClient, it) }
     private val networkAvailable = AtomicBoolean(true)
 
     private var initialized = false
     private var idleShutdownJob: Job? = null
+
+    @Volatile
+    var onDownloadsIdleCallback: (() -> Unit)? = null
+
+    fun hasActiveOrQueuedWork(): Boolean {
+        val snap = _telemetry.value
+        return snap.activeCount > 0 ||
+            snap.queuedCount > 0 ||
+            activeSwarmWorkers.isNotEmpty() ||
+            activeHttpJobs.isNotEmpty() ||
+            exportingIds.isNotEmpty()
+    }
+
+    fun isInfoHashActive(infoHash: String?): Boolean {
+        val clean = infoHash?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() } ?: return false
+        return activeSwarmWorkers.containsKey(clean) ||
+            activeHttpJobs.keys.any { it.contains(clean, ignoreCase = true) }
+    }
 
     private data class FileMeta(
         val fileIdx: Int,
@@ -209,10 +248,15 @@ class DownloadManagerEngine(
                     hasResumable = true
                 }
             }
+            // Safe startup sweep: removes orphaned/already-exported staging files while strictly
+            // preserving EVERY file belonging to DOWNLOADING, QUEUED, PAUSED, EXPORTING, or FAILED rows!
+            runCatching {
+                StorageCacheCleaner.sweepOrphanDownloadStaging(storageManager.getStagingRoot(), all)
+            }
             if (hasResumable) {
                 reconcileQueue()
             } else {
-                refreshTelemetrySnapshot()
+                refreshTelemetrySnapshot(all)
             }
         }
     }
@@ -638,25 +682,51 @@ class DownloadManagerEngine(
                 activeSwarmWorkers[hash]?.activeItems?.remove(id)
             }
             val savedSubs = dao.getSubtitlesForDownload(id)
-            savedSubs.forEach { sub ->
+            if (existing.isRouterHdd) {
+                val rClient = routerStorageClient
+                val rConfig = runCatching { routerConfigProvider?.invoke() }.getOrNull()
+                if (rClient != null && rConfig != null && rConfig.isConfigured) {
+                    val shareOverride = existing.remoteShareName.orEmpty()
+                    existing.remoteRelativePath?.takeIf { it.isNotBlank() }?.let { remotePath ->
+                        runCatching { rClient.deleteRemoteFile(rConfig, remotePath, shareOverride) }
+                        runCatching {
+                            rClient.deleteRemoteFile(
+                                rConfig,
+                                "$remotePath${SmbRemoteWriteTarget.PART_SUFFIX}",
+                                shareOverride
+                            )
+                        }
+                    }
+                    savedSubs.forEach { sub ->
+                        val subRemote = sub.savedUri.removePrefix("router://")
+                            .substringAfter('/', sub.savedUri)
+                        if (subRemote.isNotBlank()) {
+                            runCatching { rClient.deleteRemoteFile(rConfig, subRemote, shareOverride) }
+                        }
+                    }
+                }
+                dao.deleteSubtitlesForDownload(id)
+            } else {
+                savedSubs.forEach { sub ->
+                    storageManager.deleteSavedUri(
+                        uriString = sub.savedUri,
+                        relativeFolder = existing.relativeFolder,
+                        customTreeUri = prefs.customDownloadTreeUri
+                    )
+                }
+                dao.deleteSubtitlesForDownload(id)
                 storageManager.deleteSavedUri(
-                    uriString = sub.savedUri,
+                    uriString = existing.savedUri,
                     relativeFolder = existing.relativeFolder,
                     customTreeUri = prefs.customDownloadTreeUri
                 )
-            }
-            dao.deleteSubtitlesForDownload(id)
-            storageManager.deleteSavedUri(
-                uriString = existing.savedUri,
-                relativeFolder = existing.relativeFolder,
-                customTreeUri = prefs.customDownloadTreeUri
-            )
-            existing.stagingPath?.let { path ->
-                runCatching {
-                    val f = File(path)
-                    if (f.exists() && f.isFile) f.delete()
-                    val sidecar = File("$path.ranges")
-                    if (sidecar.exists()) sidecar.delete()
+                existing.stagingPath?.let { path ->
+                    runCatching {
+                        val f = File(path)
+                        if (f.exists() && f.isFile) f.delete()
+                        val sidecar = File("$path.ranges")
+                        if (sidecar.exists()) sidecar.delete()
+                    }
                 }
             }
             syncPackStatusIfApplicable(existing, "NONE", null)
@@ -672,6 +742,7 @@ class DownloadManagerEngine(
     private suspend fun reconcileQueue() = schedulerMutex.withLock {
         val prefs = preferencesManager.preferencesFlow.first()
         val maxConcurrent = prefs.maxConcurrentDownloads.coerceIn(1, 6)
+        // Download engine operates 100% independently of the streaming engine choice
         val torrentDlMode = TorrentDownloadEngineMode.fromKey(prefs.torrentDownloadEngine)
         val all = dao.getAllDownloadsOnce()
 
@@ -745,6 +816,10 @@ class DownloadManagerEngine(
         val desiredDirectOrTorrServeHttp = mutableListOf<DownloadItemEntity>()
 
         for (item in desiredActive) {
+            if (item.isRouterHdd) {
+                desiredDirectOrTorrServeHttp.add(item)
+                continue
+            }
             val isDirectHttp = item.streamUrl.startsWith("http://", ignoreCase = true) ||
                 item.streamUrl.startsWith("https://", ignoreCase = true)
             val hash = item.infoHash?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
@@ -788,15 +863,15 @@ class DownloadManagerEngine(
             }
         }
 
-        // Launch Direct HTTP (Ghost-Downloader-3 http_pack) or Mode B (TorrServer HTTP stream-to-disk)
+        // Launch Direct-to-HDD (0 MB Phone Storage), Direct HTTP, or TorrServer HTTP stream-to-disk
         for (item in desiredDirectOrTorrServeHttp) {
             if (activeHttpJobs[item.id]?.isActive != true) {
                 val isDirectHttp = item.streamUrl.startsWith("http://", ignoreCase = true) ||
                     item.streamUrl.startsWith("https://", ignoreCase = true)
-                activeHttpJobs[item.id] = if (isDirectHttp) {
-                    scope.launch { runHttpDownloadWorker(item) }
-                } else {
-                    scope.launch { runTorrServerTorrentDownloadWorker(item) }
+                activeHttpJobs[item.id] = when {
+                    item.isRouterHdd -> scope.launch { runRouterHddDownloadWorker(item) }
+                    isDirectHttp -> scope.launch { runHttpDownloadWorker(item) }
+                    else -> scope.launch { runTorrServerTorrentDownloadWorker(item) }
                 }
             }
         }
@@ -810,6 +885,7 @@ class DownloadManagerEngine(
             startOrUpdateForegroundService()
         } else {
             scheduleIdleSessionShutdown()
+            onDownloadsIdleCallback?.invoke()
         }
     }
 
@@ -892,7 +968,12 @@ class DownloadManagerEngine(
             val netProfile = NetworkProfileHelper.resolveProfile(context, prefs.turboNetworkMode)
             val snapshotForStart = worker.activeItems.values.toList()
 
-            val (directResolvedByItem, fastTorrentInfo, sm) = coroutineScope {
+            val workDir = File(storageManager.getStagingRoot(), "ghost_bt_${hash.take(16)}").apply { mkdirs() }
+            worker.workDir = workDir
+            val cachedTorrentFile = File(workDir, "$hash.torrent")
+            val fastResumeFile = File(workDir, "$hash.fastresume")
+
+            val (directResolvedByItem, fastTorrentPair, sm) = coroutineScope {
                 val debridDeferred = async {
                     val map = mutableMapOf<String, String>()
                     val checks = snapshotForStart.map { item ->
@@ -907,15 +988,38 @@ class DownloadManagerEngine(
                     map
                 }
                 val fastMetaDeferred = async {
-                    val raw = TorrentMetadataFastFetcher.fetchTorrentFileBytes(hash, timeoutMs = 1_600L)
-                    raw?.let { bytes -> runCatching { TorrentInfo.bdecode(bytes) }.getOrNull()?.takeIf { it.isValid } }
+                    // Tier 0 (0ms): Instant shared `.torrent` cache hit (from StreamsScreen button or prior session)!
+                    val sharedCachedBytes = TorrentFileCacheStore.getCachedBytes(hash)
+                    val sharedTi = sharedCachedBytes?.let { bytes ->
+                        runCatching { TorrentInfo.bdecode(bytes) }.getOrNull()?.takeIf { it.isValid }
+                    }
+                    if (sharedTi != null) {
+                        sharedCachedBytes to sharedTi
+                    } else {
+                        // Instant local workDir hit when resuming a paused torrent (0ms, zero network!)
+                        val localTi = cachedTorrentFile
+                            .takeIf { it.exists() && it.length() in 32L..(16L * 1024L * 1024L) }
+                            ?.let { f -> runCatching { TorrentInfo(f) }.getOrNull()?.takeIf { it.isValid } }
+                        if (localTi != null) {
+                            null to localTi
+                        } else {
+                            val raw = TorrentMetadataFastFetcher.fetchTorrentFileBytes(hash, timeoutMs = 1_800L)
+                            val ti = raw?.let { bytes -> runCatching { TorrentInfo.bdecode(bytes) }.getOrNull()?.takeIf { it.isValid } }
+                            if (ti != null) raw to ti else null
+                        }
+                    }
                 }
                 val sessionDeferred = async { ensureGhostBtSessionStarted(netProfile) }
 
                 val resolvedMap = debridDeferred.await()
                 val session = sessionDeferred.await()
-                val tiFast = withTimeoutOrNull(1_100L) { fastMetaDeferred.await() }
-                Triple(resolvedMap, tiFast, session)
+                val tiFastPair = withTimeoutOrNull(1_100L) { fastMetaDeferred.await() }
+                Triple(resolvedMap, tiFastPair, session)
+            }
+            val fastTorrentBytes = fastTorrentPair?.first
+            val fastTorrentInfo = fastTorrentPair?.second
+            if (fastTorrentBytes != null && !cachedTorrentFile.exists()) {
+                runCatching { writeFileAtomically(cachedTorrentFile, fastTorrentBytes) }
             }
 
             if (directResolvedByItem.isNotEmpty() && directResolvedByItem.size == worker.activeItems.size) {
@@ -928,10 +1032,9 @@ class DownloadManagerEngine(
                 return
             }
 
-            val workDir = File(storageManager.getStagingRoot(), "ghost_bt_${hash.take(16)}").apply { mkdirs() }
-            worker.workDir = workDir
-
-            val sources = firstSample.sourcesJoined.lines().filter { it.isNotBlank() }
+            val cachedTrackers = TorrentFileCacheStore.getCachedSummary(hash)?.trackerUrls.orEmpty()
+            val sources = (firstSample.sourcesJoined.lines().filter { it.isNotBlank() } +
+                cachedTrackers.map { "tracker:$it" }).distinct()
             val magnet = VerifiedPublicTrackers.buildRichMagnetUri(
                 infoHash = hash,
                 existingMagnet = firstSample.magnetUrl,
@@ -939,7 +1042,7 @@ class DownloadManagerEngine(
                 extraSources = sources
             )
 
-            // Instant metadata hit via HTTPS `.torrent` mirror skips 10–25s DHT ut_metadata wait!
+            // Instant metadata + .fastresume hit skips 10–60s DHT wait & full SHA-1 piece re-hash on resume!
             val sha1 = runCatching { Sha1Hash.parseHex(hash) }.getOrNull()
             var handle = synchronized(sessionLock) {
                 sha1?.let { runCatching { sm.find(it) }.getOrNull() }?.takeIf { it.isValid }
@@ -947,8 +1050,18 @@ class DownloadManagerEngine(
             if (handle == null) {
                 synchronized(sessionLock) {
                     if (fastTorrentInfo != null) {
-                        Log.i(TAG, "Ghost-BT instant HTTPS .torrent hit for $hash (${fastTorrentInfo.numFiles()} files)")
-                        sm.download(fastTorrentInfo, workDir)
+                        val validResume = fastResumeFile.takeIf { it.exists() && it.length() > 32L }
+                        if (validResume != null) {
+                            Log.i(TAG, "Ghost-BT instant .fastresume hit for $hash (${fastTorrentInfo.numFiles()} files)")
+                            runCatching {
+                                sm.download(fastTorrentInfo, workDir, validResume, null, null, torrent_flags_t())
+                            }.onFailure {
+                                sm.download(fastTorrentInfo, workDir)
+                            }
+                        } else {
+                            Log.i(TAG, "Ghost-BT instant HTTPS .torrent hit for $hash (${fastTorrentInfo.numFiles()} files)")
+                            sm.download(fastTorrentInfo, workDir)
+                        }
                     } else {
                         sm.download(magnet, workDir, torrent_flags_t())
                     }
@@ -1003,8 +1116,18 @@ class DownloadManagerEngine(
                 return
             }
 
-            // Persist warmed DHT table asynchronously for instant future starts
-            scope.launch { synchronized(sessionLock) { ghostBtSession?.let { saveDhtStateLocked(it) } } }
+            // Persist resolved peer metadata to shared `.torrent` cache + warmed DHT table asynchronously
+            scope.launch {
+                if (!TorrentFileCacheStore.hasCachedTorrent(hash)) {
+                    TorrentFileCacheStore.saveFromLibtorrentInfo(
+                        infoHash = hash,
+                        torrentInfo = ti,
+                        extraTrackers = getAllTrackers(sources),
+                        sourceTier = TorrentFetchTier.PEER_UT_METADATA
+                    )
+                }
+                synchronized(sessionLock) { ghostBtSession?.let { saveDhtStateLocked(it) } }
+            }
 
             val numPieces = ti.numPieces().coerceAtLeast(1)
             val pieceLen = ti.pieceLength().toLong().coerceAtLeast(16_384L)
@@ -1021,7 +1144,9 @@ class DownloadManagerEngine(
             val prevFileBytes = HashMap<String, Long>()
             var lastDbFlushMs = 0L
             var lastPrioritySignature = ""
-            var lastReannounceMs = System.currentTimeMillis()
+            var lastTrackerReannounceMs = System.currentTimeMillis()
+            var lastDhtReannounceMs = System.currentTimeMillis()
+            var lastResumeSaveMs = System.currentTimeMillis()
             var lowSpeedTicks = 0
             var pollTick = 0
 
@@ -1077,19 +1202,34 @@ class DownloadManagerEngine(
                 val isSwarmFinished = status?.isFinished == true || status?.isSeeding == true
 
                 val nowMs = System.currentTimeMillis()
+                // Anti-ban peer recovery: probe DHT every 20s when slow, but respect 45s cooldown on public trackers!
                 if (isOnline && swarmSpeed < 32_768L) {
                     lowSpeedTicks++
-                    if (lowSpeedTicks >= 8 && nowMs - lastReannounceMs > 12_000L) {
-                        lowSpeedTicks = 0
-                        lastReannounceMs = nowMs
-                        runCatching {
-                            validHandle.resume()
-                            validHandle.forceReannounce()
-                            validHandle.forceDHTAnnounce()
+                    if (lowSpeedTicks >= 8) {
+                        if (nowMs - lastDhtReannounceMs >= 20_000L) {
+                            lastDhtReannounceMs = nowMs
+                            runCatching {
+                                validHandle.resume()
+                                validHandle.forceDHTAnnounce()
+                            }
                         }
+                        if (nowMs - lastTrackerReannounceMs >= 45_000L) {
+                            lastTrackerReannounceMs = nowMs
+                            runCatching { validHandle.forceReannounce() }
+                        }
+                        lowSpeedTicks = 0
                     }
                 } else {
                     lowSpeedTicks = 0
+                }
+                // Periodically checkpoint .fastresume every 30s so crashes/pauses resume in <1s without re-hashing
+                if (nowMs - lastResumeSaveMs >= 30_000L) {
+                    lastResumeSaveMs = nowMs
+                    runCatching {
+                        if (validHandle.needSaveResumeData()) {
+                            validHandle.saveResumeData()
+                        }
+                    }
                 }
 
                 val shouldFlushDb = nowMs - lastDbFlushMs >= 2_000L
@@ -1404,18 +1544,25 @@ class DownloadManagerEngine(
     private suspend fun cleanupSwarmHandle(hash: String, worker: SwarmWorkerState) {
         val handle = worker.handle
         worker.handle = null
-        synchronized(sessionLock) {
-            val sm = ghostBtSession
-            if (handle != null && handle.isValid) {
-                runCatching { sm?.remove(handle) }
-            }
-        }
         val remainingForHash = dao.getAllDownloadsOnce().any {
             it.infoHash.equals(hash, ignoreCase = true) &&
                 (it.status == DownloadStatus.QUEUED ||
                     it.status == DownloadStatus.PAUSED ||
                     it.status == DownloadStatus.DOWNLOADING ||
                     it.status == DownloadStatus.EXPORTING)
+        }
+        // Persist .fastresume right before removing a paused/queued handle so Resume skips SHA-1 re-hash!
+        if (remainingForHash && handle != null && handle.isValid) {
+            runCatching {
+                handle.saveResumeData()
+            }
+            delay(180L)
+        }
+        synchronized(sessionLock) {
+            val sm = ghostBtSession
+            if (handle != null && handle.isValid) {
+                runCatching { sm?.remove(handle) }
+            }
         }
         if (!remainingForHash) {
             worker.workDir?.let { dir -> runCatching { dir.deleteRecursively() } }
@@ -1468,18 +1615,24 @@ class DownloadManagerEngine(
                     delay(1_500L)
                 }
 
-                // Single-RTT Range probe (`GET Range: bytes=0-0`) returns BOTH `206` Range support
-                // AND exact `totalBytes` from `Content-Range` in 1 round-trip instead of 2 (HEAD + GET)!
+                // Single-RTT Range probe (`GET Range: bytes=0-0`) returns BOTH `206` Range support,
+                // exact `totalBytes` from `Content-Range`, AND the final post-302 edge CDN URL so
+                // all 16 parallel workers skip redirect chains!
+                var effectiveUrl = url
                 var totalBytes = item.totalBytes.coerceAtLeast(0L)
                 var supportsRange = false
                 runCatching {
                     val probeReq = Request.Builder()
-                        .url(url)
+                        .url(effectiveUrl)
                         .get()
                         .header("User-Agent", DOWNLOAD_UA)
                         .header("Range", "bytes=0-0")
                         .build()
                     okHttpClient.newCall(probeReq).execute().use { resp ->
+                        val resolvedFinal = resp.request.url.toString()
+                        if (resp.isSuccessful && resolvedFinal.startsWith("http", ignoreCase = true)) {
+                            effectiveUrl = resolvedFinal
+                        }
                         if (resp.code == 206) {
                             supportsRange = true
                             val parsedTotal = resp.header("Content-Range").orEmpty()
@@ -1495,11 +1648,15 @@ class DownloadManagerEngine(
                 if (totalBytes <= 0L) {
                     runCatching {
                         val headReq = Request.Builder()
-                            .url(url)
+                            .url(effectiveUrl)
                             .head()
                             .header("User-Agent", DOWNLOAD_UA)
                             .build()
                         okHttpClient.newCall(headReq).execute().use { resp ->
+                            val resolvedFinal = resp.request.url.toString()
+                            if (resp.isSuccessful && resolvedFinal.startsWith("http", ignoreCase = true)) {
+                                effectiveUrl = resolvedFinal
+                            }
                             val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                             if (len > 0L) totalBytes = len
                             if (!supportsRange) {
@@ -1564,7 +1721,7 @@ class DownloadManagerEngine(
 
                 if (supportsRange && totalBytes >= 2L * 1024L * 1024L) {
                     segmentedHttpDownloader.downloadMultiSegment(
-                        url = url,
+                        url = effectiveUrl,
                         stagingFile = stagingFile,
                         sidecarFile = sidecarFile,
                         totalBytes = totalBytes,
@@ -1580,13 +1737,31 @@ class DownloadManagerEngine(
                         },
                         onRefreshUrl = {
                             val h = item.infoHash?.takeIf { it.isNotBlank() }
-                            if (h != null) resolveDirectHttpProvider(h, item.fileIdx) else null
+                            val debridRefreshed = if (h != null) resolveDirectHttpProvider(h, item.fileIdx) else null
+                            if (!debridRefreshed.isNullOrBlank()) {
+                                debridRefreshed
+                            } else if (effectiveUrl != rawUrl) {
+                                // Re-resolve original redirect URL if a short-lived edge CDN token expired!
+                                runCatching {
+                                    val reReq = Request.Builder()
+                                        .url(rawUrl)
+                                        .get()
+                                        .header("User-Agent", DOWNLOAD_UA)
+                                        .header("Range", "bytes=0-0")
+                                        .build()
+                                    okHttpClient.newCall(reReq).execute().use { resp ->
+                                        if (resp.isSuccessful) resp.request.url.toString() else rawUrl
+                                    }
+                                }.getOrDefault(rawUrl)
+                            } else {
+                                null
+                            }
                         },
                         onProgress = onProgressUpdate
                     )
                 } else {
                     segmentedHttpDownloader.downloadSingleStreamResilient(
-                        url = url,
+                        url = effectiveUrl,
                         stagingFile = stagingFile,
                         initialTotalBytes = totalBytes,
                         supportsRange = supportsRange,
@@ -1629,6 +1804,783 @@ class DownloadManagerEngine(
                     applySwarmBoostLimitsNow()
                 }
                 scope.launch { reconcileQueue() }
+            }
+        }
+    }
+
+    // ==================== ZERO-PHONE-STORAGE DIRECT-TO-ROUTER-HDD WORKER ====================
+
+    private suspend fun runRouterHddDownloadWorker(item: DownloadItemEntity) {
+        val id = item.id
+        try {
+            val rClient = routerStorageClient
+                ?: error("عميل قرص الراوتر غير مهيأ.")
+            val rEngine = routerDirectDownloadEngine
+                ?: error("محرك التنزيل المباشر للقرص غير متاح.")
+            val config = routerConfigProvider?.invoke()
+                ?: error("إعدادات قرص الراوتر غير متوفرة.")
+
+            require(config.isConfigured && config.enabled) {
+                "يرجى تفعيل اتصال قرص الراوتر (SMB أو FTP) من شاشة «قرص الراوتر HDD» أولاً."
+            }
+
+            val prefs = preferencesManager.preferencesFlow.first()
+            val baseDownloadFolder = config.sanitizedDownloadFolderPath.ifBlank { config.sanitizedBasePath }
+            if (config.protocol == com.streamer.android.data.nas.RouterProtocol.SMB &&
+                config.sanitizedShareName.isBlank() &&
+                baseDownloadFolder.isBlank()
+            ) {
+                error("يرجى الدخول إلى مجلد المشاركة على القرص وتعيينه كمجلد للتنزيل قبل البدء.")
+            }
+
+            // Check if this is HTTP/Debrid or Torrent (try Debrid direct HTTP resolution if infoHash exists)
+            val hash = item.infoHash?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotBlank() }
+            val directHttpUrl: String? = when {
+                item.streamUrl.startsWith("http://", ignoreCase = true) ||
+                    item.streamUrl.startsWith("https://", ignoreCase = true) -> {
+                    cachedCdnUrlProvider(item.streamUrl) ?: item.streamUrl
+                }
+                hash != null -> {
+                    runCatching { resolveDirectHttpProvider(hash, item.fileIdx) }.getOrNull()
+                        ?.takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                }
+                else -> null
+            }
+
+            var lastDbSaveMs = 0L
+            val onProgressUpdate: suspend (RouterTransferProgress) -> Unit = { snap ->
+                val eta = if (snap.speedBps > 1024L && snap.totalBytes > snap.downloadedBytes) {
+                    (snap.totalBytes - snap.downloadedBytes) / snap.speedBps
+                } else null
+
+                liveMetricsMap[id] = LiveDownloadMetrics(
+                    id = id,
+                    downloadedBytes = snap.downloadedBytes,
+                    totalBytes = snap.totalBytes,
+                    speedBps = snap.speedBps,
+                    seeds = snap.seeds,
+                    peers = snap.peers,
+                    status = DownloadStatus.DOWNLOADING,
+                    isSharedSwarm = false,
+                    etaSeconds = eta,
+                    activeSegments = snap.activeConnections,
+                    totalSegments = snap.activeConnections,
+                    isWaitingForNetwork = snap.isWaitingForNetwork,
+                    isBoosted = _boostedDownloadId.value == id
+                )
+                refreshTelemetrySnapshot()
+
+                val now = System.currentTimeMillis()
+                if (now - lastDbSaveMs >= 1_800L) {
+                    lastDbSaveMs = now
+                    dao.updateDownloadProgress(
+                        id = id,
+                        status = DownloadStatus.DOWNLOADING,
+                        downloadedBytes = snap.downloadedBytes,
+                        totalBytes = snap.totalBytes,
+                        speedBps = snap.speedBps,
+                        seeds = snap.seeds,
+                        peers = snap.peers,
+                        updatedAt = now
+                    )
+                }
+            }
+
+            var resolvedShareName = item.remoteShareName.orEmpty().ifBlank { config.sanitizedShareName }
+            var resolvedRelativeDir = item.relativeFolder
+
+            val transferResult = if (!directHttpUrl.isNullOrBlank()) {
+                // HTTP / Debrid -> Direct RAM-to-HDD transfer (SMB multi-connection or FTP ordered prefetch)
+                val finalRelPath = item.remoteRelativePath?.takeIf { it.isNotBlank() } ?: run {
+                    val organized = RouterDownloadPathBuilder.buildAutoOrganizedPath(
+                        baseDownloadFolder = baseDownloadFolder,
+                        mediaType = item.mediaType,
+                        mediaTitle = item.mediaTitle,
+                        season = item.season,
+                        episode = item.episode,
+                        qualityBadge = item.qualityBadge,
+                        originalFileNameOrUrl = item.fileName.ifBlank { directHttpUrl }
+                    )
+                    resolvedRelativeDir = organized.relativeDir
+                    organized.fullRelativePath
+                }
+                if (resolvedRelativeDir.isBlank()) {
+                    resolvedRelativeDir = RouterPathUtils.parentPath(finalRelPath)
+                }
+
+                val target = rClient.createWriteTarget(
+                    config = config,
+                    finalRelativePath = finalRelPath,
+                    shareNameOverride = resolvedShareName
+                )
+                resolvedShareName = target.shareName
+                dao.updateDownloadRemoteTargetInfo(
+                    id = id,
+                    fileName = finalRelPath.substringAfterLast('/'),
+                    relativeFolder = resolvedRelativeDir,
+                    remoteRelativePath = target.finalRelativePath,
+                    remoteShareName = target.shareName.ifBlank { null },
+                    remoteProtocol = config.protocol.key
+                )
+
+                val latestRow = dao.getDownloadById(id)
+                val connections = prefs.httpDownloadSegments.coerceIn(2, 6)
+                rEngine.downloadHttpDirectToRouter(
+                    initialUrl = directHttpUrl,
+                    target = target,
+                    existingRangesJson = latestRow?.remoteRangesJson,
+                    desiredConnections = connections,
+                    isNetworkAvailable = { networkAvailable.get() },
+                    onRefreshUrl = {
+                        if (hash != null) {
+                            resolveDirectHttpProvider(hash, item.fileIdx)
+                        } else if (item.streamUrl.startsWith("http", ignoreCase = true) && directHttpUrl != item.streamUrl) {
+                            item.streamUrl
+                        } else {
+                            null
+                        }
+                    },
+                    onRangesUpdated = { rangesJson, doneBytes, totalBytes ->
+                        dao.updateDownloadRemoteRanges(
+                            id = id,
+                            remoteRangesJson = rangesJson,
+                            downloadedBytes = doneBytes,
+                            totalBytes = totalBytes
+                        )
+                    },
+                    onProgress = onProgressUpdate
+                )
+            } else {
+                // Torrent (Movie / Episode / Season Pack) -> Router HDD via the user's chosen Download Engine
+                // (100% independent of streaming engine: supports BOTH Ghost libtorrent AND Webtor HTTP!)
+                val cleanHash = hash ?: error("رابط التورنت غير صالح للتنزيل المباشر.")
+                val sources = item.sourcesJoined.lines().map { it.trim() }.filter { it.isNotBlank() }
+                val torrentDlMode = TorrentDownloadEngineMode.fromKey(prefs.torrentDownloadEngine)
+
+                val targetFactory: suspend (String, Long) -> RouterRemoteWriteTarget = { resolvedTorrentFileName, _ ->
+                    val finalRelPath = item.remoteRelativePath?.takeIf { it.isNotBlank() } ?: run {
+                        val organized = RouterDownloadPathBuilder.buildAutoOrganizedPath(
+                            baseDownloadFolder = baseDownloadFolder,
+                            mediaType = item.mediaType,
+                            mediaTitle = item.mediaTitle,
+                            season = item.season,
+                            episode = item.episode,
+                            qualityBadge = item.qualityBadge,
+                            originalFileNameOrUrl = resolvedTorrentFileName
+                        )
+                        resolvedRelativeDir = organized.relativeDir
+                        organized.fullRelativePath
+                    }
+                    if (resolvedRelativeDir.isBlank()) {
+                        resolvedRelativeDir = RouterPathUtils.parentPath(finalRelPath)
+                    }
+                    val target = rClient.createWriteTarget(
+                        config = config,
+                        finalRelativePath = finalRelPath,
+                        shareNameOverride = resolvedShareName
+                    )
+                    resolvedShareName = target.shareName
+                    dao.updateDownloadRemoteTargetInfo(
+                        id = id,
+                        fileName = finalRelPath.substringAfterLast('/'),
+                        relativeFolder = resolvedRelativeDir,
+                        remoteRelativePath = target.finalRelativePath,
+                        remoteShareName = target.shareName.ifBlank { null },
+                        remoteProtocol = config.protocol.key
+                    )
+                    target
+                }
+
+                if (torrentDlMode == TorrentDownloadEngineMode.GHOST_LIBTORRENT) {
+                    val netProfile = NetworkProfileHelper.resolveProfile(context, prefs.turboNetworkMode)
+                    downloadTorrentDirectToRouterViaGhost(
+                        item = item,
+                        cleanHash = cleanHash,
+                        extraSources = sources,
+                        netProfile = netProfile,
+                        targetFactory = targetFactory,
+                        onProgress = onProgressUpdate
+                    )
+                } else {
+                    val ensureReady = ensureTorrServerReadyProvider
+                        ?: error("محرك Webtor-Core المدمج غير متاح حالياً.")
+                    val status = ensureReady()
+                    if (!status.isAvailable || status.baseUrl.isBlank()) {
+                        error("تعذر تشغيل محرك Webtor-Core المدمج للبث المباشر إلى القرص — يمكنك التبديل إلى Ghost libtorrent من إعدادات التنزيل.")
+                    }
+
+                    rEngine.downloadTorrentDirectToRouter(
+                        torrServerBaseUrl = status.baseUrl,
+                        infoHash = cleanHash,
+                        magnetUrl = item.magnetUrl ?: item.streamUrl,
+                        extraSources = sources,
+                        requestedFileIdx = item.fileIdx,
+                        displayName = item.mediaTitle,
+                        isNetworkAvailable = { networkAvailable.get() },
+                        targetFactory = targetFactory,
+                        onProgress = onProgressUpdate
+                    )
+                }
+            }
+
+            // Completed atomically on Router HDD!
+            val finalSavedUri = "router://${config.protocol.key.lowercase(Locale.US)}/${transferResult.finalRelativePath}"
+            dao.markRouterDownloadCompleted(
+                id = id,
+                totalBytes = transferResult.totalBytes,
+                fileName = transferResult.resolvedFileName,
+                relativeFolder = RouterPathUtils.parentPath(transferResult.finalRelativePath),
+                savedUri = finalSavedUri,
+                remoteRelativePath = transferResult.finalRelativePath,
+                remoteShareName = resolvedShareName.ifBlank { null },
+                remoteProtocol = config.protocol.key
+            )
+            syncPackStatusIfApplicable(item, DownloadStatus.COMPLETED, finalSavedUri)
+            liveMetricsMap.remove(id)
+
+            // Auto-download preferred Arabic/matching `.srt` sidecar subtitles directly to the Router HDD!
+            runCatching {
+                autoUploadBestSubtitlesToRouter(
+                    item = item.copy(
+                        fileName = transferResult.resolvedFileName,
+                        remoteRelativePath = transferResult.finalRelativePath,
+                        remoteShareName = resolvedShareName.ifBlank { null }
+                    ),
+                    config = config,
+                    routerClient = rClient,
+                    preferredLang = prefs.preferredSubtitleLang,
+                    maxSubtitleCount = prefs.downloadSubtitleMaxCount.takeIf { it > 0 }?.coerceAtMost(5) ?: 3
+                )
+            }
+
+            val epLabel = if (item.season != null && item.episode != null) {
+                String.format(Locale.US, "S%02dE%02d", item.season, item.episode)
+            } else {
+                item.qualityBadge
+            }
+            _completionEvents.tryEmit(
+                DownloadCompletionEvent(
+                    downloadId = id,
+                    title = item.mediaTitle,
+                    subtitle = epLabel,
+                    savedFolder = "قرص الراوتر HDD (${config.protocol.displayName})"
+                )
+            )
+            refreshTelemetrySnapshot()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.e(TAG, "Router HDD direct download failed for $id", t)
+            liveMetricsMap.remove(id)
+            dao.updateDownloadStatus(
+                id,
+                DownloadStatus.FAILED,
+                RouterStorageClient.formatFriendlyError(t)
+            )
+            refreshTelemetrySnapshot()
+        } finally {
+            withContext(NonCancellable) {
+                activeHttpJobs.remove(id)
+                if (_boostedDownloadId.value == id) {
+                    _boostedDownloadId.value = null
+                    applySwarmBoostLimitsNow()
+                }
+                scope.launch { reconcileQueue() }
+            }
+        }
+    }
+
+    /**
+     * Streams a torrent file directly from Ghost (`libtorrent4j`) into the user's Router HDD (SMB 2/3 or FTP/FTPS).
+     * Uses a bounded sequential sliding priority window (~24 MB ahead of the write cursor) so pieces arrive
+     * in strict order, flushes each verified piece straight into the Router HDD `.streamerpart` file (supporting
+     * byte-exact resume), commits an atomic rename on completion, and removes the temporary staging folder.
+     */
+    private suspend fun downloadTorrentDirectToRouterViaGhost(
+        item: DownloadItemEntity,
+        cleanHash: String,
+        extraSources: List<String>,
+        netProfile: AdaptiveNetworkProfile,
+        targetFactory: suspend (resolvedFileName: String, totalBytes: Long) -> RouterRemoteWriteTarget,
+        onProgress: suspend (RouterTransferProgress) -> Unit
+    ): RouterTransferResult = withContext(Dispatchers.IO) {
+        val workDir = File(
+            storageManager.getStagingRoot(),
+            "ghost_router_${cleanHash.take(16)}_${item.id.take(8)}"
+        ).apply { mkdirs() }
+
+        val (fastTorrentInfo, sm) = coroutineScope {
+            val fastMetaDeferred = async {
+                val sharedBytes = TorrentFileCacheStore.getCachedBytes(cleanHash)
+                val sharedTi = sharedBytes?.let { bytes ->
+                    runCatching { TorrentInfo.bdecode(bytes) }.getOrNull()?.takeIf { it.isValid }
+                }
+                if (sharedTi != null) {
+                    sharedTi
+                } else {
+                    val raw = TorrentMetadataFastFetcher.fetchTorrentFileBytes(cleanHash, timeoutMs = 1_800L)
+                    raw?.let { bytes -> runCatching { TorrentInfo.bdecode(bytes) }.getOrNull()?.takeIf { it.isValid } }
+                }
+            }
+            val sessionDeferred = async { ensureGhostBtSessionStarted(netProfile) }
+            val session = sessionDeferred.await()
+            val tiFast = withTimeoutOrNull(1_400L) { fastMetaDeferred.await() }
+            tiFast to session
+        }
+
+        val cachedTrackers = TorrentFileCacheStore.getCachedSummary(cleanHash)?.trackerUrls.orEmpty()
+        val enrichedSources = (extraSources + cachedTrackers.map { "tracker:$it" }).distinct()
+        val magnet = VerifiedPublicTrackers.buildRichMagnetUri(
+            infoHash = cleanHash,
+            existingMagnet = item.magnetUrl ?: item.streamUrl,
+            displayName = item.mediaTitle,
+            extraSources = enrichedSources
+        )
+
+        val sha1 = runCatching { Sha1Hash.parseHex(cleanHash) }.getOrNull()
+        var createdOwnHandle = false
+        var handle = synchronized(sessionLock) {
+            sha1?.let { runCatching { sm.find(it) }.getOrNull() }?.takeIf { it.isValid }
+        }
+        if (handle == null) {
+            synchronized(sessionLock) {
+                if (fastTorrentInfo != null) {
+                    sm.download(fastTorrentInfo, workDir)
+                } else {
+                    sm.download(magnet, workDir, torrent_flags_t())
+                }
+            }
+            createdOwnHandle = true
+            repeat(60) {
+                handle = sha1?.let { runCatching { sm.find(it) }.getOrNull() }?.takeIf { it.isValid }
+                if (handle != null) return@repeat
+                delay(40L)
+            }
+        }
+        val validHandle = handle ?: error("تعذر بدء جلسة Ghost libtorrent للتنزيل إلى القرص.")
+
+        var raf: RandomAccessFile? = null
+        var remoteOut: java.io.OutputStream? = null
+        try {
+            runCatching {
+                validHandle.setDownloadLimit(0)
+                validHandle.unsetFlags(TorrentFlags.AUTO_MANAGED)
+                validHandle.unsetFlags(TorrentFlags.PAUSED)
+                validHandle.setFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                validHandle.resume()
+            }
+            getAllTrackers(enrichedSources).forEach { tr ->
+                runCatching { validHandle.addTracker(AnnounceEntry(tr)) }
+            }
+            runCatching {
+                validHandle.forceReannounce()
+                validHandle.forceDHTAnnounce()
+            }
+
+            // Wait for torrent metadata (instant when .torrent cache hit)
+            val metaDeadline = System.currentTimeMillis() + 45_000L
+            var resolvedTi: TorrentInfo? = fastTorrentInfo
+            var lastMetaAnnounceMs = System.currentTimeMillis()
+            while (resolvedTi == null && currentCoroutineContext().isActive && System.currentTimeMillis() < metaDeadline && validHandle.isValid) {
+                val st = runCatching { validHandle.status() }.getOrNull()
+                if (st != null && st.hasMetadata()) {
+                    resolvedTi = runCatching { validHandle.torrentFile() }.getOrNull()?.takeIf { it.isValid }
+                    if (resolvedTi != null) break
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastMetaAnnounceMs >= 6_000L) {
+                    lastMetaAnnounceMs = now
+                    runCatching {
+                        validHandle.forceReannounce()
+                        validHandle.forceDHTAnnounce()
+                    }
+                }
+                onProgress(
+                    RouterTransferProgress(
+                        downloadedBytes = item.downloadedBytes,
+                        totalBytes = item.totalBytes,
+                        speedBps = 0L,
+                        seeds = st?.numSeeds()?.coerceAtLeast(0) ?: 0,
+                        peers = st?.numPeers()?.coerceAtLeast(0) ?: 0,
+                        activeConnections = 1,
+                        isWaitingForNetwork = !networkAvailable.get()
+                    )
+                )
+                delay(120L)
+            }
+            val ti = resolvedTi?.takeIf { it.isValid }
+                ?: error("تعذر جلب بيانات التورنت عبر Ghost libtorrent (لا توجد مصادر متصلة حالياً).")
+
+            scope.launch {
+                if (!TorrentFileCacheStore.hasCachedTorrent(cleanHash)) {
+                    TorrentFileCacheStore.saveFromLibtorrentInfo(
+                        infoHash = cleanHash,
+                        torrentInfo = ti,
+                        extraTrackers = getAllTrackers(enrichedSources),
+                        sourceTier = TorrentFetchTier.PEER_UT_METADATA
+                    )
+                }
+                synchronized(sessionLock) { ghostBtSession?.let { saveDhtStateLocked(it) } }
+            }
+
+            val numPieces = ti.numPieces().coerceAtLeast(1)
+            val pieceLen = ti.pieceLength().toLong().coerceAtLeast(16_384L)
+            val fileMetas = extractFileMetas(ti, pieceLen, numPieces)
+            if (fileMetas.isEmpty()) error("ملف التورنت لا يحتوي على ملفات فيديو صالحة.")
+
+            val targetIdx = pickTargetVideoFileIndex(fileMetas, item.fileIdx)
+            val targetMeta = fileMetas[targetIdx]
+            val fileSize = targetMeta.fileSize.coerceAtLeast(1L)
+            val fileOffset = ti.files().fileOffset(targetMeta.fileIdx).coerceAtLeast(0L)
+            val totalTorrentSize = ti.totalSize().coerceAtLeast(fileOffset + fileSize)
+
+            val target = targetFactory(targetMeta.fileName, fileSize)
+            target.ensureParentDirs()
+
+            var flushedBytes = target.getExistingPartSize().coerceIn(0L, fileSize)
+            if (flushedBytes >= fileSize) {
+                target.commitAtomicRename()
+                return@withContext RouterTransferResult(
+                    totalBytes = fileSize,
+                    finalRelativePath = target.finalRelativePath,
+                    resolvedFileName = target.finalRelativePath.substringAfterLast('/')
+                )
+            }
+
+            remoteOut = try {
+                target.openSequentialWriter(flushedBytes)
+            } catch (_: FtpResumeMismatchException) {
+                flushedBytes = 0L
+                target.openSequentialWriter(0L)
+            }
+
+            // Isolate target file if this handle belongs solely to this Router HDD download
+            val isSharedWithPhoneSwarm = activeSwarmWorkers.containsKey(cleanHash)
+            if (!isSharedWithPhoneSwarm) {
+                for (i in 0 until ti.numFiles()) {
+                    runCatching {
+                        validHandle.filePriority(
+                            i,
+                            if (i == targetMeta.fileIdx) Priority.DEFAULT else Priority.IGNORE
+                        )
+                    }
+                }
+            } else {
+                runCatching { validHandle.filePriority(targetMeta.fileIdx, Priority.DEFAULT) }
+            }
+
+            val effectiveSaveDir = runCatching { File(validHandle.savePath()) }
+                .getOrNull()?.takeIf { it.path.isNotBlank() } ?: workDir
+            val sourceDiskFile = File(effectiveSaveDir, targetMeta.relPath)
+
+            // Bounded sliding priority window (~24 MB ahead) keeps phone staging tiny while maintaining top speed
+            val windowPieces = ((24L * 1024L * 1024L) / pieceLen).toInt().coerceIn(6, 64)
+            var lastWindowPiece = -1
+            var initialTailMuted = false
+
+            fun applySlidingWindow(curPiece: Int) {
+                if (curPiece == lastWindowPiece) return
+                lastWindowPiece = curPiece
+                val winEnd = (curPiece + windowPieces).coerceAtMost(targetMeta.lastPiece)
+                if (!isSharedWithPhoneSwarm) {
+                    val muteStart = if (curPiece > targetMeta.firstPiece) {
+                        (curPiece - 8).coerceAtLeast(targetMeta.firstPiece)
+                    } else {
+                        targetMeta.firstPiece
+                    }
+                    for (p in muteStart until curPiece) {
+                        runCatching { validHandle.piecePriority(p, Priority.IGNORE) }
+                    }
+                    if (!initialTailMuted) {
+                        initialTailMuted = true
+                        for (p in targetMeta.firstPiece until curPiece) {
+                            runCatching { validHandle.piecePriority(p, Priority.IGNORE) }
+                        }
+                        for (p in (winEnd + 1)..targetMeta.lastPiece) {
+                            runCatching { validHandle.piecePriority(p, Priority.IGNORE) }
+                        }
+                    }
+                }
+                for (p in curPiece..winEnd) {
+                    val prio = when {
+                        p <= curPiece + 2 -> Priority.TOP_PRIORITY
+                        p <= curPiece + 7 -> Priority.SIX
+                        else -> Priority.DEFAULT
+                    }
+                    runCatching { validHandle.piecePriority(p, prio) }
+                }
+                // Deadlines on the very next pieces force peers to prioritize strict sequential delivery
+                runCatching { validHandle.setPieceDeadline(curPiece, 100) }
+                if (curPiece + 1 <= targetMeta.lastPiece) {
+                    runCatching { validHandle.setPieceDeadline(curPiece + 1, 250) }
+                }
+                if (curPiece + 2 <= targetMeta.lastPiece) {
+                    runCatching { validHandle.setPieceDeadline(curPiece + 2, 500) }
+                }
+            }
+
+            val copyBuffer = ByteArray(256 * 1024)
+            var lastProgressMs = 0L
+            var lastDhtReannounceMs = System.currentTimeMillis()
+            var lastTrackerReannounceMs = System.currentTimeMillis()
+            var stalledTicks = 0
+            var speedWindowStartMs = System.currentTimeMillis()
+            var speedWindowBytes = 0L
+            var lastWriteSpeedBps = 0L
+
+            while (flushedBytes < fileSize && currentCoroutineContext().isActive) {
+                if (!validHandle.isValid) {
+                    error("توقفت جلسة Ghost libtorrent بشكل غير متوقع.")
+                }
+
+                val curPiece = ((fileOffset + flushedBytes) / pieceLen).toInt()
+                    .coerceIn(targetMeta.firstPiece, targetMeta.lastPiece)
+                applySlidingWindow(curPiece)
+
+                val haveCur = runCatching { validHandle.havePiece(curPiece) }.getOrDefault(false)
+                if (haveCur) {
+                    stalledTicks = 0
+                    val pieceGlobalStart = curPiece.toLong() * pieceLen
+                    val pieceGlobalEnd = minOf(totalTorrentSize, pieceGlobalStart + pieceLen)
+                    val chunkStart = maxOf(flushedBytes, pieceGlobalStart - fileOffset)
+                    val chunkEnd = minOf(fileSize, pieceGlobalEnd - fileOffset)
+                    val bytesToCopy = (chunkEnd - chunkStart).coerceAtLeast(0L)
+
+                    if (bytesToCopy > 0L) {
+                        // Ensure libtorrent has flushed the completed piece to disk before reading
+                        var diskWait = 0
+                        while ((!sourceDiskFile.exists() || sourceDiskFile.length() < chunkEnd) &&
+                            diskWait < 30 && currentCoroutineContext().isActive
+                        ) {
+                            if (diskWait == 0 || diskWait == 6 || diskWait == 14) {
+                                runCatching { validHandle.flushCache() }
+                            }
+                            delay(50L)
+                            diskWait++
+                        }
+                        if (!sourceDiskFile.exists() || sourceDiskFile.length() < chunkEnd) {
+                            runCatching { validHandle.flushCache() }
+                            delay(100L)
+                        }
+                        if (raf == null) {
+                            raf = RandomAccessFile(sourceDiskFile, "r")
+                        }
+                        val reader = raf!!
+                        reader.seek(chunkStart)
+                        var remaining = bytesToCopy
+                        val out = remoteOut!!
+                        while (remaining > 0L && currentCoroutineContext().isActive) {
+                            val toRead = minOf(copyBuffer.size.toLong(), remaining).toInt()
+                            val n = reader.read(copyBuffer, 0, toRead)
+                            if (n <= 0) {
+                                runCatching { validHandle.flushCache() }
+                                delay(40L)
+                                val retry = reader.read(copyBuffer, 0, toRead)
+                                if (retry <= 0) {
+                                    error("تعذر قراءة القطعة $curPiece من التخزين المؤقت لنقلها إلى القرص.")
+                                }
+                                out.write(copyBuffer, 0, retry)
+                                remaining -= retry
+                                flushedBytes += retry
+                                speedWindowBytes += retry
+                            } else {
+                                out.write(copyBuffer, 0, n)
+                                remaining -= n
+                                flushedBytes += n
+                                speedWindowBytes += n
+                            }
+                        }
+                    } else {
+                        // Guard against zero-length advance
+                        flushedBytes = maxOf(flushedBytes, chunkEnd)
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val elapsed = now - speedWindowStartMs
+                    if (elapsed >= 800L) {
+                        lastWriteSpeedBps = (speedWindowBytes * 1000L) / elapsed.coerceAtLeast(1L)
+                        speedWindowStartMs = now
+                        speedWindowBytes = 0L
+                    }
+                    if (now - lastProgressMs >= 450L || flushedBytes >= fileSize) {
+                        lastProgressMs = now
+                        val st = runCatching { validHandle.status() }.getOrNull()
+                        val swarmSpeed = st?.downloadPayloadRate()?.toLong()?.coerceAtLeast(0L) ?: 0L
+                        val effectiveSpeed = maxOf(swarmSpeed, lastWriteSpeedBps)
+                        onProgress(
+                            RouterTransferProgress(
+                                downloadedBytes = flushedBytes.coerceAtMost(fileSize),
+                                totalBytes = fileSize,
+                                speedBps = if (networkAvailable.get()) effectiveSpeed else 0L,
+                                seeds = st?.numSeeds()?.coerceAtLeast(0) ?: 0,
+                                peers = st?.numPeers()?.coerceAtLeast(0) ?: 0,
+                                activeConnections = 1,
+                                isWaitingForNetwork = !networkAvailable.get()
+                            )
+                        )
+                    }
+                } else {
+                    val now = System.currentTimeMillis()
+                    val isOnline = networkAvailable.get()
+                    val st = runCatching { validHandle.status() }.getOrNull()
+                    val swarmSpeed = if (isOnline) st?.downloadPayloadRate()?.toLong()?.coerceAtLeast(0L) ?: 0L else 0L
+
+                    if (isOnline && swarmSpeed < 16_384L) {
+                        stalledTicks++
+                        if (stalledTicks >= 16) {
+                            if (now - lastDhtReannounceMs >= 20_000L) {
+                                lastDhtReannounceMs = now
+                                runCatching {
+                                    validHandle.resume()
+                                    validHandle.forceDHTAnnounce()
+                                }
+                            }
+                            if (now - lastTrackerReannounceMs >= 45_000L) {
+                                lastTrackerReannounceMs = now
+                                runCatching { validHandle.forceReannounce() }
+                            }
+                            stalledTicks = 0
+                        }
+                    } else {
+                        stalledTicks = 0
+                    }
+
+                    if (now - lastProgressMs >= 500L) {
+                        lastProgressMs = now
+                        onProgress(
+                            RouterTransferProgress(
+                                downloadedBytes = flushedBytes,
+                                totalBytes = fileSize,
+                                speedBps = swarmSpeed,
+                                seeds = if (isOnline) st?.numSeeds()?.coerceAtLeast(0) ?: 0 else 0,
+                                peers = if (isOnline) st?.numPeers()?.coerceAtLeast(0) ?: 0 else 0,
+                                activeConnections = 1,
+                                isWaitingForNetwork = !isOnline
+                            )
+                        )
+                    }
+                    delay(120L)
+                }
+            }
+
+            if (!currentCoroutineContext().isActive) {
+                throw CancellationException("Ghost Router HDD transfer cancelled")
+            }
+
+            remoteOut?.flush()
+            remoteOut?.close()
+            remoteOut = null
+            target.commitAtomicRename()
+
+            RouterTransferResult(
+                totalBytes = fileSize,
+                finalRelativePath = target.finalRelativePath,
+                resolvedFileName = target.finalRelativePath.substringAfterLast('/')
+            )
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { raf?.close() }
+                runCatching { remoteOut?.close() }
+                if (createdOwnHandle && !activeSwarmWorkers.containsKey(cleanHash)) {
+                    synchronized(sessionLock) {
+                        if (validHandle.isValid) {
+                            runCatching { ghostBtSession?.remove(validHandle) }
+                        }
+                    }
+                }
+                runCatching { workDir.deleteRecursively() }
+            }
+        }
+    }
+
+    private suspend fun autoUploadBestSubtitlesToRouter(
+        item: DownloadItemEntity,
+        config: RouterStorageConfig,
+        routerClient: RouterStorageClient,
+        preferredLang: String,
+        maxSubtitleCount: Int
+    ) {
+        val videoRemotePath = item.remoteRelativePath?.takeIf { it.isNotBlank() } ?: return
+        val (resolvedSeason, resolvedEpisode) = resolveItemSeasonEpisode(item)
+        val isEpisodic = item.mediaType.equals("series", ignoreCase = true) ||
+            item.mediaType.equals("anime", ignoreCase = true)
+        if (isEpisodic && resolvedEpisode == null) return
+
+        val lookupId = if (resolvedEpisode != null) {
+            com.streamer.android.data.torrent.EpisodeFilenameParser.buildCanonicalEpisodeId(
+                mediaId = item.mediaId.ifBlank { item.episodeId },
+                mediaType = item.mediaType,
+                season = resolvedSeason,
+                episode = resolvedEpisode
+            )
+        } else {
+            item.episodeId.ifBlank { item.mediaId }
+        }
+        if (lookupId.isBlank()) return
+
+        val tracks = runCatching { fetchSubtitlesProvider(item.mediaType, lookupId) }.getOrNull().orEmpty()
+        if (tracks.isEmpty()) return
+
+        val normPref = com.streamer.android.data.model.AddonPresets.normalizeSubtitleLangCode(preferredLang)
+        val candidates = when (normPref) {
+            "ara" -> tracks.filter {
+                it.isArabic || com.streamer.android.data.model.AddonPresets.normalizeSubtitleLangCode(it.languageCode) == "ara"
+            }
+            else -> tracks.filter {
+                com.streamer.android.data.model.AddonPresets.normalizeSubtitleLangCode(it.languageCode) == normPref
+            }
+        }.filter { track ->
+            if (resolvedEpisode == null) true
+            else {
+                com.streamer.android.data.torrent.EpisodeFilenameParser.evaluateEpisodeMatch(
+                    text = track.providerName,
+                    targetSeason = resolvedSeason,
+                    targetEpisode = resolvedEpisode
+                ) != com.streamer.android.data.torrent.EpisodeMatchResult.MISMATCH
+            }
+        }.distinctBy { it.url.trim() }.take(maxSubtitleCount * 2)
+
+        var uploaded = 0
+        val seenHashes = mutableSetOf<String>()
+        for (track in candidates) {
+            if (uploaded >= maxSubtitleCount) break
+            val bytes = subtitleParser.fetchSubtitleAsCleanUtf8Srt(
+                url = track.url,
+                extraHeaders = track.extraHeaders,
+                targetSeason = resolvedSeason,
+                targetEpisode = resolvedEpisode,
+                videoFileName = item.fileName
+            ).getOrNull()?.takeIf { it.isNotEmpty() } ?: continue
+
+            val hashSig = computeQuickSha256(bytes)
+            if (!seenHashes.add(hashSig)) continue
+
+            val shortLang = if (normPref == "ara") "ar" else normPref.take(2)
+            val remoteSubPath = RouterDownloadPathBuilder.buildSidecarSubtitlePath(
+                videoFullRelativePath = videoRemotePath,
+                langCode = shortLang,
+                variantIndex = uploaded
+            )
+            val writeRes = routerClient.writeSmallRemoteFile(
+                config = config,
+                relativePath = remoteSubPath,
+                bytes = bytes,
+                shareNameOverride = item.remoteShareName.orEmpty()
+            )
+            if (writeRes.isSuccess) {
+                dao.upsertDownloadedSubtitle(
+                    DownloadedSubtitleEntity(
+                        id = UUID.randomUUID().toString(),
+                        downloadId = item.id,
+                        languageCode = track.languageCode,
+                        languageName = track.languageName,
+                        providerName = track.providerName,
+                        fileName = remoteSubPath.substringAfterLast('/'),
+                        savedUri = "router://${config.protocol.key.lowercase(Locale.US)}/$remoteSubPath",
+                        isDefault = uploaded == 0
+                    )
+                )
+                uploaded++
             }
         }
     }
@@ -1720,7 +2672,14 @@ class DownloadManagerEngine(
                 savedUri = savedUri,
                 status = DownloadStatus.COMPLETED
             )
-            runCatching { autoDownloadBestSubtitle(completedItem, prefs.preferredSubtitleLang, prefs.customDownloadTreeUri) }
+            runCatching {
+                autoDownloadBestSubtitle(
+                    item = completedItem,
+                    preferredLang = prefs.preferredSubtitleLang,
+                    customTreeUri = prefs.customDownloadTreeUri,
+                    maxSubtitleCount = prefs.downloadSubtitleMaxCount
+                )
+            }
 
             val epLabel = if (item.season != null && item.episode != null) {
                 String.format(Locale.US, "S%02dE%02d", item.season, item.episode)
@@ -1752,16 +2711,60 @@ class DownloadManagerEngine(
         return succeeded
     }
 
+    private fun resolveItemSeasonEpisode(item: DownloadItemEntity): Pair<Int?, Int?> {
+        var s = item.season
+        var e = item.episode
+        if (s == null || e == null) {
+            val (idS, idE) = com.streamer.android.data.torrent.EpisodeFilenameParser.parseSeasonEpisodeFromId(item.episodeId)
+            if (s == null) s = idS
+            if (e == null) e = idE
+        }
+        if (s == null || e == null) {
+            val (titleS, titleE) = com.streamer.android.data.torrent.EpisodeFilenameParser.parseSeasonEpisode(item.episodeTitle)
+            if (s == null) s = titleS
+            if (e == null) e = titleE
+        }
+        if (s == null || e == null) {
+            val (fileS, fileE) = com.streamer.android.data.torrent.EpisodeFilenameParser.parseSeasonEpisode(item.fileName)
+            if (s == null) s = fileS
+            if (e == null) e = fileE
+        }
+        return s to e
+    }
+
     private suspend fun autoDownloadBestSubtitle(
         item: DownloadItemEntity,
         preferredLang: String,
-        customTreeUri: String
+        customTreeUri: String,
+        maxSubtitleCount: Int = 0
     ) {
-        val lookupId = item.episodeId.ifBlank { item.mediaId }
+        val (resolvedSeason, resolvedEpisode) = resolveItemSeasonEpisode(item)
+        val isEpisodic = item.mediaType.equals("series", ignoreCase = true) ||
+            item.mediaType.equals("anime", ignoreCase = true)
+
+        // Never query subtitle providers with a bare series ID without episode numbers (causes Episode 1 subs for all episodes!)
+        if (isEpisodic && resolvedEpisode == null) {
+            Log.w(TAG, "Skipping auto-subtitle for episodic item '${item.fileName}' because episode number could not be determined")
+            return
+        }
+
+        val lookupId = if (resolvedEpisode != null) {
+            com.streamer.android.data.torrent.EpisodeFilenameParser.buildCanonicalEpisodeId(
+                mediaId = item.mediaId.ifBlank { item.episodeId },
+                mediaType = item.mediaType,
+                season = resolvedSeason,
+                episode = resolvedEpisode
+            )
+        } else {
+            item.episodeId.ifBlank { item.mediaId }
+        }
         if (lookupId.isBlank()) return
+
         val tracks = runCatching { fetchSubtitlesProvider(item.mediaType, lookupId) }.getOrNull().orEmpty()
         if (tracks.isEmpty()) return
 
+        // 0 means ALL available matched Arabic/preferred subtitles (capped safely at 25 unique files)
+        val targetCount = if (maxSubtitleCount <= 0) 25 else maxSubtitleCount.coerceIn(1, 25)
         val normPref = com.streamer.android.data.model.AddonPresets.normalizeSubtitleLangCode(preferredLang)
         val bestCandidates = when (normPref) {
             "ara" -> tracks.filter {
@@ -1771,15 +2774,47 @@ class DownloadManagerEngine(
             else -> tracks.filter {
                 com.streamer.android.data.model.AddonPresets.normalizeSubtitleLangCode(it.languageCode) == normPref
             }
-        }.take(6)
+        }.filter { track ->
+            if (resolvedEpisode == null) true
+            else {
+                val m = com.streamer.android.data.torrent.EpisodeFilenameParser.evaluateEpisodeMatch(
+                    text = track.providerName,
+                    targetSeason = resolvedSeason,
+                    targetEpisode = resolvedEpisode
+                )
+                m != com.streamer.android.data.torrent.EpisodeMatchResult.MISMATCH
+            }
+        }
+            .distinctBy { it.url.trim() }
+            .take(maxOf(targetCount * 2, 30))
+
+        if (bestCandidates.isEmpty()) return
+
+        val videoHintName = item.episodeTitle.ifBlank { item.fileName }
+        val seenContentHashes = mutableSetOf<String>()
+        var savedCount = 0
 
         for (track in bestCandidates) {
-            val cleanSrtResult = subtitleParser.fetchSubtitleAsCleanUtf8Srt(track.url, track.extraHeaders)
+            if (savedCount >= targetCount) break
+            val cleanSrtResult = subtitleParser.fetchSubtitleAsCleanUtf8Srt(
+                url = track.url,
+                extraHeaders = track.extraHeaders,
+                targetSeason = resolvedSeason,
+                targetEpisode = resolvedEpisode,
+                videoFileName = videoHintName
+            )
             if (cleanSrtResult.isSuccess) {
                 val bytes = cleanSrtResult.getOrThrow()
+                val contentHash = computeQuickSha256(bytes)
+                if (!seenContentHashes.add(contentHash)) {
+                    // Exact duplicate subtitle content from another mirror/provider -> skip!
+                    continue
+                }
+                val subIndex = savedCount + 1
                 val subFileName = storageManager.buildSubtitleFileName(
                     videoFileName = item.fileName,
-                    langCode = if (track.isArabic) "ar" else track.languageCode.take(3)
+                    langCode = if (track.isArabic) "ar" else track.languageCode.take(3),
+                    extraTag = if (subIndex == 1) null else "$subIndex"
                 )
                 val saved = storageManager.publishSubtitleBytes(
                     bytes = bytes,
@@ -1788,7 +2823,10 @@ class DownloadManagerEngine(
                     customTreeUri = customTreeUri
                 )
                 if (saved.isSuccess) {
-                    dao.clearDefaultSubtitlesForDownload(item.id)
+                    val isFirst = savedCount == 0
+                    if (isFirst) {
+                        dao.clearDefaultSubtitlesForDownload(item.id)
+                    }
                     dao.upsertDownloadedSubtitle(
                         DownloadedSubtitleEntity(
                             id = UUID.randomUUID().toString(),
@@ -1798,13 +2836,18 @@ class DownloadManagerEngine(
                             providerName = track.providerName,
                             fileName = subFileName,
                             savedUri = saved.getOrThrow(),
-                            isDefault = true
+                            isDefault = isFirst
                         )
                     )
-                    return
+                    savedCount++
                 }
             }
         }
+    }
+
+    private fun computeQuickSha256(bytes: ByteArray): String {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return md.digest(bytes).joinToString("") { b -> String.format(Locale.US, "%02x", b) }
     }
 
     suspend fun downloadExtraSubtitleForItem(
@@ -1813,7 +2856,14 @@ class DownloadManagerEngine(
         makeDefault: Boolean = true
     ): Result<DownloadedSubtitleEntity> = runCatching {
         val prefs = preferencesManager.preferencesFlow.first()
-        val bytes = subtitleParser.fetchSubtitleAsCleanUtf8Srt(track.url, track.extraHeaders).getOrThrow()
+        val (resolvedSeason, resolvedEpisode) = resolveItemSeasonEpisode(item)
+        val bytes = subtitleParser.fetchSubtitleAsCleanUtf8Srt(
+            url = track.url,
+            extraHeaders = track.extraHeaders,
+            targetSeason = resolvedSeason,
+            targetEpisode = resolvedEpisode,
+            videoFileName = item.episodeTitle.ifBlank { item.fileName }
+        ).getOrThrow()
         val existingCount = dao.getSubtitlesForDownload(item.id).size
         val subFileName = storageManager.buildSubtitleFileName(
             videoFileName = item.fileName.ifBlank { "${item.mediaTitle}.mp4" },
@@ -1821,7 +2871,7 @@ class DownloadManagerEngine(
             extraTag = if (existingCount > 0) "${existingCount + 1}" else null
         )
         val relFolder = item.relativeFolder.ifBlank {
-            storageManager.buildRelativeFolder(item.mediaType, item.mediaTitle, item.season)
+            storageManager.buildRelativeFolder(item.mediaType, item.mediaTitle, resolvedSeason)
         }
         val savedUri = storageManager.publishSubtitleBytes(
             bytes = bytes,
@@ -1943,12 +2993,15 @@ class DownloadManagerEngine(
      */
     private fun ensureGhostBtSessionStarted(profile: AdaptiveNetworkProfile): SessionManager {
         synchronized(sessionLock) {
+            val autoRes = com.streamer.android.data.torrent.TorrentResourceAutoTuner.resolve(context, profile)
             val settings = SettingsPack().apply {
-                connectionsLimit(profile.bulkDownloadMaxConnections)
+                connectionsLimit(autoRes.rasterbarBulkConnections)
                 activeDownloads(12)
                 activeLimit(20)
                 downloadRateLimit(0)
-                uploadRateLimit(if (profile.isTurboActive) 0 else 512 * 1024)
+                // Smart anti-bufferbloat upload cap: maintains strong Tit-for-Tat reciprocal peer flow
+                // without choking asymmetric Wi-Fi/5G uplinks and stalling TCP download ACKs!
+                uploadRateLimit(if (profile.isTurboActive) 768 * 1024 else 256 * 1024)
 
                 fun safeBool(key: settings_pack.bool_types, value: Boolean) {
                     runCatching { setBoolean(key.swigValue(), value) }
@@ -1960,7 +3013,9 @@ class DownloadManagerEngine(
                     runCatching { setString(key.swigValue(), value) }
                 }
 
-                safeStr(settings_pack.string_types.listen_interfaces, "0.0.0.0:0")
+                // Dual-stack IPv4 + IPv6: reaches IPv6-only mobile & residential seeders!
+                safeStr(settings_pack.string_types.listen_interfaces, "0.0.0.0:0,[::]:0")
+                safeBool(settings_pack.bool_types.rate_limit_ip_overhead, false)
                 safeBool(settings_pack.bool_types.enable_dht, true)
                 safeBool(settings_pack.bool_types.enable_lsd, true)
                 safeBool(settings_pack.bool_types.enable_upnp, true)
@@ -1969,6 +3024,8 @@ class DownloadManagerEngine(
                 safeBool(settings_pack.bool_types.enable_incoming_utp, true)
                 safeBool(settings_pack.bool_types.enable_outgoing_tcp, true)
                 safeBool(settings_pack.bool_types.enable_incoming_tcp, true)
+                safeBool(settings_pack.bool_types.prefer_rc4, false)
+                safeBool(settings_pack.bool_types.no_connect_privileged_ports, false)
                 safeBool(settings_pack.bool_types.announce_to_all_trackers, true)
                 safeBool(settings_pack.bool_types.announce_to_all_tiers, true)
                 safeBool(settings_pack.bool_types.use_dht_as_fallback, false)
@@ -1979,31 +3036,43 @@ class DownloadManagerEngine(
                     settings_pack.string_types.dht_bootstrap_nodes,
                     "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.libtorrent.org:25401,dht.aelitis.com:6881"
                 )
-                // High-throughput libtorrent 2.x tuning:
-                // - mixed_mode_algorithm=0 (prefer_tcp) prevents uTP LEDBAT from throttling fast TCP seeders!
-                // - Larger socket buffers + deep request pipeline saturate high-BDP Wi-Fi/5G links.
-                safeInt(settings_pack.int_types.mixed_mode_algorithm, 0)
-                safeInt(settings_pack.int_types.aio_threads, if (profile.isTurboActive) 6 else 2)
+                // High-throughput libtorrent Rasterbar 2.0 bulk download hyper-tuning:
+                // - prefer_tcp (0) prevents uTP congestion control from throttling fast TCP seeders!
+                // - Adaptive RAM-scaled disk write queue (16..32 MB) + parallel AIO/SHA-1 threads eliminate UFS stalls.
+                safeInt(settings_pack.int_types.mixed_mode_algorithm, 0) // prefer_tcp
+                safeInt(settings_pack.int_types.utp_target_delay, 120)
+                safeInt(settings_pack.int_types.predictive_piece_announce, 500)
+                safeInt(settings_pack.int_types.checking_mem_usage, 512)
+                safeInt(settings_pack.int_types.aio_threads, autoRes.aioThreads)
+                safeInt(settings_pack.int_types.hashing_threads, autoRes.hashingThreads)
+                safeInt(settings_pack.int_types.max_queued_disk_bytes, autoRes.rasterbarBulkDiskQueueBytes)
+                safeInt(settings_pack.int_types.disk_io_write_mode, 0) // enable_os_cache
+                safeInt(settings_pack.int_types.suggest_mode, 1) // suggest_read_cache
                 safeInt(settings_pack.int_types.file_pool_size, 64)
-                safeInt(settings_pack.int_types.max_out_request_queue, 3000)
-                safeInt(settings_pack.int_types.max_allowed_in_request_queue, 1500)
-                safeInt(settings_pack.int_types.recv_socket_buffer_size, if (profile.isTurboActive) 2 * 1024 * 1024 else 512 * 1024)
-                safeInt(settings_pack.int_types.send_socket_buffer_size, if (profile.isTurboActive) 1 * 1024 * 1024 else 256 * 1024)
-                // Focused unchoke slots (8) give stronger Tit-for-Tat bandwidth per fast peer!
-                safeInt(settings_pack.int_types.unchoke_slots_limit, 8)
-                safeInt(settings_pack.int_types.connection_speed, profile.bulkDownloadConnectionSpeed)
-                safeInt(settings_pack.int_types.max_failcount, 2)
+                safeInt(settings_pack.int_types.max_out_request_queue, autoRes.rasterbarBulkOutQueue)
+                safeInt(settings_pack.int_types.max_allowed_in_request_queue, 2000)
+                safeInt(settings_pack.int_types.recv_socket_buffer_size, autoRes.recvSocketBufferBytes)
+                safeInt(settings_pack.int_types.send_socket_buffer_size, autoRes.sendBufferWatermarkBytes)
+                safeInt(settings_pack.int_types.send_buffer_watermark, autoRes.sendBufferWatermarkBytes)
+                safeInt(settings_pack.int_types.send_buffer_low_watermark, 512 * 1024)
+                // Generous unchoke slots (12) unlock high-speed Tit-for-Tat swarms!
+                safeInt(settings_pack.int_types.unchoke_slots_limit, 12)
+                safeInt(settings_pack.int_types.connection_speed, autoRes.rasterbarBulkConnectionSpeed)
+                // Aggressive dead-peer turnover & fast tracker failover for maximum sustained speed:
+                safeInt(settings_pack.int_types.max_failcount, 3)
                 safeInt(settings_pack.int_types.min_reconnect_time, 1)
-                safeInt(settings_pack.int_types.peer_connect_timeout, 4)
+                safeInt(settings_pack.int_types.peer_connect_timeout, 5)
+                safeInt(settings_pack.int_types.tracker_completion_timeout, 8)
                 safeInt(settings_pack.int_types.tracker_receive_timeout, 6)
-                safeInt(settings_pack.int_types.peer_turnover, 6)
-                safeInt(settings_pack.int_types.peer_turnover_cutoff, 85)
-                safeInt(settings_pack.int_types.peer_turnover_interval, 120)
-                safeInt(settings_pack.int_types.piece_timeout, 10)
-                safeInt(settings_pack.int_types.request_timeout, 10)
-                safeInt(settings_pack.int_types.request_queue_time, 2)
+                safeInt(settings_pack.int_types.udp_tracker_token_expiry, 60)
+                safeInt(settings_pack.int_types.peer_turnover, 8)
+                safeInt(settings_pack.int_types.peer_turnover_cutoff, 90)
+                safeInt(settings_pack.int_types.peer_turnover_interval, 60)
+                safeInt(settings_pack.int_types.piece_timeout, 16)
+                safeInt(settings_pack.int_types.request_timeout, 16)
+                safeInt(settings_pack.int_types.request_queue_time, 3)
                 safeInt(settings_pack.int_types.whole_pieces_threshold, 10)
-                safeInt(settings_pack.int_types.peer_timeout, 30)
+                safeInt(settings_pack.int_types.peer_timeout, 35)
             }
             val existing = ghostBtSession
             if (existing != null && existing.isRunning) {
@@ -2011,6 +3080,22 @@ class DownloadManagerEngine(
                 return existing
             }
             val sm = SessionManager()
+            sm.addListener(object : AlertListener {
+                override fun types(): IntArray = intArrayOf(AlertType.SAVE_RESUME_DATA.swig())
+                override fun alert(alert: Alert<*>) {
+                    val resumeAlert = alert as? SaveResumeDataAlert ?: return
+                    runCatching {
+                        val ih = resumeAlert.handle()?.infoHash()?.toHex()?.lowercase(Locale.US) ?: return
+                        if (ih.length < 16) return
+                        val data = AddTorrentParams.writeResumeDataBuf(resumeAlert.params()) ?: return
+                        if (data.size <= 32) return
+                        val dir = File(storageManager.getStagingRoot(), "ghost_bt_${ih.take(16)}")
+                        if (dir.exists()) {
+                            writeFileAtomically(File(dir, "$ih.fastresume"), data)
+                        }
+                    }
+                }
+            })
             val savedDhtBytes = runCatching {
                 val f = dhtStateFile()
                 if (f.exists() && f.length() in 32L..(2L * 1024L * 1024L)) f.readBytes() else null
@@ -2028,6 +3113,20 @@ class DownloadManagerEngine(
             }
             ghostBtSession = sm
             return sm
+        }
+    }
+
+    private fun writeFileAtomically(target: File, bytes: ByteArray) {
+        val parent = target.parentFile
+        if (parent != null) {
+            val tmp = File(parent, "${target.name}.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(bytes)
+                runCatching { tmp.delete() }
+            }
+        } else {
+            target.writeBytes(bytes)
         }
     }
 

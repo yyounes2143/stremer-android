@@ -1,96 +1,99 @@
 package com.streamer.android.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LocalFireDepartment
-import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.NorthWest
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.TravelExplore
-import androidx.compose.material.icons.filled.Tv
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import coil.compose.AsyncImage
+import com.streamer.android.data.model.DiscoverContentType
 import com.streamer.android.data.model.MediaItem
-import com.streamer.android.ui.components.BadgePill
-import com.streamer.android.ui.components.MediaPosterCard
 import com.streamer.android.ui.i18n.LocalAppStrings
+import com.streamer.android.ui.theme.CinemaIndigo
+import com.streamer.android.ui.theme.CinemaIndigoContainer
+import com.streamer.android.ui.theme.CinemaSurface
+import com.streamer.android.ui.theme.CinemaSurfaceVariant
+import com.streamer.android.ui.theme.CyanAccent
 import com.streamer.android.ui.theme.GlassBorder
-import com.streamer.android.ui.viewmodel.DiscoverUiState
 import com.streamer.android.ui.viewmodel.DiscoverViewModel
 
-private val TRENDING_SEARCH_TERMS = listOf(
+private val QUICK_SEARCH_CHIPS_AR = listOf(
+    "صراع العروش",
+    "اختلال ضال",
+    "لعبة الحبار",
+    "هجوم العمالقة",
+    "الفأر",
+    "إنترستيلر",
+    "Dune",
+    "Solo Leveling"
+)
+
+private val QUICK_SEARCH_CHIPS_EN = listOf(
+    "Game of Thrones",
     "Breaking Bad",
+    "Squid Game",
+    "Attack on Titan",
     "Interstellar",
     "Dune",
-    "Attack on Titan",
-    "Stranger Things",
-    "Game of Thrones",
-    "Oppenheimer",
     "Solo Leveling",
-    "The Dark Knight",
     "Severance"
 )
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DiscoverScreen(
     viewModel: DiscoverViewModel,
@@ -102,353 +105,456 @@ fun DiscoverScreen(
     val focusManager = LocalFocusManager.current
 
     val query by viewModel.query.collectAsStateWithLifecycle()
-    val selectedType by viewModel.selectedType.collectAsStateWithLifecycle()
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val filterState by viewModel.filterState.collectAsStateWithLifecycle()
+    val discoverItems by viewModel.discoverItems.collectAsStateWithLifecycle()
+    val isDiscoverLoading by viewModel.isDiscoverLoading.collectAsStateWithLifecycle()
+    val isDiscoverLoadingMore by viewModel.isDiscoverLoadingMore.collectAsStateWithLifecycle()
+    val discoverHasMore by viewModel.discoverHasMore.collectAsStateWithLifecycle()
+    val discoverError by viewModel.discoverError.collectAsStateWithLifecycle()
+    val discoverSourceBadge by viewModel.discoverSourceBadge.collectAsStateWithLifecycle()
+
+    val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
+    val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
+    val isSearchRefining by viewModel.isSearchRefining.collectAsStateWithLifecycle()
+    val searchError by viewModel.searchError.collectAsStateWithLifecycle()
+    val resolvedArabicQueries by viewModel.resolvedArabicQueries.collectAsStateWithLifecycle()
+
     val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val showSuggestions by viewModel.showSuggestions.collectAsStateWithLifecycle()
-    val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val recentSearches by viewModel.recentSearches.collectAsStateWithLifecycle()
+
+    val isSearchMode = query.isNotBlank()
+    val gridState = rememberLazyGridState()
+
+    // Scroll back to top whenever filter selection changes in browse mode
+    LaunchedEffect(filterState.cacheKey, isSearchMode) {
+        if (!isSearchMode) {
+            gridState.scrollToItem(0)
+        }
+    }
+
+    // Infinite scroll trigger near the bottom of the Discover grid
+    val shouldLoadMore by remember(isSearchMode, discoverHasMore, isDiscoverLoading, isDiscoverLoadingMore) {
+        derivedStateOf {
+            if (isSearchMode || !discoverHasMore || isDiscoverLoading || isDiscoverLoadingMore) {
+                false
+            } else {
+                val layoutInfo = gridState.layoutInfo
+                val totalCount = layoutInfo.totalItemsCount
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                totalCount >= 9 && lastVisible >= totalCount - 6
+            }
+        }
+    }
+
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) {
+            viewModel.loadNextDiscoverPage()
+        }
+    }
 
     Column(
         modifier = modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .padding(horizontal = 16.dp)
+            .padding(horizontal = 14.dp)
             .testTag("discover_screen")
     ) {
-        Spacer(modifier = Modifier.height(10.dp))
-        Text(
-            text = strings.globalSearchTitle,
-            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
-            color = MaterialTheme.colorScheme.onBackground
-        )
-        Text(
-            text = strings.globalSearchSubtitle,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        OutlinedTextField(
-            value = query,
-            onValueChange = viewModel::onQueryChange,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("global_search_input"),
-            placeholder = { Text(strings.searchPlaceholder) },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Filled.Search,
-                    contentDescription = strings.globalSearchTitle,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-            },
-            trailingIcon = {
-                if (query.isNotEmpty()) {
-                    IconButton(
-                        onClick = { viewModel.onQueryChange("") },
-                        modifier = Modifier.testTag("clear_search_button")
-                    ) {
-                        Icon(imageVector = Icons.Filled.Clear, contentDescription = strings.clear)
-                    }
-                }
-            },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(
-                onSearch = {
-                    focusManager.clearFocus()
-                    viewModel.submitSearch()
-                }
-            ),
-            shape = MaterialTheme.shapes.large
-        )
-
-        // Subtle live progress bar while fetching fresh results
-        if (isRefreshing) {
-            LinearProgressIndicator(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp)
-                    .height(2.dp)
-                    .clip(RoundedCornerShape(2.dp)),
-                color = MaterialTheme.colorScheme.primary
-            )
-        }
-
-        // LIVE AUTOCOMPLETE SUGGESTIONS PANEL WHILE TYPING
-        AnimatedVisibility(
-            visible = showSuggestions && suggestions.isNotEmpty(),
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp)
-                    .testTag("search_suggestions_panel"),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, GlassBorder),
-                tonalElevation = 6.dp
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (isAr) "اقتراحات فورية" else "Instant Suggestions",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.secondary
-                        )
-                        IconButton(
-                            onClick = { viewModel.dismissSuggestions() },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = if (isAr) "إخفاء الاقتراحات" else "Hide suggestions",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = GlassBorder)
-
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 260.dp)
-                    ) {
-                        itemsIndexed(
-                            items = suggestions,
-                            key = { idx, item -> "sugg_${idx}_${item.type}_${item.id}" }
-                        ) { idx, item ->
-                            SuggestionRow(
-                                item = item,
-                                isAr = isAr,
-                                onOpenItem = {
-                                    focusManager.clearFocus()
-                                    viewModel.recordRecentSearch(item.title)
-                                    viewModel.dismissSuggestions()
-                                    onMediaClick(item)
-                                },
-                                onFillQuery = {
-                                    focusManager.clearFocus()
-                                    viewModel.onSuggestionFillQuery(item.title)
-                                }
-                            )
-                            if (idx < suggestions.lastIndex) {
-                                HorizontalDivider(
-                                    color = GlassBorder.copy(alpha = 0.5f),
-                                    modifier = Modifier.padding(horizontal = 12.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         Spacer(modifier = Modifier.height(8.dp))
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = selectedType == null,
-                onClick = { viewModel.onTypeFilterSelected(null) },
-                label = { Text(strings.filterAll) },
-                modifier = Modifier.testTag("filter_all_chip")
-            )
-            FilterChip(
-                selected = selectedType == "movie",
-                onClick = { viewModel.onTypeFilterSelected("movie") },
-                label = { Text(strings.filterMovies) },
-                modifier = Modifier.testTag("filter_movies_chip")
-            )
-            FilterChip(
-                selected = selectedType == "series",
-                onClick = { viewModel.onTypeFilterSelected("series") },
-                label = { Text(strings.filterSeries) },
-                modifier = Modifier.testTag("filter_series_chip")
-            )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        when (val state = uiState) {
-            is DiscoverUiState.Idle -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    if (recentSearches.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.History,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = if (isAr) "عمليات البحث الأخيرة" else "Recent Searches",
-                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = MaterialTheme.colorScheme.onBackground
-                                )
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                recentSearches.forEach { term ->
-                                    AssistChip(
-                                        onClick = {
-                                            focusManager.clearFocus()
-                                            viewModel.onQuickSearchChipClick(term)
-                                        },
-                                        label = { Text(term) },
-                                        leadingIcon = {
-                                            Icon(
-                                                imageVector = Icons.Filled.History,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.LocalFireDepartment,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = if (isAr) "الأكثر بحثاً" else "Trending Searches",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            TRENDING_SEARCH_TERMS.forEach { term ->
-                                AssistChip(
-                                    onClick = {
-                                        focusManager.clearFocus()
-                                        viewModel.onQuickSearchChipClick(term)
-                                    },
-                                    label = { Text(term) }
-                                )
-                            }
-                        }
-                    }
-
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, GlassBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(20.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.TravelExplore,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(40.dp)
-                            )
-                            Text(
-                                text = strings.discoverEmptyTitle,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = strings.discoverEmptyDesc,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
-
-            is DiscoverUiState.Searching -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                }
-            }
-
-            is DiscoverUiState.Error -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
+        // Top persistent Search Bar + Collapsible Filter Drawer Toggle
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = viewModel::onQueryChange,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("global_search_input"),
+                placeholder = {
                     Text(
-                        text = state.message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error
+                        text = if (isAr) "ابحث بالعربي أو الإنجليزي (مثل: صراع العروش)" else "Search in English or Arabic...",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium
                     )
-                }
-            }
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = strings.globalSearchTitle,
+                        tint = CinemaIndigo
+                    )
+                },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(
+                            onClick = { viewModel.onQueryChange("") },
+                            modifier = Modifier.testTag("clear_search_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Clear,
+                                contentDescription = strings.clear,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        focusManager.clearFocus()
+                        viewModel.submitSearch()
+                    }
+                ),
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CinemaSurface,
+                    unfocusedContainerColor = CinemaSurface,
+                    focusedBorderColor = CinemaIndigo,
+                    unfocusedBorderColor = GlassBorder
+                )
+            )
 
-            is DiscoverUiState.Results -> {
-                if (state.items.isEmpty()) {
+            // Filter Drawer Toggle Button with active count badge (min 48dp touch target)
+            Box {
+                Surface(
+                    onClick = {
+                        focusManager.clearFocus()
+                        viewModel.toggleFilterPanel()
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (filterState.isFilterExpanded || !filterState.isDefault) {
+                        CinemaIndigoContainer
+                    } else {
+                        CinemaSurface
+                    },
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (filterState.isFilterExpanded || !filterState.isDefault) {
+                            CinemaIndigo
+                        } else {
+                            GlassBorder
+                        }
+                    ),
+                    modifier = Modifier
+                        .size(52.dp)
+                        .testTag("discover_filter_toggle_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (filterState.isFilterExpanded) {
+                                Icons.Filled.ExpandLess
+                            } else {
+                                Icons.Filled.Tune
+                            },
+                            contentDescription = if (isAr) "إظهار أو إخفاء الفلاتر" else "Toggle filters",
+                            tint = if (filterState.isFilterExpanded || !filterState.isDefault) {
+                                Color.White
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                }
+
+                if (filterState.activeFilterCount > 0) {
                     Box(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(2.dp)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(CyanAccent),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = strings.noResultsFor(query),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = filterState.activeFilterCount.toString(),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            ),
+                            color = Color.Black
                         )
                     }
-                } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 128.dp),
-                        contentPadding = PaddingValues(bottom = 24.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(state.items, key = { "${it.type}_${it.id}" }) { item ->
-                            MediaPosterCard(
-                                item = item,
-                                onClick = {
-                                    focusManager.clearFocus()
-                                    viewModel.recordRecentSearch(item.title)
-                                    viewModel.dismissSuggestions()
-                                    onMediaClick(item)
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                }
+            }
+        }
+
+        // Non-blocking progress bar during Wave 2 search refinement or initial browse loading
+        if ((isSearchMode && isSearchRefining) || (!isSearchMode && isDiscoverLoading && discoverItems.isNotEmpty())) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 5.dp)
+                    .height(2.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                color = CinemaIndigo,
+                trackColor = CinemaSurfaceVariant
+            )
+        }
+
+        // Instant Autocomplete Dropdown (shown while typing)
+        DiscoverSuggestionsDropdown(
+            visible = showSuggestions && isSearchMode,
+            suggestions = suggestions,
+            isAr = isAr,
+            onDismiss = viewModel::dismissSuggestions,
+            onOpenItem = { item ->
+                focusManager.clearFocus()
+                viewModel.recordRecentSearch(item.title)
+                viewModel.dismissSuggestions()
+                onMediaClick(item)
+            },
+            onFillQuery = { title ->
+                focusManager.clearFocus()
+                viewModel.onSuggestionFillQuery(title)
+            }
+        )
+
+        // Collapsible Multi-Row Filter Drawer (Content Type, Region, Genre, Sort, Reset)
+        DiscoverMultiRowFilterPanel(
+            filterState = filterState,
+            isAr = isAr,
+            onSelectType = viewModel::onContentTypeSelected,
+            onSelectRegion = viewModel::onRegionSelected,
+            onSelectGenre = viewModel::onGenreSelected,
+            onSelectSort = viewModel::onSortSelected,
+            onReset = viewModel::resetFilters
+        )
+
+        // Collapsed Active Filters Summary Strip
+        if (!filterState.isFilterExpanded && !filterState.isDefault) {
+            ActiveFilterSummaryBar(
+                filterState = filterState,
+                isAr = isAr,
+                onExpand = { viewModel.setFilterExpanded(true) },
+                onReset = viewModel::resetFilters
+            )
+        }
+
+        // Compact Recent + Trending Quick-Search Strip when filter drawer is collapsed (gives full room to posters when open)
+        if (!isSearchMode && !filterState.isFilterExpanded) {
+            QuickSearchChipsStrip(
+                recentSearches = recentSearches,
+                isAr = isAr,
+                onChipClick = { term ->
+                    focusManager.clearFocus()
+                    viewModel.onQuickSearchChipClick(term)
+                },
+                onClearRecent = viewModel::clearRecentSearches
+            )
+        } else if (isSearchMode && resolvedArabicQueries.isNotEmpty()) {
+            // Subtle Arabic bridge hint chip showing the matched original title(s)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, bottom = 2.dp)
+                    .testTag("arabic_resolution_banner")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Translate,
+                    contentDescription = null,
+                    tint = CyanAccent,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = if (isAr) {
+                        "نتائج مطابقة لـ: ${resolvedArabicQueries.take(2).joinToString(" · ")}"
+                    } else {
+                        "Matched titles: ${resolvedArabicQueries.take(2).joinToString(" · ")}"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CyanAccent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // Subtle section metadata row (count + source badge)
+        if (!isSearchMode && discoverItems.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, bottom = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isAr) {
+                        "${filterState.contentType.labelAr} · ${filterState.sortBy.labelAr}"
+                    } else {
+                        "${filterState.contentType.labelEn} · ${filterState.sortBy.labelEn}"
+                    },
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (discoverSourceBadge.isNotBlank()) {
+                    Text(
+                        text = discoverSourceBadge,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = CyanAccent.copy(alpha = 0.85f)
+                    )
+                }
+            }
+        } else {
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+
+        // Main Responsive Content Area (3 columns on compact phones, adaptive 4-6 on tablets/foldables)
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            val columnCount = when {
+                maxWidth >= 840.dp -> 6
+                maxWidth >= 600.dp -> 4
+                else -> 3
+            }
+
+            if (isSearchMode) {
+                when {
+                    isSearching && searchResults.isEmpty() -> {
+                        DiscoverSkeletonGrid(columns = columnCount)
+                    }
+
+                    searchError != null && searchResults.isEmpty() -> {
+                        DiscoverStateMessageBox(
+                            title = if (isAr) "تعذر إكمال البحث" else "Search failed",
+                            subtitle = searchError.orEmpty(),
+                            actionLabel = strings.retry,
+                            isError = true,
+                            onAction = viewModel::retrySearch
+                        )
+                    }
+
+                    searchResults.isEmpty() -> {
+                        DiscoverStateMessageBox(
+                            title = strings.noResultsFor(query),
+                            subtitle = if (isAr) {
+                                "جرّب كتابة الاسم بشكل مختلف أو اختصر الكلمة (مثل: صراع أو Game of Thrones)"
+                            } else {
+                                "Try another spelling or a shorter keyword."
+                            },
+                            actionLabel = if (isAr) "مسح البحث" else "Clear search",
+                            onAction = { viewModel.onQueryChange("") }
+                        )
+                    }
+
+                    else -> {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(columnCount),
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("search_results_grid")
+                        ) {
+                            itemsIndexed(
+                                items = searchResults,
+                                key = { index, item -> "search_${index}_${item.type}_${item.id}" }
+                            ) { _, item ->
+                                DiscoverGridPosterCard(
+                                    item = item,
+                                    isAr = isAr,
+                                    showTypeBadge = true,
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        viewModel.recordRecentSearch(query.trim())
+                                        viewModel.dismissSuggestions()
+                                        onMediaClick(item)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                when {
+                    isDiscoverLoading && discoverItems.isEmpty() -> {
+                        DiscoverSkeletonGrid(columns = columnCount)
+                    }
+
+                    discoverError != null && discoverItems.isEmpty() -> {
+                        DiscoverStateMessageBox(
+                            title = if (isAr) "تعذر تحميل الأعمال" else "Failed to load catalog",
+                            subtitle = discoverError.orEmpty(),
+                            actionLabel = strings.retry,
+                            isError = true,
+                            onAction = viewModel::retryDiscover
+                        )
+                    }
+
+                    discoverItems.isEmpty() -> {
+                        DiscoverStateMessageBox(
+                            title = if (isAr) "لا توجد أعمال مطابقة لهذه الفلاتر" else "No titles match these filters",
+                            subtitle = if (isAr) {
+                                "جرّب توسيع المنطقة أو الفئة أو إعادة ضبط الفلاتر لعرض جميع الأعمال."
+                            } else {
+                                "Try relaxing the region or genre filter, or reset all filters."
+                            },
+                            actionLabel = if (isAr) "إعادة ضبط الفلاتر" else "Reset filters",
+                            onAction = viewModel::resetFilters
+                        )
+                    }
+
+                    else -> {
+                        val showTypeBadge = filterState.contentType == DiscoverContentType.ALL
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(columnCount),
+                            state = gridState,
+                            contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("discover_results_grid")
+                        ) {
+                            itemsIndexed(
+                                items = discoverItems,
+                                key = { index, item -> "disc_${index}_${item.type}_${item.id}" }
+                            ) { _, item ->
+                                DiscoverGridPosterCard(
+                                    item = item,
+                                    isAr = isAr,
+                                    showTypeBadge = showTypeBadge,
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        onMediaClick(item)
+                                    }
+                                )
+                            }
+
+                            if (isDiscoverLoadingMore) {
+                                item(
+                                    key = "discover_load_more_spinner",
+                                    span = { GridItemSpan(maxLineSpan) }
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 16.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = CinemaIndigo,
+                                            strokeWidth = 2.5.dp,
+                                            modifier = Modifier.size(26.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -458,100 +564,123 @@ fun DiscoverScreen(
 }
 
 @Composable
-private fun SuggestionRow(
-    item: MediaItem,
+private fun QuickSearchChipsStrip(
+    recentSearches: List<String>,
     isAr: Boolean,
-    onOpenItem: () -> Unit,
-    onFillQuery: () -> Unit
+    onChipClick: (String) -> Unit,
+    onClearRecent: () -> Unit
 ) {
-    Row(
+    val defaultTerms = if (isAr) QUICK_SEARCH_CHIPS_AR else QUICK_SEARCH_CHIPS_EN
+    val hasRecent = recentSearches.isNotEmpty()
+
+    LazyRow(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onOpenItem)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+            .padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (!item.posterUrl.isNullOrBlank()) {
-            AsyncImage(
-                model = item.posterUrl,
-                contentDescription = item.title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(width = 36.dp, height = 52.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .size(width = 36.dp, height = 52.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = if (item.type == "series") Icons.Filled.Tv else Icons.Filled.Movie,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp)
-                )
+        if (hasRecent) {
+            itemsIndexed(
+                items = recentSearches.take(5),
+                key = { idx, term -> "recent_${idx}_$term" }
+            ) { _, term ->
+                Surface(
+                    onClick = { onChipClick(term) },
+                    shape = CircleShape,
+                    color = CinemaSurfaceVariant,
+                    border = BorderStroke(1.dp, GlassBorder)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = term,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            item(key = "clear_recent_chip") {
+                Surface(
+                    onClick = onClearRecent,
+                    shape = CircleShape,
+                    color = Color.Transparent,
+                    border = BorderStroke(1.dp, GlassBorder.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteSweep,
+                            contentDescription = if (isAr) "مسح السجل" else "Clear history",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
             }
         }
 
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = item.title,
-                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+        itemsIndexed(
+            items = defaultTerms.filterNot { term ->
+                recentSearches.any { it.equals(term, ignoreCase = true) }
+            }.take(6),
+            key = { idx, term -> "quick_${idx}_$term" }
+        ) { _, term ->
+            Surface(
+                onClick = { onChipClick(term) },
+                shape = CircleShape,
+                color = CinemaSurface,
+                border = BorderStroke(1.dp, GlassBorder.copy(alpha = 0.65f))
             ) {
-                BadgePill(
-                    text = if (item.type == "series") {
-                        if (isAr) "مسلسل" else "Series"
-                    } else {
-                        if (isAr) "فيلم" else "Movie"
-                    },
-                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                item.year?.takeIf { it.isNotBlank() }?.let { yr ->
-                    Text(
-                        text = yr,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.LocalFireDepartment,
+                        contentDescription = null,
+                        tint = CyanAccent,
+                        modifier = Modifier.size(13.dp)
                     )
-                }
-                item.description?.takeIf { it.isNotBlank() }?.let { cast ->
                     Text(
-                        text = "• $cast",
+                        text = term,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        maxLines = 1
                     )
                 }
             }
         }
+    }
+}
 
-        IconButton(
-            onClick = onFillQuery,
-            modifier = Modifier.size(36.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Filled.NorthWest,
-                contentDescription = if (isAr) "إكمال البحث" else "Fill search",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp)
-            )
+@Composable
+private fun DiscoverSkeletonGrid(columns: Int) {
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        userScrollEnabled = false,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        items(count = columns * 4, key = { "skel_$it" }) {
+            DiscoverPosterSkeletonCard()
         }
     }
 }

@@ -7,21 +7,20 @@ import java.util.Locale
 
 /**
  * User-configurable torrent streaming engine routing strategy:
- * - EMBEDDED_TORRSERVE: Default zero-setup experience — launches the bundled official TorrServer
- *   MatriX native binary inside Streamer (`127.0.0.1:8095`) in RAM ResponsiveMode just like Stremio!
- * - EXTERNAL_TORRSERVE: Connects to an external TorrServe app or LAN/NAS server (`127.0.0.1:8090` etc.).
- * - BUILTIN_ONLY: Fallback libtorrent4j sequential engine.
+ * - BUILTIN_ONLY: Strictly uses built-in libtorrent4j RAM engine in ALL cases (never starts Webtor-Core).
+ * - EMBEDDED_TORRSERVE: Strictly uses embedded Webtor-Core v2.0 engine in ALL cases (never starts libtorrent4j).
+ * - AUTO: Smart automatic mode — picks Webtor-Core v2.0 first with seamless fallback to libtorrent RAM if needed.
  */
 enum class TorrentEngineMode(val key: String) {
+    BUILTIN_ONLY("BUILTIN_ONLY"),
     EMBEDDED_TORRSERVE("EMBEDDED_TORRSERVE"),
-    EXTERNAL_TORRSERVE("EXTERNAL_TORRSERVE"),
-    BUILTIN_ONLY("BUILTIN_ONLY");
+    AUTO("AUTO");
 
     companion object {
         fun fromKey(raw: String?): TorrentEngineMode = when (raw?.trim()?.uppercase(Locale.US)) {
-            "BUILTIN_ONLY", "BUILTIN" -> BUILTIN_ONLY
-            "EXTERNAL_TORRSERVE", "TORRSERVE_ONLY", "TORRSERVE" -> EXTERNAL_TORRSERVE
-            else -> EMBEDDED_TORRSERVE
+            "EMBEDDED_TORRSERVE", "WEBTOR", "WEBTOR_ONLY" -> EMBEDDED_TORRSERVE
+            "AUTO", "SMART_AUTO", "EXTERNAL_TORRSERVE", "TORRSERVE_ONLY", "TORRSERVE" -> AUTO
+            else -> BUILTIN_ONLY
         }
     }
 }
@@ -106,7 +105,8 @@ object VerifiedPublicTrackers {
         "tracker.tamersunion.org",
         "tracker.gbitt.info",
         "tracker-udp.gbitt.info",
-        "tracker.openbittorrent.com"
+        "tracker.openbittorrent.com",
+        "tracker.publicbt.com"
     )
 
     val LIVE_UDP_TRACKERS: List<String> = listOf(
@@ -121,8 +121,12 @@ object VerifiedPublicTrackers {
         "udp://tracker.nyaa.vc:6969/announce",
         "udp://tracker.bittor.pw:1337/announce",
         "udp://p4p.arenabg.com:1337/announce",
-        "udp://tracker.tryhackx.org:6969/announce"
-    )
+        "udp://tracker.tryhackx.org:6969/announce",
+        "udp://tracker-udp.gbitt.info:80/announce",
+        "udp://opentor.org:2710/announce",
+        "udp://tracker.srv00.com:6969/announce",
+        "udp://uploads.gamecoast.net:6969/announce"
+    ).filter { tr -> DEAD_TRACKER_HOSTS.none { dead -> tr.contains(dead, ignoreCase = true) } }
 
     val LIVE_HTTP_ANNOUNCE_TRACKERS: List<String> = listOf(
         "http://tracker.opentrackr.org:1337/announce",
@@ -130,8 +134,10 @@ object VerifiedPublicTrackers {
         "http://tracker.dler.org:6969/announce",
         "http://open.acgnxtracker.com:80/announce",
         "http://tracker.mywaifu.best:6969/announce",
-        "https://tracker.bt4g.com:443/announce"
-    )
+        "https://tracker.bt4g.com:443/announce",
+        "https://tracker.tamersunion.org:443/announce",
+        "http://tracker.files.fm:6969/announce"
+    ).filter { tr -> DEAD_TRACKER_HOSTS.none { dead -> tr.contains(dead, ignoreCase = true) } }
 
     val LIVE_HTTP_SCRAPE_TRACKERS: List<String> = listOf(
         "http://tracker.opentrackr.org:1337/scrape",
@@ -142,6 +148,94 @@ object VerifiedPublicTrackers {
 
     val ALL_LIVE_TRACKERS: List<String> = (LIVE_UDP_TRACKERS + LIVE_HTTP_ANNOUNCE_TRACKERS).distinct()
 
+    @Volatile
+    private var dynamicExtraTrackers: List<String> = emptyList()
+
+    private const val LIVE_TRACKERS_CACHE_FILE = "live_trackers_best_v1.txt"
+    private const val LIVE_TRACKERS_TTL_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_DYNAMIC_TRACKERS = 28
+
+    private val LIVE_TRACKER_FEED_URLS = listOf(
+        "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
+        "https://cf.trackerslist.com/best.txt"
+    )
+
+    fun effectiveLiveTrackers(): List<String> {
+        val extras = dynamicExtraTrackers
+        return if (extras.isEmpty()) ALL_LIVE_TRACKERS else (ALL_LIVE_TRACKERS + extras).distinct()
+    }
+
+    /**
+     * Loads any previously cached fresh trackers from disk immediately (<1ms) and refreshes
+     * once every 24h in the background so medium & weak torrents always reach live public trackers.
+     */
+    fun loadCachedTrackers(cacheDir: java.io.File) {
+        runCatching {
+            val file = java.io.File(cacheDir, LIVE_TRACKERS_CACHE_FILE)
+            if (!file.exists()) return
+            val parsed = parseAndFilterTrackerLines(file.readText())
+            if (parsed.isNotEmpty()) {
+                dynamicExtraTrackers = parsed
+            }
+        }
+    }
+
+    fun refreshLiveTrackersIfStale(cacheDir: java.io.File, client: okhttp3.OkHttpClient) {
+        loadCachedTrackers(cacheDir)
+        runCatching {
+            val file = java.io.File(cacheDir, LIVE_TRACKERS_CACHE_FILE)
+            val ageMs = System.currentTimeMillis() - file.lastModified()
+            if (file.exists() && file.length() > 64L && ageMs in 0L..LIVE_TRACKERS_TTL_MS) {
+                return
+            }
+            val shortClient = client.newBuilder()
+                .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            for (feedUrl in LIVE_TRACKER_FEED_URLS) {
+                val fetched = runCatching {
+                    val req = okhttp3.Request.Builder()
+                        .url(feedUrl)
+                        .header("User-Agent", "Streamer/4.9.2")
+                        .get()
+                        .build()
+                    shortClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        resp.body?.string()
+                    }
+                }.getOrNull()
+                if (!fetched.isNullOrBlank()) {
+                    val parsed = parseAndFilterTrackerLines(fetched)
+                    if (parsed.size >= 5) {
+                        dynamicExtraTrackers = parsed
+                        val tmp = java.io.File(cacheDir, "$LIVE_TRACKERS_CACHE_FILE.tmp")
+                        tmp.writeText(parsed.joinToString("\n"))
+                        tmp.renameTo(file)
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun parseAndFilterTrackerLines(rawText: String): List<String> {
+        return rawText
+            .lineSequence()
+            .map { it.trim() }
+            .filter { tr ->
+                tr.isNotBlank() &&
+                    !tr.startsWith("#") &&
+                    (tr.startsWith("udp://", true) || tr.startsWith("http://", true) || tr.startsWith("https://", true)) &&
+                    DEAD_TRACKER_HOSTS.none { dead -> tr.contains(dead, ignoreCase = true) }
+            }
+            .distinct()
+            .take(MAX_DYNAMIC_TRACKERS)
+            .toList()
+    }
+
+    const val MAX_MAGNET_TRACKERS: Int = 20
+    const val MAX_SOURCE_SWARM_TRACKERS: Int = 12
+
     fun filterHealthyTrackers(rawTrackers: List<String>): List<String> {
         val cleaned = rawTrackers
             .map { it.trim() }
@@ -150,7 +244,66 @@ object VerifiedPublicTrackers {
                     (tr.startsWith("udp://", true) || tr.startsWith("http://", true) || tr.startsWith("https://", true)) &&
                     DEAD_TRACKER_HOSTS.none { dead -> tr.contains(dead, ignoreCase = true) }
             }
-        return (cleaned + ALL_LIVE_TRACKERS).distinct()
+        return (cleaned + effectiveLiveTrackers()).distinct()
+    }
+
+    /**
+     * Returns a fast, swarm-first subset of verified UDP + HTTP/HTTPS trackers (capped at [maxTotal]):
+     * Preserves up to 12 healthy swarm-specific trackers from Stremio/Torrentio `stream.sources` and
+     * `.torrent` files FIRST (matching Stremio's exact seeder discovery!), then supplements with
+     * verified public UDP + HTTP/HTTPS trackers without flooding Android UDP/DNS sockets.
+     */
+    fun selectLeanFastTrackers(
+        rawTrackers: List<String>,
+        maxTotal: Int = MAX_MAGNET_TRACKERS
+    ): List<String> {
+        val safeMax = maxTotal.coerceAtLeast(4)
+        val out = LinkedHashSet<String>(safeMax)
+
+        fun tryAdd(tr: String, limit: Int = safeMax) {
+            if (out.size >= limit) return
+            val trimmed = tr.trim()
+            if (trimmed.isBlank()) return
+            val validScheme = trimmed.startsWith("udp://", true) ||
+                trimmed.startsWith("http://", true) ||
+                trimmed.startsWith("https://", true)
+            if (!validScheme) return
+            if (DEAD_TRACKER_HOSTS.any { dead -> trimmed.contains(dead, ignoreCase = true) }) return
+            out.add(trimmed)
+        }
+
+        // 1) Preserve up to 12 healthy swarm-specific trackers from Torrentio/Stremio addon & `.torrent` FIRST
+        val sourceLimit = minOf(MAX_SOURCE_SWARM_TRACKERS, (safeMax - 3).coerceAtLeast(4))
+        var sourceAdded = 0
+        for (raw in rawTrackers) {
+            if (sourceAdded >= sourceLimit) break
+            val before = out.size
+            tryAdd(raw)
+            if (out.size > before) sourceAdded++
+        }
+
+        // 2) Reserve room for at least 3 verified HTTP/HTTPS trackers (critical on UDP-filtered mobile ISPs)
+        val existingHttpCount = out.count { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        val neededHttp = (3 - existingHttpCount).coerceAtLeast(0)
+        val udpBudget = (safeMax - neededHttp).coerceAtLeast(out.size)
+        for (tr in LIVE_UDP_TRACKERS) {
+            if (out.size >= udpBudget) break
+            tryAdd(tr, udpBudget)
+        }
+
+        // 3) Add verified HTTP/HTTPS announce trackers
+        for (tr in LIVE_HTTP_ANNOUNCE_TRACKERS) {
+            if (out.size >= safeMax) break
+            tryAdd(tr, safeMax)
+        }
+
+        // 4) Fill any remaining slots with fresh dynamic best trackers
+        for (tr in dynamicExtraTrackers) {
+            if (out.size >= safeMax) break
+            tryAdd(tr, safeMax)
+        }
+
+        return out.toList()
     }
 
     fun buildRichMagnetUri(
@@ -164,25 +317,48 @@ object VerifiedPublicTrackers {
         val fromSources = extraSources
             .filter { it.startsWith("tracker:", ignoreCase = true) }
             .map { it.substringAfter("tracker:") }
-        val trackers = filterHealthyTrackers(fromSources)
-        val trackerParams = trackers.joinToString("") { "&tr=${URLEncoder.encode(it, "UTF-8")}" }
-        return if (!existingMagnet.isNullOrBlank() && existingMagnet.startsWith("magnet:", ignoreCase = true)) {
+
+        if (!existingMagnet.isNullOrBlank() && existingMagnet.startsWith("magnet:", ignoreCase = true)) {
             if (existingMagnet.contains("&tr=")) {
-                // Append live HTTP trackers if the magnet didn't include any HTTP/HTTPS trackers
-                if (!existingMagnet.contains("http%3A", ignoreCase = true) &&
-                    !existingMagnet.contains("https%3A", ignoreCase = true)
-                ) {
-                    val httpOnly = LIVE_HTTP_ANNOUNCE_TRACKERS.joinToString("") { "&tr=${URLEncoder.encode(it, "UTF-8")}" }
-                    "$existingMagnet$httpOnly"
-                } else {
-                    existingMagnet
+                // Extract any existing trackers and merge missing swarm/HTTP trackers up to MAX_MAGNET_TRACKERS
+                val existingEncodedCount = "&tr=".toRegex().findAll(existingMagnet).count()
+                val remainingBudget = (MAX_MAGNET_TRACKERS - existingEncodedCount).coerceAtLeast(0)
+                val extrasToAppend = LinkedHashSet<String>()
+                for (tr in fromSources) {
+                    if (extrasToAppend.size >= remainingBudget) break
+                    val trimmed = tr.trim()
+                    if (trimmed.isBlank()) continue
+                    if (DEAD_TRACKER_HOSTS.any { dead -> trimmed.contains(dead, ignoreCase = true) }) continue
+                    val enc = URLEncoder.encode(trimmed, "UTF-8")
+                    if (!existingMagnet.contains(enc, ignoreCase = true)) {
+                        extrasToAppend.add(enc)
+                    }
                 }
-            } else {
-                "$existingMagnet$trackerParams"
+                val hasHttpAlready = existingMagnet.contains("http%3A", ignoreCase = true) ||
+                    existingMagnet.contains("https%3A", ignoreCase = true) ||
+                    extrasToAppend.any { it.startsWith("http%3A", true) || it.startsWith("https%3A", true) }
+                if (!hasHttpAlready) {
+                    for (tr in LIVE_HTTP_ANNOUNCE_TRACKERS.take(3)) {
+                        val enc = URLEncoder.encode(tr, "UTF-8")
+                        if (!existingMagnet.contains(enc, ignoreCase = true)) {
+                            extrasToAppend.add(enc)
+                        }
+                    }
+                }
+                return if (extrasToAppend.isEmpty()) {
+                    existingMagnet
+                } else {
+                    existingMagnet + extrasToAppend.joinToString("") { "&tr=$it" }
+                }
             }
-        } else {
-            "magnet:?xt=urn:btih:$cleanHash&dn=$encodedName$trackerParams"
+            val leanTrackers = selectLeanFastTrackers(fromSources, maxTotal = MAX_MAGNET_TRACKERS)
+            val trackerParams = leanTrackers.joinToString("") { "&tr=${URLEncoder.encode(it, "UTF-8")}" }
+            return "$existingMagnet$trackerParams"
         }
+
+        val leanTrackers = selectLeanFastTrackers(fromSources, maxTotal = MAX_MAGNET_TRACKERS)
+        val trackerParams = leanTrackers.joinToString("") { "&tr=${URLEncoder.encode(it, "UTF-8")}" }
+        return "magnet:?xt=urn:btih:$cleanHash&dn=$encodedName$trackerParams"
     }
 
     /**

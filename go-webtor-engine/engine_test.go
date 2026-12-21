@@ -2,6 +2,7 @@ package webtorengine
 
 import (
 	"bytes"
+	"encoding/base32"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -78,8 +79,8 @@ func TestStartServerEchoAndSettings(t *testing.T) {
 		t.Fatalf("unexpected /echo body: got %q want %q", string(body), EngineVersion())
 	}
 
-	// Test POST /settings set + get
-	setPayload := `{"action":"set","sets":{"CacheSize":83886080,"ResponsiveMode":true,"ConnectionsLimit":120}}`
+	// Test POST /settings set + get (verifying upgraded 224 MB / 240 conns caps)
+	setPayload := `{"action":"set","sets":{"CacheSize":234881024,"ResponsiveMode":true,"ConnectionsLimit":240}}`
 	resp2, err := client.Post("http://127.0.0.1:18955/settings", "application/json", bytes.NewBufferString(setPayload))
 	if err != nil {
 		t.Fatalf("POST /settings set failed: %v", err)
@@ -98,7 +99,69 @@ func TestStartServerEchoAndSettings(t *testing.T) {
 		t.Fatalf("decode settings failed: %v", err)
 	}
 	resp3.Body.Close()
-	if got.CacheSize != 83886080 || !got.ResponsiveMode || got.ConnectionsLimit != 120 {
+	if got.CacheSize != 234881024 || !got.ResponsiveMode || got.ConnectionsLimit != 240 {
 		t.Fatalf("unexpected settings roundtrip: %+v", got)
 	}
 }
+
+func TestAndroidDNSAndMagnetParsing(t *testing.T) {
+	SetDNSServers("127.0.0.1, ::1, 192.168.1.1, 8.8.8.8:53")
+	servers := currentDNSServers()
+	if len(servers) < 2 || servers[0] != "192.168.1.1:53" {
+		t.Fatalf("expected 192.168.1.1:53 first with loopback filtered out, got %v", servers)
+	}
+
+	// Hex magnet
+	hexHash := "0123456789abcdef0123456789abcdef01234567"
+	h1, ok := parseInfoHash("magnet:?xt=urn:btih:" + hexHash + "&dn=Test+Movie&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce")
+	if !ok || h1.HexString() != hexHash {
+		t.Fatalf("hex magnet parse failed: ok=%v hash=%s", ok, h1.HexString())
+	}
+
+	// Base32 magnet (same 20-byte hash encoded in RFC 4648 Base32)
+	b32Hash := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(h1[:])
+	b32Magnet := "magnet:?xt=urn:btih:" + b32Hash + "&dn=Base32%20Movie"
+	h2, ok := parseInfoHash(b32Magnet)
+	if !ok || h2.HexString() != hexHash {
+		t.Fatalf("base32 magnet parse failed: ok=%v got=%s want=%s", ok, h2.HexString(), hexHash)
+	}
+
+	// Malformed magnet with raw spaces & brackets in dn= and unescaped tracker
+	messy := "magnet:?xt=urn:btih:" + hexHash + "&dn=My [1080p] Movie %ZZ&tr=udp://tracker.opentrackr.org:1337/announce"
+	trackers := extractMagnetTrackers(messy)
+	if len(trackers) == 0 || trackers[0] != "udp://tracker.opentrackr.org:1337/announce" {
+		t.Fatalf("expected tracker extracted from messy magnet, got %v", trackers)
+	}
+
+	// End-to-end /torrents add + get + drop for Base32 and messy magnets
+	dir := t.TempDir()
+	port := 18956
+	if err := StartServer(port, dir); err != nil {
+		t.Fatalf("StartServer failed: %v", err)
+	}
+	defer StopServer()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	addPayload, _ := json.Marshal(map[string]any{
+		"action": "add",
+		"link":   messy,
+		"title":  "Messy Magnet",
+	})
+	resp, err := client.Post("http://127.0.0.1:18956/torrents", "application/json", bytes.NewReader(addPayload))
+	if err != nil {
+		t.Fatalf("POST /torrents add messy magnet failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200 adding messy magnet, got %d: %s", resp.StatusCode, string(b))
+	}
+	var info torrentInfoJSON
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		t.Fatalf("decode torrent info failed: %v", err)
+	}
+	if info.Hash != hexHash {
+		t.Fatalf("expected hash %s, got %s", hexHash, info.Hash)
+	}
+}
+

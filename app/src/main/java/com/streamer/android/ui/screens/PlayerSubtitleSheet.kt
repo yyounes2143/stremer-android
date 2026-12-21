@@ -687,41 +687,64 @@ fun PlayerSubtitleStudioSheet(
                                     }
                                 }
 
-                                // 2) Bundled Arabic Font Selector (live preview in each chip!)
+                                // 2) Bundled Arabic Font Selector (24 Arabic fonts with live typeface preview!)
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = if (isArabic) "نوع الخط" else "Font Family",
-                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                        color = Color.White
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (isArabic) "نوع الخط العربي (${com.streamer.android.ui.theme.SubtitleFontCatalog.all.size} خطاً)" else "Arabic Font Family (${com.streamer.android.ui.theme.SubtitleFontCatalog.all.size})",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                            color = Color.White
+                                        )
+                                        Text(
+                                            text = subtitleFontLabelForId(subtitleFontId, isArabic),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .horizontalScroll(rememberScrollState()),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        (0..4).forEach { fontId ->
-                                            val selected = subtitleFontId == fontId
+                                        com.streamer.android.ui.theme.SubtitleFontCatalog.all.forEach { fontOpt ->
+                                            val selected = subtitleFontId == fontOpt.id
                                             Surface(
-                                                onClick = { onChangeFontId(fontId) },
+                                                onClick = { onChangeFontId(fontOpt.id) },
                                                 color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceContainer,
-                                                shape = RoundedCornerShape(11.dp),
+                                                shape = RoundedCornerShape(12.dp),
                                                 border = BorderStroke(
                                                     1.dp,
                                                     if (selected) MaterialTheme.colorScheme.primary else GlassBorder
                                                 ),
-                                                modifier = Modifier.testTag("sub_font_$fontId")
+                                                modifier = Modifier.testTag("sub_font_${fontOpt.id}")
                                             ) {
-                                                Text(
-                                                    text = subtitleFontLabelForId(fontId, isArabic),
-                                                    fontFamily = subtitleFontFamilyForId(fontId),
-                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                    fontSize = 13.sp,
-                                                    color = if (selected) Color.White else Color.White.copy(alpha = 0.8f),
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                                )
+                                                Column(
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally
+                                                ) {
+                                                    Text(
+                                                        text = if (isArabic) fontOpt.labelAr else fontOpt.labelEn,
+                                                        fontFamily = fontOpt.fontFamily,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        fontSize = 14.sp,
+                                                        color = if (selected) Color.White else Color.White.copy(alpha = 0.88f),
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                    Text(
+                                                        text = if (isArabic) fontOpt.styleTagAr else fontOpt.styleTagEn,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontSize = 10.sp,
+                                                        color = if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.55f),
+                                                        maxLines = 1,
+                                                        softWrap = false
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1673,9 +1696,9 @@ fun LiveSubtitleSyncHeightHud(
                     }
                 }
 
-                // 2) Bundled Arabic Fonts horizontal selector
+                // 2) Bundled Arabic Fonts horizontal selector (all 24 Arabic fonts)
                 Text(
-                    text = if (isArabic) "نوع الخط" else "Font",
+                    text = if (isArabic) "نوع الخط (${com.streamer.android.ui.theme.SubtitleFontCatalog.all.size})" else "Font (${com.streamer.android.ui.theme.SubtitleFontCatalog.all.size})",
                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                     color = Color.White.copy(alpha = 0.9f)
                 )
@@ -1685,8 +1708,8 @@ fun LiveSubtitleSyncHeightHud(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    (0..4).forEach { fontId ->
-                        val selected = subtitleFontId == fontId
+                    com.streamer.android.ui.theme.SubtitleFontCatalog.all.forEach { fontOpt ->
+                        val selected = subtitleFontId == fontOpt.id
                         Surface(
                             color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.10f),
                             shape = RoundedCornerShape(9.dp),
@@ -1696,18 +1719,18 @@ fun LiveSubtitleSyncHeightHud(
                             ),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(9.dp))
-                                .clickable { onChangeFontId(fontId) }
-                                .testTag("hud_font_$fontId")
+                                .clickable { onChangeFontId(fontOpt.id) }
+                                .testTag("hud_font_${fontOpt.id}")
                         ) {
                             Text(
-                                text = subtitleFontLabelForId(fontId, isArabic),
-                                fontFamily = subtitleFontFamilyForId(fontId),
+                                text = if (isArabic) fontOpt.labelAr else fontOpt.labelEn,
+                                fontFamily = fontOpt.fontFamily,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                fontSize = 12.sp,
+                                fontSize = 12.5.sp,
                                 color = Color.White,
                                 maxLines = 1,
                                 softWrap = false,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
                     }

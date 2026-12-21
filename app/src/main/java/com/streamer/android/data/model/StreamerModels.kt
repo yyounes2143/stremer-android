@@ -2,7 +2,10 @@ package com.streamer.android.data.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -66,23 +69,79 @@ data class StremioMetaResponse(
 @Serializable
 data class StremioMeta(
     val id: String = "",
+    @SerialName("imdb_id")
+    val imdbId: String? = null,
     val type: String = "movie",
     val name: String = "",
     val poster: String? = null,
     val background: String? = null,
     val logo: String? = null,
     val description: String? = null,
-    val releaseInfo: String? = null,
-    val imdbRating: String? = null,
-    val runtime: String? = null,
-    val genres: List<String> = emptyList(),
-    val cast: List<String> = emptyList(),
-    val director: List<String> = emptyList(),
+    val releaseInfo: JsonElement? = null,
+    val year: JsonElement? = null,
+    val imdbRating: JsonElement? = null,
+    val runtime: JsonElement? = null,
+    val genres: JsonElement? = null,
+    val cast: JsonElement? = null,
+    val director: JsonElement? = null,
     val country: String? = null,
     val videos: List<StremioVideo> = emptyList(),
     val trailers: List<StremioTrailer> = emptyList(),
     val trailerStreams: List<StremioTrailerStream> = emptyList()
-)
+) {
+    val resolvedImdbId: String?
+        get() = imdbId?.trim()?.takeIf { it.startsWith("tt", ignoreCase = true) }
+            ?: id.trim().takeIf { it.startsWith("tt", ignoreCase = true) }
+
+    val resolvedReleaseInfo: String?
+        get() = extractScalarString(releaseInfo) ?: extractScalarString(year)
+
+    val resolvedImdbRating: String?
+        get() = extractScalarString(imdbRating)
+            ?.takeIf { it.isNotBlank() && !it.equals("N/A", ignoreCase = true) && !it.equals("0", ignoreCase = true) && !it.equals("0.0", ignoreCase = true) }
+
+    val resolvedRuntime: String?
+        get() = extractScalarString(runtime)
+
+    val resolvedGenres: List<String>
+        get() = extractStringList(genres)
+
+    val resolvedCast: List<String>
+        get() = extractStringList(cast)
+
+    val resolvedDirectors: List<String>
+        get() = extractStringList(director)
+
+    companion object {
+        internal fun extractScalarString(el: JsonElement?): String? {
+            if (el == null || el is JsonNull) return null
+            return when (el) {
+                is JsonPrimitive -> el.contentOrNull?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                is JsonArray -> el.firstOrNull()?.let { extractScalarString(it) }
+                else -> null
+            }
+        }
+
+        internal fun extractStringList(el: JsonElement?): List<String> {
+            if (el == null || el is JsonNull) return emptyList()
+            return when (el) {
+                is JsonArray -> el.mapNotNull { item ->
+                    when (item) {
+                        is JsonPrimitive -> item.contentOrNull?.trim()?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                        is JsonObject -> item["name"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                        else -> null
+                    }
+                }
+                is JsonPrimitive -> el.contentOrNull
+                    ?.split(",")
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                    .orEmpty()
+                else -> emptyList()
+            }
+        }
+    }
+}
 
 @Serializable
 data class StremioTrailer(
@@ -106,7 +165,10 @@ data class StremioVideo(
     val number: Int? = null,
     val released: String? = null,
     val overview: String? = null,
-    val thumbnail: String? = null
+    val description: String? = null,
+    val thumbnail: String? = null,
+    val imdbSeason: Int? = null,
+    val imdbEpisode: Int? = null
 )
 
 @Serializable
@@ -167,7 +229,9 @@ data class MediaItem(
     val rating: String?,
     val description: String?,
     val genres: List<String> = emptyList(),
-    val sourceAddonUrl: String = CINEMETA_BASE_URL
+    val sourceAddonUrl: String = CINEMETA_BASE_URL,
+    val imdbId: String? = null,
+    val arabicTitle: String? = null
 )
 
 data class MediaDetail(
@@ -176,7 +240,8 @@ data class MediaDetail(
     val cast: List<String>,
     val directors: List<String>,
     val episodes: List<EpisodeItem>,
-    val trailerYoutubeId: String? = null
+    val trailerYoutubeId: String? = null,
+    val initialSelectedSeason: Int? = null
 )
 
 data class PersonCredit(
@@ -212,7 +277,9 @@ data class EpisodeItem(
     val episode: Int,
     val overview: String?,
     val thumbnailUrl: String?,
-    val released: String?
+    val released: String?,
+    val bridgedImdbSeason: Int? = null,
+    val bridgedImdbEpisode: Int? = null
 )
 
 data class ResolvedStream(
@@ -370,6 +437,20 @@ data class BatchSpeedTestProgress(
     val summaryMessage: String? = null
 )
 
+data class BatchArabicScanState(
+    val isScanning: Boolean = false,
+    val totalCandidates: Int = 0,
+    val completedCount: Int = 0,
+    val arabicMatchesCount: Int = 0,
+    val activeRescueCount: Int = 0,
+    val elapsedMs: Long = 0L,
+    val wasCancelled: Boolean = false,
+    val hasCompletedOnce: Boolean = false
+) {
+    val progressFraction: Float
+        get() = if (totalCandidates <= 0) 0f else (completedCount.toFloat() / totalCandidates.toFloat()).coerceIn(0f, 1f)
+}
+
 @Serializable
 data class EmbeddedTrackInfo(
     val languageCode: String,
@@ -464,7 +545,11 @@ data class PlaybackSession(
     val codecTag: String? = null,
     val dynamicRangeTag: String? = null,
     val downloadId: String? = null,
-    val isLocalOffline: Boolean = false
+    val isLocalOffline: Boolean = false,
+    val isRouterNasStream: Boolean = false,
+    val routerSidecarSubtitles: List<SubtitleTrack> = emptyList(),
+    val routerSiblingPlaylist: List<com.streamer.android.data.nas.RouterPlaylistEntry> = emptyList(),
+    val routerPlaylistIndex: Int = -1
 )
 
 data class SubtitleTrack(
@@ -607,3 +692,71 @@ const val SUBSOURCE_MANIFEST_URL = "https://subsource.strem.bar/manifest.json"
 const val TORRENTIO_MANIFEST_URL = "https://torrentio.strem.fun/manifest.json"
 const val COMET_MANIFEST_URL = "https://comet.elfhosted.com/manifest.json"
 const val MEDIAFUSION_MANIFEST_URL = "https://mediafusion.elfhosted.com/manifest.json"
+
+const val KITSU_ANIME_BASE_URL = "https://anime-kitsu.strem.fun"
+
+enum class LibraryUpdateFilter {
+    ALL,
+    SERIES,
+    ANIME
+}
+
+data class EpisodeReleaseCardItem(
+    val mediaId: String,
+    val type: String,
+    val title: String,
+    val posterUrl: String?,
+    val backdropUrl: String?,
+    val rating: String?,
+    val year: String?,
+    val season: Int,
+    val episode: Int,
+    val episodeTitle: String,
+    val releasedDate: String?,
+    val daysSinceRelease: Long? = null,
+    val isNewRelease: Boolean = false,
+    val isUnwatched: Boolean = false,
+    val isAnime: Boolean = false,
+    val isFromLibrary: Boolean = false,
+    val unreadEpisodesCount: Int = 0,
+    val airTimeLabel: String? = null,
+    val airingAtEpochSec: Long? = null,
+    val isAlreadyAired: Boolean = true,
+    val sourceAddonUrl: String = CINEMETA_BASE_URL,
+    val secondaryTitle: String? = null
+) {
+    val episodeCode: String
+        get() = if (isAnime && season <= 1 && episode > 0) {
+            "EP $episode"
+        } else {
+            String.format(java.util.Locale.US, "S%02dE%02d", season, episode)
+        }
+
+    fun toMediaItem(): MediaItem = MediaItem(
+        id = mediaId,
+        type = type,
+        title = title,
+        posterUrl = posterUrl,
+        backgroundUrl = backdropUrl,
+        year = year,
+        rating = rating,
+        description = episodeTitle.takeIf { it.isNotBlank() },
+        sourceAddonUrl = sourceAddonUrl
+    )
+}
+
+data class TodayAnimeScheduleResult(
+    val airedToday: List<EpisodeReleaseCardItem> = emptyList(),
+    val nextUpcomingTitle: String? = null,
+    val nextUpcomingEpisode: Int? = null,
+    val nextUpcomingTimeLabel: String? = null
+)
+
+data class RecentAnimeReleasesPageResult(
+    val items: List<EpisodeReleaseCardItem> = emptyList(),
+    val nextPage: Int = 1,
+    val hasNextPage: Boolean = false
+)
+
+
+

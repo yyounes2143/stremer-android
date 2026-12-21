@@ -16,21 +16,36 @@ import (
 // and explicit pinning for Head + Tail metadata pieces (MKV Cues / MP4 moov) so seeks never
 // re-download container index metadata.
 type ramStorage struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	maxBytes int64
 	curBytes int64
 	lru      *list.List // front = most recently used, back = least recently used
 	torrents map[metainfo.Hash]*ramTorrent
+	onEvict  func(ih metainfo.Hash, pieceIdx int)
 }
 
 func newRAMStorage(maxBytes int64) *ramStorage {
 	if maxBytes < 16*1024*1024 {
-		maxBytes = 64 * 1024 * 1024
+		maxBytes = 128 * 1024 * 1024
 	}
 	return &ramStorage{
 		maxBytes: maxBytes,
 		lru:      list.New(),
 		torrents: make(map[metainfo.Hash]*ramTorrent),
+	}
+}
+
+func (s *ramStorage) SetOnEvict(fn func(ih metainfo.Hash, pieceIdx int)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onEvict = fn
+}
+
+func (s *ramStorage) UpdatePlayhead(ih metainfo.Hash, pieceIdx int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rt, ok := s.torrents[ih]; ok {
+		rt.playheadPiece = pieceIdx
 	}
 }
 
@@ -42,14 +57,16 @@ func (s *ramStorage) SetCapacity(maxBytes int64) {
 		maxBytes = 256 * 1024 * 1024
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.maxBytes = maxBytes
-	s.evictLocked(nil)
+	evicted := s.evictLocked(nil)
+	cb := s.onEvict
+	s.mu.Unlock()
+	s.notifyEvicted(cb, evicted)
 }
 
 func (s *ramStorage) Capacity() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.maxBytes
 }
 
@@ -103,31 +120,65 @@ func (s *ramStorage) Close() error {
 	return nil
 }
 
-func (s *ramStorage) evictLocked(protect *ramPiece) {
-	if s.curBytes <= s.maxBytes {
+type evictedPieceRef struct {
+	ih    metainfo.Hash
+	index int
+}
+
+func (s *ramStorage) notifyEvicted(cb func(metainfo.Hash, int), evicted []evictedPieceRef) {
+	if cb == nil || len(evicted) == 0 {
 		return
 	}
-	// Pass 1: evict unpinned oldest pieces
+	for _, ref := range evicted {
+		cb(ref.ih, ref.index)
+	}
+}
+
+func (s *ramStorage) evictLocked(protect *ramPiece) []evictedPieceRef {
+	if s.curBytes <= s.maxBytes {
+		return nil
+	}
+	var evicted []evictedPieceRef
+	// Pass 1: evict unpinned pieces strictly BEHIND the active playhead first so we never
+	// discard future readahead pieces!
+	for e := s.lru.Back(); e != nil && s.curBytes > s.maxBytes; {
+		prev := e.Prev()
+		p := e.Value.(*ramPiece)
+		ph := p.torrent.playheadPiece
+		if p != protect && !p.pinned && ph > 0 && p.index < ph-2 {
+			if s.evictPieceLocked(p) {
+				evicted = append(evicted, evictedPieceRef{ih: p.torrent.ih, index: p.index})
+			}
+		}
+		e = prev
+	}
+	// Pass 2: evict any other unpinned oldest pieces
 	for e := s.lru.Back(); e != nil && s.curBytes > s.maxBytes; {
 		prev := e.Prev()
 		p := e.Value.(*ramPiece)
 		if p != protect && !p.pinned {
-			s.evictPieceLocked(p)
+			if s.evictPieceLocked(p) {
+				evicted = append(evicted, evictedPieceRef{ih: p.torrent.ih, index: p.index})
+			}
 		}
 		e = prev
 	}
-	// Pass 2 (emergency OOM guard): if still over budget, evict any oldest piece except current
+	// Pass 3 (emergency OOM guard): if still over budget, evict any oldest piece except current
 	for e := s.lru.Back(); e != nil && s.curBytes > s.maxBytes; {
 		prev := e.Prev()
 		p := e.Value.(*ramPiece)
 		if p != protect {
-			s.evictPieceLocked(p)
+			if s.evictPieceLocked(p) {
+				evicted = append(evicted, evictedPieceRef{ih: p.torrent.ih, index: p.index})
+			}
 		}
 		e = prev
 	}
+	return evicted
 }
 
-func (s *ramStorage) evictPieceLocked(p *ramPiece) {
+func (s *ramStorage) evictPieceLocked(p *ramPiece) bool {
+	wasComplete := p.complete
 	if p.lruElem != nil {
 		s.lru.Remove(p.lruElem)
 		p.lruElem = nil
@@ -140,6 +191,7 @@ func (s *ramStorage) evictPieceLocked(p *ramPiece) {
 		p.data = nil
 	}
 	p.complete = false
+	return wasComplete
 }
 
 func (s *ramStorage) touchLocked(p *ramPiece) {
@@ -151,9 +203,10 @@ func (s *ramStorage) touchLocked(p *ramPiece) {
 }
 
 type ramTorrent struct {
-	store  *ramStorage
-	ih     metainfo.Hash
-	pieces []*ramPiece
+	store         *ramStorage
+	ih            metainfo.Hash
+	pieces        []*ramPiece
+	playheadPiece int
 }
 
 func (rt *ramTorrent) toStorageImpl() storage.TorrentImpl {
@@ -193,14 +246,14 @@ type ramPiece struct {
 
 func (p *ramPiece) ReadAt(b []byte, off int64) (int, error) {
 	s := p.torrent.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if p.data == nil || off < 0 || off >= int64(len(p.data)) {
+	s.mu.RLock()
+	data := p.data
+	if data == nil || off < 0 || off >= int64(len(data)) {
+		s.mu.RUnlock()
 		return 0, io.EOF
 	}
-	s.touchLocked(p)
-	n := copy(b, p.data[off:])
+	n := copy(b, data[off:])
+	s.mu.RUnlock()
 	if n < len(b) {
 		return n, io.EOF
 	}
@@ -210,26 +263,34 @@ func (p *ramPiece) ReadAt(b []byte, off int64) (int, error) {
 func (p *ramPiece) WriteAt(b []byte, off int64) (int, error) {
 	s := p.torrent.store
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	if off < 0 {
+		s.mu.Unlock()
 		return 0, io.ErrShortWrite
 	}
+	var evicted []evictedPieceRef
+	var cb func(metainfo.Hash, int)
 	if p.data == nil {
 		allocLen := p.length
 		if need := off + int64(len(b)); need > allocLen {
 			allocLen = need
 		}
 		if allocLen <= 0 {
+			s.mu.Unlock()
 			return 0, nil
 		}
 		// Evict before allocating so RAM stays tightly bounded on low-memory phones
 		s.curBytes += allocLen
-		s.evictLocked(p)
+		evicted = s.evictLocked(p)
+		cb = s.onEvict
 		p.data = make([]byte, allocLen)
 	}
 	s.touchLocked(p)
 	n := copy(p.data[off:], b)
+	s.mu.Unlock()
+	if len(evicted) > 0 && cb != nil {
+		go s.notifyEvicted(cb, evicted)
+	}
 	return n, nil
 }
 
@@ -254,8 +315,8 @@ func (p *ramPiece) MarkNotComplete() error {
 
 func (p *ramPiece) Completion() storage.Completion {
 	s := p.torrent.store
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return storage.Completion{
 		Complete: p.complete && p.data != nil,
 		Ok:       true,

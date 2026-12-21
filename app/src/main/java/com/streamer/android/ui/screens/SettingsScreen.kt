@@ -23,12 +23,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Extension
@@ -57,6 +59,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,6 +93,7 @@ fun SettingsScreen(
     viewModel: SettingsViewModel,
     onOpenStremioAddons: () -> Unit,
     onOpenUniversalResolvers: () -> Unit,
+    onOpenRouterStorage: (openSetupDirectly: Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -104,6 +108,8 @@ fun SettingsScreen(
     val torrServerMessage by viewModel.torrServerMessage.collectAsStateWithLifecycle()
 
     var showSubtitleLangDialog by remember { mutableStateOf(false) }
+    var showSubtitleFontDialog by remember { mutableStateOf(false) }
+    var showDownloadSubCountDialog by remember { mutableStateOf(false) }
     var showSubsourceDialog by remember { mutableStateOf(false) }
     var showAppLangDialog by remember { mutableStateOf(false) }
     var showTraktDialog by remember { mutableStateOf(false) }
@@ -130,8 +136,17 @@ fun SettingsScreen(
     val currentLangName = AddonPresets.subtitleLanguages
         .firstOrNull { it.first == preferences.preferredSubtitleLang }
         ?.second ?: "Arabic"
-    val storageStatus = remember(preferences.customDownloadTreeUri, preferences.downloadStorageConfirmed) {
-        viewModel.checkStorageStatus(preferences)
+    var storageStatus by remember {
+        mutableStateOf(
+            if (preferences.downloadStorageConfirmed && preferences.customDownloadTreeUri.isBlank()) {
+                StorageAccessStatus.READY_DEFAULT_MEDIASTORE
+            } else {
+                StorageAccessStatus.NEEDS_SETUP
+            }
+        )
+    }
+    LaunchedEffect(preferences.customDownloadTreeUri, preferences.downloadStorageConfirmed) {
+        storageStatus = viewModel.checkStorageStatusAsync(preferences)
     }
     val folderLabel = remember(preferences.customDownloadTreeUri, preferences.customDownloadDisplayName) {
         viewModel.getFriendlyFolderLabel(preferences)
@@ -146,17 +161,19 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Text(
-                text = strings.settingsTitle,
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Text(
-                text = strings.settingsSubtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(6.dp))
+            Column {
+                Text(
+                    text = strings.settingsTitle,
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Text(
+                    text = strings.settingsSubtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+            }
         }
 
         item {
@@ -196,6 +213,41 @@ fun SettingsScreen(
                 subtitle = "$currentLangName (OpenSubtitles, SubDL & SubSource)",
                 onClick = { showSubtitleLangDialog = true },
                 testTag = "settings_subtitle_lang_row"
+            )
+        }
+
+        item {
+            val isAr = strings.isArabic
+            val selectedFont = com.streamer.android.ui.theme.SubtitleFontCatalog.byId(preferences.subtitleFontId)
+            val fontCount = com.streamer.android.ui.theme.SubtitleFontCatalog.all.size
+            SettingsActionTile(
+                icon = Icons.Filled.Subtitles,
+                title = if (isAr) "خطوط الترجمة العربية ($fontCount خطاً)" else "Arabic Subtitle Fonts ($fontCount fonts)",
+                subtitle = if (isAr) {
+                    "الحالي: ${selectedFont.labelAr} (${selectedFont.styleTagAr}) • معاينة مباشرة"
+                } else {
+                    "Active: ${selectedFont.labelEn} (${selectedFont.styleTagEn}) • Live preview"
+                },
+                onClick = { showSubtitleFontDialog = true },
+                testTag = "settings_subtitle_font_row"
+            )
+        }
+
+        item {
+            val isAr = strings.isArabic
+            val maxSub = preferences.downloadSubtitleMaxCount
+            val countLabel = when {
+                maxSub <= 0 -> if (isAr) "الكل (تنزيل جميع الترجمات العربية المتاحة)" else "All available Arabic subtitles"
+                maxSub == 1 -> if (isAr) "ترجمة واحدة فقط" else "1 subtitle only"
+                maxSub == 2 -> if (isAr) "ترجمتان (2)" else "2 subtitles"
+                else -> if (isAr) "$maxSub ترجمات عربية مع كل حلقة/فيلم" else "$maxSub Arabic subtitles per download"
+            }
+            SettingsActionTile(
+                icon = Icons.Filled.Subtitles,
+                title = if (isAr) "عدد الترجمات العربية مع التنزيل" else "Subtitles Downloaded per Episode",
+                subtitle = countLabel,
+                onClick = { showDownloadSubCountDialog = true },
+                testTag = "settings_download_sub_count_row"
             )
         }
 
@@ -433,68 +485,103 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = GlassBorder.copy(alpha = 0.5f))
 
-                    // 1C) Embedded TorrServer MatriX.151 (Default) vs External TorrServe vs Fallback
+                    // 1C) Strict Torrent Engine Selector: libtorrent Rasterbar 2.0 vs Webtor-Core v3.0 vs Cache-Aware Smart Auto
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         val activeEngineMode = com.streamer.android.data.torrent.TorrentEngineMode.fromKey(preferences.torrentEngineMode)
+                        val isBuiltinSelected = activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.BUILTIN_ONLY
+                        val isWebtorSelected = activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.EMBEDDED_TORRSERVE
+                        val autoResourceProfile = remember(context) {
+                            com.streamer.android.data.torrent.TorrentResourceAutoTuner.resolve(context)
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = if (isAr) "محرك بث التورنت (Webtor-Core المدمج)" else "Torrent Stream Engine (Embedded Webtor-Core)",
+                                text = if (isAr) "محرك بث التورنت (Rasterbar 2.0 / Webtor v3)" else "Torrent Engine (Rasterbar 2.0 / Webtor v3)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f)
                             )
+                            val badgeActive = isBuiltinSelected || !isWebtorSelected || torrServerStatus.isAvailable
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (torrServerStatus.isAvailable) {
+                                color = if (badgeActive) {
                                     EmeraldVerified.copy(alpha = 0.16f)
                                 } else {
-                                    CinemaSurfaceVariant
+                                    AmberWarning.copy(alpha = 0.16f)
                                 }
                             ) {
                                 Text(
-                                    text = if (torrServerStatus.isAvailable) {
-                                        val isWebtor = torrServerStatus.version.contains("Webtor", ignoreCase = true)
-                                        if (isWebtor) {
-                                            if (isAr) "Webtor-Core متصل ✓" else "Webtor-Core Online ✓"
+                                    text = when {
+                                        isBuiltinSelected -> if (isAr) "Rasterbar 2.0 فقط ✓" else "Rasterbar 2.0 Only ✓"
+                                        isWebtorSelected -> if (torrServerStatus.isAvailable) {
+                                            if (isAr) "Webtor v3.0 فقط ✓" else "Webtor v3.0 Only ✓"
                                         } else {
-                                            if (isAr) "TorrServer متصل ✓" else "TorrServer Online ✓"
+                                            if (isAr) "Webtor متوقف" else "Webtor Offline"
                                         }
-                                    } else {
-                                        if (isAr) "وضع libtorrent المطوّر" else "Enhanced Fallback"
+                                        else -> if (isAr) "تلقائي ذكي (كاش) ✓" else "Smart Auto (Cache) ✓"
                                     },
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = if (torrServerStatus.isAvailable) EmeraldVerified else SlateText,
+                                    color = if (badgeActive) EmeraldVerified else AmberWarning,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
                         }
 
                         Text(
-                            text = if (isAr) {
-                                "محرك Webtor-Core مدمج (anacrolix/torrent + Responsive + Linger + Warmup) يعمل داخل ذاكرة RAM لتشغيل فوري وتقديم خاطف بدون أي تطبيق خارجي، مع محرك libtorrent المطوّر كاحتياط."
-                            } else {
-                                "Embedded Webtor-Core (anacrolix/torrent + Responsive + Linger + Warmup) runs in RAM for instant start and sub-2s seeking with zero external apps, backed by enhanced libtorrent fallback."
+                            text = when {
+                                isBuiltinSelected -> if (isAr) {
+                                    "قفل صارم على libtorrent Rasterbar 2.0 ⚡ فقط في البث — بأعلى سرعة اتصال وتدفق (prefer_tcp) بدون تشغيل Webtor."
+                                } else {
+                                    "Strictly locked to libtorrent Rasterbar 2.0 ⚡ for streaming — high-throughput prefer_tcp tuning without starting Webtor."
+                                }
+                                isWebtorSelected -> if (isAr) {
+                                    "قفل صارم على Webtor-Core v3.0 (anacrolix 1.64) ⚡ في الذاكرة RAM فقط — لن يتم التحويل إلى libtorrent إطلاقاً."
+                                } else {
+                                    "Strictly locked to Webtor-Core v3.0 (anacrolix 1.64) ⚡ pure-RAM engine — libtorrent is never used."
+                                }
+                                else -> if (isAr) {
+                                    "تلقائي ذكي حسب الكاش: يشغّل Webtor-Core v3.0 فوراً عند توفر ملف .torrent في الكاش، ويختار Rasterbar 2.0 للمغنت الجديد ثم يحفظه للكاش."
+                                } else {
+                                    "Cache-aware Smart Auto: runs Webtor-Core v3.0 instantly when .torrent is cached, or Rasterbar 2.0 for cold magnets and caches metadata."
+                                }
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+
+                        // Adaptive RAM & connection auto-profile indicator
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = CyanAccent.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.28f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_auto_resource_profile_pill")
+                        ) {
+                            Text(
+                                text = autoResourceProfile.formatSummary(isArabic = isAr),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanAccent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             val engineModes = listOf(
-                                "EMBEDDED_TORRSERVE" to (if (isAr) "Webtor مدمج ⚡" else "Webtor ⚡"),
-                                "EXTERNAL_TORRSERVE" to (if (isAr) "خارجي" else "External"),
-                                "BUILTIN_ONLY" to (if (isAr) "libtorrent ⚡" else "libtorrent")
+                                "BUILTIN_ONLY" to (if (isAr) "Rasterbar 2.0 ⚡" else "Rasterbar 2.0 ⚡"),
+                                "EMBEDDED_TORRSERVE" to (if (isAr) "Webtor v3 فقط" else "Webtor v3 Only"),
+                                "AUTO" to (if (isAr) "تلقائي ذكي" else "Smart Auto")
                             )
                             engineModes.forEach { (key, label) ->
                                 val selected = activeEngineMode.key.equals(key, ignoreCase = true)
@@ -528,34 +615,11 @@ fun SettingsScreen(
                             }
                         }
 
-                        if (activeEngineMode != com.streamer.android.data.torrent.TorrentEngineMode.BUILTIN_ONLY) {
-                            var torrUrlDraft by remember(preferences.torrServeUrl) {
-                                mutableStateOf(preferences.torrServeUrl)
-                            }
-                            if (activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.EXTERNAL_TORRSERVE) {
-                                OutlinedTextField(
-                                    value = torrUrlDraft,
-                                    onValueChange = { torrUrlDraft = it },
-                                    label = {
-                                        Text(if (isAr) "عنوان خادم TorrServe الخارجي" else "External TorrServe URL")
-                                    },
-                                    placeholder = { Text("http://127.0.0.1:8090") },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("settings_torrserve_url_input")
-                                )
-                            }
-
+                        if (!isBuiltinSelected) {
                             OutlinedButton(
                                 onClick = {
-                                    val urlToTest = if (activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.EXTERNAL_TORRSERVE) {
-                                        torrUrlDraft
-                                    } else {
-                                        null
-                                    }
                                     viewModel.testAndTuneTorrServer(
-                                        url = urlToTest,
+                                        url = null,
                                         applyAutoTune = preferences.torrServeAutoTune
                                     )
                                 },
@@ -580,11 +644,7 @@ fun SettingsScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                 }
                                 Text(
-                                    text = if (activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.EMBEDDED_TORRSERVE) {
-                                        if (isAr) "فحص جاهزية Webtor-Core المدمج" else "Check Embedded Webtor-Core"
-                                    } else {
-                                        if (isAr) "اختبار الاتصال وضبط السرعة" else "Test Connection & Apply Fast Tuning"
-                                    },
+                                    text = if (isAr) "فحص جاهزية Webtor-Core v3.0 المدمج" else "Check Embedded Webtor-Core v3.0",
                                     color = EmeraldVerified
                                 )
                             }
@@ -601,22 +661,24 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = GlassBorder.copy(alpha = 0.5f))
 
-                    // 1D) Torrent Download Engine Selector (Ghost-Downloader-3 vs TorrServer HTTP)
+                    // 1D) Torrent Download Engine Selector (100% independent of streaming engine; works for both Phone & Router HDD)
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val isGhost = !preferences.torrentDownloadEngine.equals("TORRSERVE_HTTP", ignoreCase = true)
+
                         Text(
-                            text = if (isAr) "محرك تنزيل التورنت" else "Torrent Download Engine",
+                            text = if (isAr) "محرك تنزيل التورنت (مستقل عن البث)" else "Torrent Download Engine (Independent)",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
                             text = if (isAr) {
-                                "اختر بين أسلوب Ghost-Downloader-3 المباشر بدون قيود (الافتراضي) أو السحب عبر TorrServer HTTP"
+                                "يعمل بشكل مستقل تماماً عن محرك المشاهدة — سواء للتنزيل على ذاكرة الهاتف أو التنزيل المباشر إلى قرص الراوتر (HDD)."
                             } else {
-                                "Switch between Ghost-Downloader-3 pure libtorrent (Default) or TorrServer HTTP stream downloading"
+                                "Operates completely independently of the streaming engine — for both phone storage and direct Router HDD downloads."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -625,7 +687,6 @@ fun SettingsScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            val isGhost = !preferences.torrentDownloadEngine.equals("TORRSERVE_HTTP", ignoreCase = true)
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (isGhost) EmeraldVerified.copy(alpha = 0.16f) else CinemaSurfaceVariant,
@@ -641,7 +702,7 @@ fun SettingsScreen(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
                                 ) {
                                     Text(
-                                        text = "Ghost-Downloader-3 ⚡",
+                                        text = "Rasterbar 2.0 ⚡",
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             fontWeight = if (isGhost) FontWeight.Bold else FontWeight.Medium
                                         ),
@@ -665,7 +726,7 @@ fun SettingsScreen(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
                                 ) {
                                     Text(
-                                        text = "TorrServer HTTP ⚡",
+                                        text = "Webtor v3 HTTP ⚡",
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             fontWeight = if (!isGhost) FontWeight.Bold else FontWeight.Medium
                                         ),
@@ -976,8 +1037,8 @@ fun SettingsScreen(
                         }
                         IconButton(
                             onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("Streamer User ID", preferences.userId))
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Streamer User ID", preferences.userId))
                                 Toast.makeText(context, strings.userIdCopied, Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.size(48.dp)
@@ -990,6 +1051,41 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+
+        item {
+            val isAr = strings.isArabic
+            val isCloudConfigured = preferences.routerHost.isNotBlank()
+            val endpointLabel = buildString {
+                append(preferences.routerProtocol.uppercase())
+                if (preferences.routerHost.isNotBlank()) {
+                    append(" • ")
+                    append(preferences.routerHost)
+                    if (preferences.routerProtocol.equals("SMB", ignoreCase = true) && preferences.routerShareName.isNotBlank()) {
+                        append("/")
+                        append(preferences.routerShareName)
+                    }
+                }
+            }
+            SettingsActionTile(
+                icon = Icons.Filled.Cloud,
+                title = if (isAr) "اتصال سحابي" else "Cloud Connection",
+                subtitle = if (isCloudConfigured) {
+                    if (isAr) {
+                        "$endpointLabel • بث مباشر فائق السرعة (${preferences.routerBufferSizeMb}MB RAM)"
+                    } else {
+                        "$endpointLabel • Ultra-fast stream (${preferences.routerBufferSizeMb}MB RAM)"
+                    }
+                } else {
+                    if (isAr) {
+                        "تصفح وتشغيل ملفات القرص الشبكي عبر SMB / FTP بدون تقطيع"
+                    } else {
+                        "Browse & stream network storage files via SMB / FTP"
+                    }
+                },
+                onClick = { onOpenRouterStorage(!isCloudConfigured) },
+                testTag = "settings_cloud_connection_card"
+            )
         }
     }
 
@@ -1267,6 +1363,200 @@ fun SettingsScreen(
                     TextButton(onClick = { showSubsourceDialog = false }) {
                         Text(strings.close)
                     }
+                }
+            }
+        )
+    }
+
+    if (showDownloadSubCountDialog) {
+        val isAr = strings.isArabic
+        val options = listOf(
+            0 to (if (isAr) "الكل (جميع الترجمات العربية)" else "All Arabic Subtitles"),
+            5 to (if (isAr) "5 ترجمات عربية" else "5 Subtitles"),
+            3 to (if (isAr) "3 ترجمات عربية" else "3 Subtitles"),
+            2 to (if (isAr) "ترجمتان (2)" else "2 Subtitles"),
+            1 to (if (isAr) "ترجمة واحدة فقط (1)" else "1 Subtitle Only")
+        )
+        AlertDialog(
+            onDismissRequest = { showDownloadSubCountDialog = false },
+            title = {
+                Text(
+                    text = if (isAr) "الترجمات العربية مع كل تنزيل" else "Subtitles per Download",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (isAr) {
+                            "تنزيل عدة ترجمات عربية يضمن لك التبديل الفوري بينها بدون إنترنت إذا كانت إحداها متقدمة أو متأخرة في التوقيت."
+                        } else {
+                            "Downloading multiple Arabic subtitles lets you switch instantly offline if one has timing sync issues."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    options.forEach { (countValue, label) ->
+                        val selected = preferences.downloadSubtitleMaxCount == countValue
+                        Surface(
+                            onClick = {
+                                viewModel.setDownloadSubtitleMaxCount(countValue)
+                                showDownloadSubCountDialog = false
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) MaterialTheme.colorScheme.primary else GlassBorder
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("download_sub_count_opt_$countValue")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = {
+                                        viewModel.setDownloadSubtitleMaxCount(countValue)
+                                        showDownloadSubCountDialog = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDownloadSubCountDialog = false }) {
+                    Text(strings.close)
+                }
+            }
+        )
+    }
+
+    if (showSubtitleFontDialog) {
+        val isAr = strings.isArabic
+        val currentFont = com.streamer.android.ui.theme.SubtitleFontCatalog.byId(preferences.subtitleFontId)
+        AlertDialog(
+            onDismissRequest = { showSubtitleFontDialog = false },
+            title = {
+                Text(
+                    text = if (isAr) "اختيار خط الترجمة العربي (${com.streamer.android.ui.theme.SubtitleFontCatalog.all.size} خطاً)" else "Arabic Subtitle Fonts (${com.streamer.android.ui.theme.SubtitleFontCatalog.all.size})",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    // Live Cinema Arabic Preview Box
+                    Surface(
+                        color = androidx.compose.ui.graphics.Color(0xFF0A0D16),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "أهلاً بك في عالم السينما — ستريمر",
+                                fontFamily = currentFont.fontFamily,
+                                fontWeight = if (preferences.subtitleBold) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = 18.sp,
+                                color = androidx.compose.ui.graphics.Color.White
+                            )
+                            Text(
+                                text = "${currentFont.labelAr} • ${currentFont.labelEn} (${currentFont.styleTagAr})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanAccent
+                            )
+                        }
+                    }
+
+                    androidx.compose.foundation.lazy.LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(340.dp)
+                            .testTag("settings_subtitle_font_list"),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(
+                            items = com.streamer.android.ui.theme.SubtitleFontCatalog.all,
+                            key = { it.id }
+                        ) { fontOpt ->
+                            val isSelected = fontOpt.id == preferences.subtitleFontId
+                            Surface(
+                                onClick = { viewModel.setSubtitleFontId(fontOpt.id) },
+                                color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else CinemaSurfaceVariant.copy(alpha = 0.55f),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) MaterialTheme.colorScheme.primary else GlassBorder
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_font_option_${fontOpt.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = "${fontOpt.labelAr} — معاينة الترجمة العربية",
+                                            fontFamily = fontOpt.fontFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 15.sp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = "${fontOpt.labelEn} • ${if (isAr) fontOpt.styleTagAr else fontOpt.styleTagEn}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    RadioButton(
+                                        selected = isSelected,
+                                        onClick = { viewModel.setSubtitleFontId(fontOpt.id) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSubtitleFontDialog = false }) {
+                    Text(if (isAr) "تم" else "Done")
                 }
             }
         )

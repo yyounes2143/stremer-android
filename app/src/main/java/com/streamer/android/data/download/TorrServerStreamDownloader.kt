@@ -57,42 +57,61 @@ class TorrServerStreamDownloader(
         onProgress: suspend (TorrServerDownloadProgress) -> Unit
     ): Pair<File, String> = withContext(Dispatchers.IO) {
         val cleanHash = infoHash.trim().lowercase(Locale.US)
+        val cachedBytes = com.streamer.android.data.torrent.TorrentFileCacheStore.getCachedBytes(cleanHash)
+        val cachedRecord = if (cachedBytes != null) {
+            com.streamer.android.data.torrent.TorrentFileCacheStore.getCachedSummary(cleanHash)
+        } else null
+
+        val enrichedSources = if (cachedRecord != null && cachedRecord.trackerUrls.isNotEmpty()) {
+            extraSources + cachedRecord.trackerUrls.map { "tracker:$it" }
+        } else {
+            extraSources
+        }
         val richMagnet = VerifiedPublicTrackers.buildRichMagnetUri(
             infoHash = cleanHash,
             existingMagnet = magnetUrl,
             displayName = displayName,
-            extraSources = extraSources
+            extraSources = enrichedSources
         )
 
-        val added = torrServerClient.addTorrent(
+        val added = torrServerClient.addTorrentPreferringFile(
             rawBaseUrl = baseUrl,
             magnetOrHash = richMagnet,
+            torrentBytes = cachedBytes,
             title = displayName
         ).getOrThrow()
 
         val effectiveHash = added.hash.ifBlank { cleanHash }
         try {
-            // Fast-poll (80ms ticks) up to 20s for TorrServer to resolve file_stats metadata
+            val cachedTargetVideo = cachedRecord?.selectTargetVideo(
+                preferredFileIdx = requestedFileIdx,
+                filenameHint = displayName
+            )
+            // Fast-poll (80ms ticks) only if metadata isn't already resolved from cached `.torrent`!
             var info = added
             var ticks = 0
-            while (info.files.isEmpty() && ticks < 250 && isActive) {
+            val maxTicks = if (cachedTargetVideo != null) 4 else 250
+            while (info.files.isEmpty() && ticks < maxTicks && isActive) {
                 delay(80L)
                 torrServerClient.getTorrentStats(baseUrl, effectiveHash)?.let { info = it }
                 ticks++
             }
-            if (info.files.isEmpty()) {
+            val chosenFile = torrServerClient.selectBestVideoFile(info.files, requestedFileIdx)
+            if (chosenFile == null && cachedTargetVideo == null) {
                 error("تعذر جلب قائمة ملفات التورنت عبر TorrServer (لا توجد مصادر كافية).")
             }
 
-            val chosenFile = torrServerClient.selectBestVideoFile(info.files, requestedFileIdx)
-                ?: error("لم يتم العثور على ملف فيديو صالح داخل التورنت.")
-            val fileName = File(chosenFile.path).name.ifBlank { "$displayName.mkv" }
-            val totalLength = chosenFile.length.coerceAtLeast(0L)
+            val chosenOneBasedIdx = chosenFile?.id ?: (cachedTargetVideo!!.fileIdx + 1)
+            val fileName = chosenFile?.path?.let { File(it).name }?.takeIf { it.isNotBlank() }
+                ?: cachedTargetVideo?.fileName?.takeIf { it.isNotBlank() }
+                ?: "$displayName.mkv"
+            val totalLength = (chosenFile?.length ?: cachedTargetVideo?.length ?: 0L).coerceAtLeast(0L)
             val streamUrl = torrServerClient.buildStreamUrl(
                 rawBaseUrl = baseUrl,
                 infoHashOrMagnet = effectiveHash,
-                fileIndex1Based = chosenFile.id,
-                fileName = fileName
+                fileIndex1Based = chosenOneBasedIdx,
+                fileName = fileName,
+                downloadMode = true
             )
 
             stagingFile.parentFile?.mkdirs()

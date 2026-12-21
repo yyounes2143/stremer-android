@@ -127,8 +127,16 @@ data class DownloadItemEntity(
     val stagingPath: String? = null,
     val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val updatedAt: Long = System.currentTimeMillis()
-)
+    val updatedAt: Long = System.currentTimeMillis(),
+    val storageTarget: String = "PHONE", // "PHONE" or "ROUTER_HDD"
+    val remoteRelativePath: String? = null,
+    val remoteShareName: String? = null,
+    val remoteProtocol: String? = null, // "SMB" or "FTP"
+    val remoteRangesJson: String? = null
+) {
+    val isRouterHdd: Boolean
+        get() = storageTarget == "ROUTER_HDD"
+}
 
 /**
  * Saved offline subtitle (.srt) stored inside the exact same folder as its parent video download.

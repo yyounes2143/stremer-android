@@ -14,6 +14,8 @@ import com.streamer.android.data.model.StremioStreamsResponse
 import com.streamer.android.data.model.StremioSubtitlesResponse
 import com.streamer.android.data.model.SubtitleTrack
 import com.streamer.android.data.torrent.EpisodeFilenameParser
+import com.streamer.android.data.torrent.VerifiedPublicTrackers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -28,13 +30,43 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+inline fun <T> runCatchingNonCancellable(block: () -> T): Result<T> {
+    return try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+}
+
 class StremioApiClient(
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 ) {
+    /**
+     * Dedicated fast-timeout client for live search & Discover catalog browsing
+     * so a single sluggish Stremio addon can never stall the UI for 25 seconds.
+     */
+    val fastSearchClient: OkHttpClient = okHttpClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Dedicated stream-addon client with tight connect/read/call caps so a single hung or
+     * rate-limited Stremio addon never stalls stream resolution for 20+ seconds.
+     */
+    val streamFetchClient: OkHttpClient = okHttpClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(7500, TimeUnit.MILLISECONDS)
+        .callTimeout(8500, TimeUnit.MILLISECONDS)
+        .build()
+
     val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -70,11 +102,14 @@ class StremioApiClient(
             .trimEnd('/')
     }
 
-    suspend fun fetchManifest(rawManifestUrl: String): Result<Pair<String, StremioManifest>> =
+    suspend fun fetchManifest(
+        rawManifestUrl: String,
+        fastMode: Boolean = false
+    ): Result<Pair<String, StremioManifest>> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            runCatchingNonCancellable {
                 val manifestUrl = normalizeManifestUrl(rawManifestUrl)
-                val body = executeGet(manifestUrl)
+                val body = executeGet(manifestUrl, useFastClient = fastMode)
                 val manifest = json.decodeFromString<StremioManifest>(body)
                 if (manifest.id.isBlank() || manifest.name.isBlank()) {
                     error("Invalid Stremio manifest: missing addon id or name")
@@ -88,22 +123,31 @@ class StremioApiClient(
         type: String,
         catalogId: String,
         searchQuery: String? = null,
-        genre: String? = null
+        genre: String? = null,
+        skip: Int = 0,
+        fastMode: Boolean = false
     ): Result<List<MediaItem>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingNonCancellable {
             val encodedType = encodeSegment(type)
             val encodedCatalog = encodeSegment(catalogId)
-            val extraSegment = buildString {
+            val extraParts = buildList {
                 if (!searchQuery.isNullOrBlank()) {
-                    append("/search=").append(encodeSegment(searchQuery.trim()))
+                    add("search=${encodeSegment(searchQuery.trim())}")
                 } else if (!genre.isNullOrBlank()) {
-                    append("/genre=").append(encodeSegment(genre.trim()))
+                    add("genre=${encodeSegment(genre.trim())}")
+                }
+                if (skip > 0) {
+                    add("skip=$skip")
                 }
             }
+            val extraSegment = if (extraParts.isEmpty()) "" else "/${extraParts.joinToString("&")}"
             val url = "${baseUrl.trimEnd('/')}/catalog/$encodedType/$encodedCatalog$extraSegment.json"
-            val body = executeGet(url)
+            val body = executeGet(url, useFastClient = fastMode)
             val response = json.decodeFromString<StremioCatalogResponse>(body)
-            response.metas.map { it.toMediaItem(baseUrl) }
+            response.metas
+                .filter { it.id.isNotBlank() && it.name.isNotBlank() }
+                .map { it.toMediaItem(baseUrl) }
+                .distinctBy { "${it.type}:${it.id}" }
         }
     }
 
@@ -116,14 +160,14 @@ class StremioApiClient(
         query: String,
         typeFilter: String? = null
     ): Result<List<MediaItem>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingNonCancellable {
             val clean = query.trim()
-            if (clean.length < 2) return@runCatching emptyList()
+            if (clean.length < 2) return@runCatchingNonCancellable emptyList()
             val encoded = encodeSegment(clean)
             val url = "https://v3.sg.media-imdb.com/suggestion/x/$encoded.json"
-            val body = executeGet(url)
+            val body = executeGet(url, useFastClient = true)
             val root = json.parseToJsonElement(body).jsonObject
-            val items = root["d"]?.jsonArray ?: return@runCatching emptyList()
+            val items = root["d"]?.jsonArray ?: return@runCatchingNonCancellable emptyList()
 
             items.mapNotNull { el ->
                 val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
@@ -163,7 +207,8 @@ class StremioApiClient(
                     rating = null,
                     description = castLine,
                     genres = emptyList(),
-                    sourceAddonUrl = CINEMETA_BASE_URL
+                    sourceAddonUrl = CINEMETA_BASE_URL,
+                    imdbId = id
                 )
             }
         }
@@ -174,39 +219,89 @@ class StremioApiClient(
         type: String,
         id: String
     ): Result<MediaDetail> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingNonCancellable {
             val url = "${baseUrl.trimEnd('/')}/meta/${encodeSegment(type)}/${encodeSegment(id)}.json"
             val body = executeGet(url)
-            val response = json.decodeFromString<StremioMetaResponse>(body)
-            val meta = response.meta ?: error("No metadata returned for $id")
-            val episodes = meta.videos.mapIndexed { idx, v ->
-                EpisodeItem(
-                    id = v.id,
-                    title = v.title ?: v.name ?: "Episode ${v.episode ?: v.number ?: (idx + 1)}",
-                    season = v.season ?: 1,
-                    episode = v.episode ?: v.number ?: (idx + 1),
-                    overview = v.overview,
-                    thumbnailUrl = v.thumbnail,
-                    released = v.released?.take(10)
-                )
-            }.sortedWith(compareBy<EpisodeItem> { it.season }.thenBy { it.episode })
+            parseMetaResponseBody(body, baseUrl, fallbackId = id, fallbackType = type)
+        }
+    }
 
-            val trailerYtId = meta.trailerStreams
-                .firstOrNull { !it.ytId.isNullOrBlank() }?.ytId?.trim()
-                ?: meta.trailers
-                    .firstOrNull { it.source.isNotBlank() && it.type.equals("Trailer", ignoreCase = true) }?.source?.trim()
-                ?: meta.trailers
-                    .firstOrNull { it.source.isNotBlank() }?.source?.trim()
+    internal fun parseMetaResponseBody(
+        body: String,
+        baseUrl: String,
+        fallbackId: String = "",
+        fallbackType: String = "movie"
+    ): MediaDetail {
+        val response = json.decodeFromString<StremioMetaResponse>(body)
+        val meta = response.meta ?: error("No metadata returned for $fallbackId")
+        val normalizedMetaId = meta.id.trim().ifBlank { fallbackId }
+        val bridgedImdbId = meta.resolvedImdbId
+        val episodePrefixId = bridgedImdbId ?: normalizedMetaId
 
-            MediaDetail(
-                item = meta.toMediaItem(baseUrl),
-                runtime = meta.runtime,
-                cast = meta.cast,
-                directors = meta.director,
-                episodes = episodes,
-                trailerYoutubeId = trailerYtId
+        val rawEpisodes = meta.videos.mapIndexed { idx, v ->
+            val seasonNum = (v.season ?: 1).coerceAtLeast(0)
+            val episodeNum = (v.episode ?: v.number ?: (idx + 1)).coerceAtLeast(0)
+            val rawEpId = v.id.trim()
+            val normalizedEpId = when {
+                rawEpId.startsWith("tt", ignoreCase = true) -> rawEpId
+                rawEpId.startsWith("kitsu:", ignoreCase = true) -> rawEpId
+                rawEpId.startsWith("mal:", ignoreCase = true) -> rawEpId
+                bridgedImdbId != null && seasonNum >= 0 && episodeNum > 0 ->
+                    "$bridgedImdbId:$seasonNum:$episodeNum"
+                rawEpId.isNotBlank() -> rawEpId
+                else -> "$episodePrefixId:$seasonNum:$episodeNum"
+            }
+            EpisodeItem(
+                id = normalizedEpId,
+                title = v.title?.takeIf { it.isNotBlank() }
+                    ?: v.name?.takeIf { it.isNotBlank() }
+                    ?: "Episode $episodeNum",
+                season = seasonNum,
+                episode = episodeNum,
+                overview = v.overview?.takeIf { it.isNotBlank() } ?: v.description?.takeIf { it.isNotBlank() },
+                thumbnailUrl = v.thumbnail?.takeIf { it.isNotBlank() },
+                released = v.released?.trim()?.takeIf { it.isNotBlank() },
+                bridgedImdbSeason = v.imdbSeason?.takeIf { it > 0 },
+                bridgedImdbEpisode = v.imdbEpisode?.takeIf { it > 0 }
             )
         }
+
+        // Deduplicate duplicate TMDB / third-party episode entries so Compose LazyColumn keys never collide!
+        val episodes = rawEpisodes
+            .sortedWith(compareBy<EpisodeItem> { it.season }.thenBy { it.episode })
+            .distinctBy { Triple(it.season, it.episode, it.id.ifBlank { "${it.season}:${it.episode}" }) }
+
+        val inferredImdbSeason = episodes
+            .mapNotNull { it.bridgedImdbSeason }
+            .groupingBy { it }
+            .eachCount()
+            .maxByOrNull { it.value }
+            ?.key
+
+        val trailerYtId = meta.trailerStreams
+            .firstOrNull { !it.ytId.isNullOrBlank() }?.ytId?.trim()
+            ?: meta.trailers
+                .firstOrNull { it.source.isNotBlank() && it.type.equals("Trailer", ignoreCase = true) }?.source?.trim()
+            ?: meta.trailers
+                .firstOrNull { it.source.isNotBlank() }?.source?.trim()
+
+        val mappedItem = meta.toMediaItem(baseUrl).let { item ->
+            item.copy(
+                id = normalizedMetaId,
+                type = item.type.ifBlank { fallbackType },
+                imdbId = bridgedImdbId ?: item.imdbId
+            )
+        }
+
+        return MediaDetail(
+            item = mappedItem,
+            runtime = meta.resolvedRuntime,
+            cast = meta.resolvedCast,
+            directors = meta.resolvedDirectors,
+            episodes = episodes,
+            trailerYoutubeId = trailerYtId,
+            initialSelectedSeason = inferredImdbSeason
+        )
     }
 
     suspend fun fetchStreams(
@@ -215,9 +310,9 @@ class StremioApiClient(
         type: String,
         id: String
     ): Result<List<ResolvedStream>> = withContext(Dispatchers.IO) {
-        runCatching {
+        runCatchingNonCancellable {
             val url = "${baseUrl.trimEnd('/')}/stream/${encodeSegment(type)}/${encodeSegment(id)}.json"
-            val body = executeGet(url)
+            val body = executeGet(url, clientOverride = streamFetchClient)
             val response = json.decodeFromString<StremioStreamsResponse>(body)
             response.streams.mapIndexedNotNull { idx, stream ->
                 val directUrl = stream.url?.takeIf { it.isNotBlank() }
@@ -310,22 +405,12 @@ class StremioApiClient(
         displayName: String,
         extraSources: List<String> = emptyList()
     ): String {
-        val defaultTrackers = listOf(
-            "udp://tracker.opentrackr.org:1337/announce",
-            "udp://open.stealth.si:80/announce",
-            "udp://tracker.torrent.eu.org:451/announce",
-            "udp://exodus.desync.com:6969/announce",
-            "udp://tracker.moeking.me:6969/announce",
-            "udp://open.demonii.com:1337/announce",
-            "http://tracker.openbittorrent.com:80/announce"
+        return VerifiedPublicTrackers.buildRichMagnetUri(
+            infoHash = infoHash,
+            existingMagnet = null,
+            displayName = displayName,
+            extraSources = extraSources
         )
-        val sourceTrackers = extraSources
-            .filter { it.startsWith("tracker:", ignoreCase = true) }
-            .map { it.substringAfter("tracker:") }
-        val allTrackers = (sourceTrackers + defaultTrackers).distinct()
-        val encodedName = URLEncoder.encode(displayName, "UTF-8")
-        val trackerParams = allTrackers.joinToString("") { "&tr=${URLEncoder.encode(it, "UTF-8")}" }
-        return "magnet:?xt=urn:btih:${infoHash.lowercase(Locale.US)}&dn=$encodedName$trackerParams"
     }
 
     suspend fun fetchSubtitles(
@@ -355,7 +440,11 @@ class StremioApiClient(
         }
     }
 
-    private fun executeGet(url: String): String {
+    private fun executeGet(
+        url: String,
+        useFastClient: Boolean = false,
+        clientOverride: OkHttpClient? = null
+    ): String {
         val request = Request.Builder()
             .url(url)
             .header(
@@ -365,7 +454,8 @@ class StremioApiClient(
             .header("Accept", "application/json, text/plain, */*")
             .get()
             .build()
-        okHttpClient.newCall(request).execute().use { response ->
+        val client = clientOverride ?: if (useFastClient) fastSearchClient else okHttpClient
+        client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 error("HTTP ${response.code} fetching $url")
             }
@@ -378,18 +468,20 @@ class StremioApiClient(
     }
 
     private fun StremioMeta.toMediaItem(sourceBaseUrl: String): MediaItem {
-        val yearVal = releaseInfo?.take(4)?.takeIf { it.all(Char::isDigit) }
+        val rel = resolvedReleaseInfo
+        val yearVal = rel?.take(4)?.takeIf { it.all(Char::isDigit) }
         return MediaItem(
             id = id,
             type = type,
             title = name,
             posterUrl = poster,
             backgroundUrl = background ?: poster,
-            year = yearVal ?: releaseInfo,
-            rating = imdbRating,
+            year = yearVal ?: rel,
+            rating = resolvedImdbRating,
             description = description,
-            genres = genres,
-            sourceAddonUrl = sourceBaseUrl.ifBlank { CINEMETA_BASE_URL }
+            genres = resolvedGenres,
+            sourceAddonUrl = sourceBaseUrl.ifBlank { CINEMETA_BASE_URL },
+            imdbId = resolvedImdbId
         )
     }
 

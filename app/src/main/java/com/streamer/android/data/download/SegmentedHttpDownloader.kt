@@ -11,12 +11,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -59,6 +61,7 @@ class SegmentedHttpDownloader(
         @Volatile var end: Long,
         @Volatile var cursor: Long,
         @Volatile var assignedWorker: Int = -1,
+        @Volatile var startedAtMs: Long = System.currentTimeMillis(),
         @Volatile var lastByteAtMs: Long = System.currentTimeMillis(),
         @Volatile var recentSpeedBps: Long = 0L
     ) {
@@ -139,6 +142,8 @@ class SegmentedHttpDownloader(
             }
             val totalDownloadedAtomic = AtomicLong(initialDownloaded)
             val activeWorkersAtomic = AtomicInteger(0)
+            val activeCalls = ConcurrentHashMap<Int, Call>()
+            val workerSegments = ConcurrentHashMap<Int, ByteSegment>()
 
             // Expose live written byte intervals [start, cursor) so ProgressiveDownloadProxyServer
             // can stream downloaded portions safely while download continues in parallel!
@@ -159,8 +164,11 @@ class SegmentedHttpDownloader(
                     segments.firstOrNull { !it.isDone() && it.assignedWorker == -1 }
                 }
                 if (unassigned != null) {
+                    val now = System.currentTimeMillis()
                     unassigned.assignedWorker = workerIdx
-                    unassigned.lastByteAtMs = System.currentTimeMillis()
+                    unassigned.startedAtMs = now
+                    unassigned.lastByteAtMs = now
+                    unassigned.recentSpeedBps = 0L
                     return unassigned
                 }
 
@@ -193,6 +201,7 @@ class SegmentedHttpDownloader(
                     end = oldEnd,
                     cursor = splitMid,
                     assignedWorker = workerIdx,
+                    startedAtMs = now,
                     lastByteAtMs = now
                 )
                 segments.add(stolen)
@@ -297,6 +306,35 @@ class SegmentedHttpDownloader(
                         workerCeilingFlow.value = Int.MAX_VALUE
                     }
 
+                    // Active Stall Watchdog: abort dead or zombie-slow sockets immediately via Call.cancel()
+                    // so they reconnect cleanly instead of blocking until the 25s readTimeout expires!
+                    if (isNetworkAvailable() && !isYieldingToBoost() && workerSegments.isNotEmpty()) {
+                        val activeSegs = workerSegments.entries.toList()
+                        val speeds = activeSegs.map { it.value.recentSpeedBps }.filter { it > 0L }.sorted()
+                        val medianSpeed = if (speeds.isNotEmpty()) speeds[speeds.size / 2] else 0L
+                        for ((wIdx, seg) in activeSegs) {
+                            if (seg.isDone() || seg.assignedWorker != wIdx || seg.remaining() < 64L * 1024L) continue
+                            val silentMs = now - seg.lastByteAtMs
+                            val runningMs = now - seg.startedAtMs
+                            val isHardStalled = silentMs >= STALL_EVICT_MS
+                            val isZombieSlow = medianSpeed >= ZOMBIE_MEDIAN_MIN_BPS &&
+                                seg.recentSpeedBps in 1L..ZOMBIE_SLOW_THRESHOLD_BPS &&
+                                runningMs >= SLOW_ZOMBIE_GRACE_MS
+                            if (isHardStalled || isZombieSlow) {
+                                val victimCall = activeCalls.remove(wIdx)
+                                if (victimCall != null) {
+                                    seg.lastByteAtMs = now
+                                    seg.startedAtMs = now
+                                    Log.w(
+                                        TAG,
+                                        "Evicting stalled/slow worker #$wIdx (seg #${seg.id}, silent=${silentMs}ms, speed=${seg.recentSpeedBps}B/s, median=${medianSpeed}B/s)"
+                                    )
+                                    runCatching { victimCall.cancel() }
+                                }
+                            }
+                        }
+                    }
+
                     val (segCount, fractions) = snapshotSegments()
                     val waitingNet = !isNetworkAvailable()
                     onProgress(
@@ -329,7 +367,8 @@ class SegmentedHttpDownloader(
                             if (totalRemainingBytes() < MIN_STEAL_SPLIT_BYTES) return@async
                         }
 
-                        val buffer = ByteArray(IO_BUFFER_BYTES)
+                        val readBuffer = ByteArray(IO_BUFFER_BYTES)
+                        val coalesceBuffer = ByteArray(WRITE_COALESCE_BYTES)
                         while (isActive) {
                             // If another download is Boosted, pause extra workers (keep worker 0 alive at gentle pace)
                             if (workerIdx > 0 && isYieldingToBoost()) {
@@ -341,12 +380,15 @@ class SegmentedHttpDownloader(
                                 break
                             }
                             activeWorkersAtomic.incrementAndGet()
+                            workerSegments[workerIdx] = segment
                             try {
                                 downloadSingleSegmentPositional(
                                     activeUrlRef = activeUrlRef,
                                     segment = segment,
                                     fileChannel = fileChannel,
-                                    buffer = buffer,
+                                    readBuffer = readBuffer,
+                                    coalesceBuffer = coalesceBuffer,
+                                    activeCalls = activeCalls,
                                     totalDownloadedAtomic = totalDownloadedAtomic,
                                     throttledFlag = hardServerThrottle,
                                     isNetworkAvailable = isNetworkAvailable,
@@ -355,6 +397,8 @@ class SegmentedHttpDownloader(
                                     tryHotSwapUrl = ::tryHotSwapUrl
                                 )
                             } finally {
+                                workerSegments.remove(workerIdx, segment)
+                                activeCalls.remove(workerIdx)
                                 releaseSegment(segment, workerIdx)
                                 activeWorkersAtomic.decrementAndGet()
                             }
@@ -381,7 +425,9 @@ class SegmentedHttpDownloader(
         activeUrlRef: AtomicReference<String>,
         segment: ByteSegment,
         fileChannel: FileChannel,
-        buffer: ByteArray,
+        readBuffer: ByteArray,
+        coalesceBuffer: ByteArray,
+        activeCalls: ConcurrentHashMap<Int, Call>,
         totalDownloadedAtomic: AtomicLong,
         throttledFlag: AtomicInteger,
         isNetworkAvailable: () -> Boolean,
@@ -398,10 +444,16 @@ class SegmentedHttpDownloader(
                 continue
             }
 
+            var call: Call? = null
             try {
                 val rangeStart = segment.cursor
                 val rangeEnd = segment.end
                 if (rangeStart > rangeEnd) return
+
+                val nowStart = System.currentTimeMillis()
+                segment.startedAtMs = nowStart
+                segment.lastByteAtMs = nowStart
+                segment.recentSpeedBps = 0L
 
                 val currentUrl = activeUrlRef.get()
                 val req = Request.Builder()
@@ -414,7 +466,11 @@ class SegmentedHttpDownloader(
                     .header("Accept-Encoding", "identity")
                     .build()
 
-                okHttpClient.newCall(req).execute().use { resp ->
+                val createdCall = okHttpClient.newCall(req)
+                call = createdCall
+                activeCalls[workerIdx] = createdCall
+
+                createdCall.execute().use { resp ->
                     if (resp.code == 416) {
                         if (segment.cursor > segment.end) return
                         error("HTTP 416 على الجزء #${segment.id}")
@@ -440,43 +496,93 @@ class SegmentedHttpDownloader(
                     var bytesThisAttempt = 0L
                     var windowBytes = 0L
                     var windowStartMs = System.currentTimeMillis()
+                    var lastFlushMs = windowStartMs
                     segment.lastByteAtMs = windowStartMs
 
+                    // 256 KB Write Coalescing accumulator: batches dozens of 8–16 KB TLS packets into
+                    // a single sequential OS pwrite(), slashing flash syscall overhead while clamping
+                    // strictly against segment.end so concurrent work-stealing never overlaps!
+                    var pendingLen = 0
+                    var pendingFilePos = segment.cursor
+
+                    fun flushCoalesced() {
+                        if (pendingLen <= 0) return
+                        val safeEnd = segment.end
+                        val allowedFlush = minOf(
+                            pendingLen.toLong(),
+                            (safeEnd - pendingFilePos + 1L).coerceAtLeast(0L)
+                        ).toInt()
+                        if (allowedFlush > 0) {
+                            writeFullyPositional(fileChannel, coalesceBuffer, allowedFlush, pendingFilePos)
+                            val newCursor = pendingFilePos + allowedFlush
+                            segment.cursor = newCursor
+                            totalDownloadedAtomic.addAndGet(allowedFlush.toLong())
+                            bytesThisAttempt += allowedFlush
+                            pendingFilePos = newCursor
+                        }
+                        pendingLen = 0
+                        lastFlushMs = System.currentTimeMillis()
+                    }
+
                     body.byteStream().use { input ->
-                        while (true) {
-                            val currentEnd = segment.end
-                            val cur = segment.cursor
-                            if (cur > currentEnd) break
-                            val maxRead = minOf(buffer.size.toLong(), currentEnd - cur + 1L).toInt()
-                            val read = input.read(buffer, 0, maxRead)
-                            if (read <= 0) break
+                        try {
+                            while (true) {
+                                val currentEnd = segment.end
+                                val logicalPos = pendingFilePos + pendingLen
+                                if (logicalPos > currentEnd) {
+                                    flushCoalesced()
+                                    break
+                                }
+                                val remainingInSeg = currentEnd - logicalPos + 1L
+                                val maxRead = minOf(readBuffer.size.toLong(), remainingInSeg).toInt()
+                                val read = input.read(readBuffer, 0, maxRead)
+                                if (read <= 0) break
 
-                            // Re-check end right before positional pwrite in case a work-stealer shrank our end
-                            val safeEnd = segment.end
-                            val allowed = minOf(read.toLong(), (safeEnd - cur + 1L).coerceAtLeast(0L)).toInt()
-                            if (allowed <= 0) break
+                                val safeEnd = segment.end
+                                val allowed = minOf(read.toLong(), (safeEnd - logicalPos + 1L).coerceAtLeast(0L)).toInt()
+                                if (allowed <= 0) {
+                                    flushCoalesced()
+                                    break
+                                }
 
-                            // Zero-merge OS-level positional write (`pwrite`): thread-safe across all workers!
-                            writeFullyPositional(fileChannel, buffer, allowed, cur)
-                            segment.cursor = cur + allowed
-                            totalDownloadedAtomic.addAndGet(allowed.toLong())
-                            bytesThisAttempt += allowed
-                            windowBytes += allowed
+                                // Copy into coalescing buffer, flushing in clean 256 KB sequential blocks
+                                var srcOffset = 0
+                                var left = allowed
+                                while (left > 0) {
+                                    val space = coalesceBuffer.size - pendingLen
+                                    val copyLen = minOf(space, left)
+                                    System.arraycopy(readBuffer, srcOffset, coalesceBuffer, pendingLen, copyLen)
+                                    pendingLen += copyLen
+                                    srcOffset += copyLen
+                                    left -= copyLen
+                                    if (pendingLen >= coalesceBuffer.size) {
+                                        flushCoalesced()
+                                    }
+                                }
 
-                            val now = System.currentTimeMillis()
-                            segment.lastByteAtMs = now
-                            val dt = now - windowStartMs
-                            if (dt >= 500L) {
-                                segment.recentSpeedBps = (windowBytes * 1000L) / dt
-                                windowBytes = 0L
-                                windowStartMs = now
+                                windowBytes += allowed
+                                val now = System.currentTimeMillis()
+                                segment.lastByteAtMs = now
+                                // Also flush at least every 350ms so Watch-While-Downloading stays super smooth
+                                if (pendingLen > 0 && now - lastFlushMs >= COALESCE_MAX_HOLD_MS) {
+                                    flushCoalesced()
+                                }
+                                val dt = now - windowStartMs
+                                if (dt >= 500L) {
+                                    segment.recentSpeedBps = (windowBytes * 1000L) / dt
+                                    windowBytes = 0L
+                                    windowStartMs = now
+                                }
+
+                                // When another download has Boost Focus ON, yield bandwidth gracefully
+                                if (isYieldingToBoost()) {
+                                    flushCoalesced()
+                                    if (workerIdx > 0) break // Release extra worker immediately
+                                    delay(180L)
+                                }
                             }
-
-                            // When another download has Boost Focus ON, yield bandwidth gracefully
-                            if (isYieldingToBoost()) {
-                                if (workerIdx > 0) break // Release extra worker immediately
-                                delay(180L)
-                            }
+                        } finally {
+                            flushCoalesced()
                         }
                     }
 
@@ -499,6 +605,8 @@ class SegmentedHttpDownloader(
                 val backoffMs = (900L * (1L shl (attempt - 1).coerceAtMost(4))).coerceAtMost(12_000L)
                 Log.w(TAG, "Segment #${segment.id} transient error (retry $attempt/$MAX_SEGMENT_RETRIES in ${backoffMs}ms): ${t.message}")
                 delay(backoffMs)
+            } finally {
+                call?.let { activeCalls.remove(workerIdx, it) }
             }
         }
 
@@ -655,7 +763,18 @@ class SegmentedHttpDownloader(
     ) {
         runCatching {
             val body = segments.joinToString(";") { (s, c, e) -> "$s:$c:$e" }
-            file.writeText("v2|$totalBytes|$body")
+            val payload = "v2|$totalBytes|$body"
+            val parent = file.parentFile
+            if (parent != null) {
+                val tmp = File(parent, "${file.name}.tmp")
+                tmp.writeText(payload)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(payload)
+                    runCatching { tmp.delete() }
+                }
+            } else {
+                file.writeText(payload)
+            }
         }
     }
 
@@ -686,10 +805,16 @@ class SegmentedHttpDownloader(
 
     companion object {
         private const val TAG = "SegmentedHttpDownloader"
-        private const val IO_BUFFER_BYTES = 256 * 1024
+        private const val IO_BUFFER_BYTES = 64 * 1024
+        internal const val WRITE_COALESCE_BYTES = 256 * 1024
+        private const val COALESCE_MAX_HOLD_MS = 350L
         internal const val INITIAL_FAST_START_WORKERS = 8
         internal const val AUTO_SPEEDUP_INTERVAL_MS = 550L
         private const val SLOW_WORKER_STALL_MS = 2_000L
+        internal const val STALL_EVICT_MS = 6_500L
+        private const val SLOW_ZOMBIE_GRACE_MS = 8_500L
+        private const val ZOMBIE_SLOW_THRESHOLD_BPS = 12L * 1024L
+        private const val ZOMBIE_MEDIAN_MIN_BPS = 150L * 1024L
         internal const val MIN_STEAL_SPLIT_BYTES = 512L * 1024L // 512 KB fine dynamic work-stealing
         private const val MAX_SEGMENT_RETRIES = 8
 

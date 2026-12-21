@@ -1,6 +1,7 @@
 package com.streamer.android.data.torrent
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.util.Log
 import com.streamer.android.webtor.webtorengine.Webtorengine
 import kotlinx.coroutines.Dispatchers
@@ -9,6 +10,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -32,6 +34,8 @@ class EmbeddedTorrServerManager(
     private val startMutex = Mutex()
     private val tunedOnce = AtomicBoolean(false)
     @Volatile private var jniUnavailableReason: String? = null
+    @Volatile private var lastHealthyStatus: TorrServerStatus? = null
+    @Volatile private var lastHealthyAtMs: Long = 0L
 
     fun isProcessAlive(): Boolean {
         if (jniUnavailableReason != null) return false
@@ -55,12 +59,22 @@ class EmbeddedTorrServerManager(
             )
         }
 
-        // Fast path: already running & responding on loopback
+        // Ultra-fast 0ms path: JNI server already running & recently confirmed healthy
         if (isProcessAlive()) {
+            syncAndroidDnsToGo()
+            val cached = lastHealthyStatus
+            if (cached != null && cached.isAvailable && (System.currentTimeMillis() - lastHealthyAtMs) < 45_000L) {
+                if (!applyAutoTune || tunedOnce.get()) {
+                    return@withContext cached
+                }
+            }
             val quickProbe = torrServerClient.probeServer(baseUrl)
             if (quickProbe.isAvailable) {
                 val tuned = ensureAutoTunedIfNeeded(applyAutoTune)
-                return@withContext quickProbe.copy(tunedForInstantStart = tuned)
+                val ready = quickProbe.copy(tunedForInstantStart = tuned)
+                lastHealthyStatus = ready
+                lastHealthyAtMs = System.currentTimeMillis()
+                return@withContext ready
             }
         }
 
@@ -78,7 +92,10 @@ class EmbeddedTorrServerManager(
                 val recheck = torrServerClient.probeServer(baseUrl)
                 if (recheck.isAvailable) {
                     val tuned = ensureAutoTunedIfNeeded(applyAutoTune)
-                    return@withLock recheck.copy(tunedForInstantStart = tuned)
+                    val ready = recheck.copy(tunedForInstantStart = tuned)
+                    lastHealthyStatus = ready
+                    lastHealthyAtMs = System.currentTimeMillis()
+                    return@withLock ready
                 }
             }
 
@@ -86,6 +103,7 @@ class EmbeddedTorrServerManager(
             val dataDir = File(context.cacheDir, "webtor_core_embedded").apply { mkdirs() }
 
             val startFailure = try {
+                syncAndroidDnsToGo()
                 Log.i(TAG, "Starting embedded Webtor-Core JNI engine on $baseUrl (cache=${dataDir.absolutePath})")
                 Webtorengine.startServer(port.toLong(), dataDir.absolutePath)
                 null
@@ -123,10 +141,13 @@ class EmbeddedTorrServerManager(
                 if (probe.isAvailable) {
                     val tuned = ensureAutoTunedIfNeeded(applyAutoTune)
                     val version = probe.version.ifBlank {
-                        try { Webtorengine.engineVersion() } catch (_: Throwable) { "WebtorCore-anacrolix/1.0" }
+                        try { Webtorengine.engineVersion() } catch (_: Throwable) { "WebtorCore-anacrolix/3.0" }
                     }
                     Log.i(TAG, "Embedded Webtor-Core READY on $baseUrl ($version, ${probe.latencyMs}ms, tuned=$tuned)")
-                    return@withLock probe.copy(version = version, tunedForInstantStart = tuned)
+                    val ready = probe.copy(version = version, tunedForInstantStart = tuned)
+                    lastHealthyStatus = ready
+                    lastHealthyAtMs = System.currentTimeMillis()
+                    return@withLock ready
                 }
                 lastStatus = probe
                 delay(50L)
@@ -137,21 +158,60 @@ class EmbeddedTorrServerManager(
         }
     }
 
+    private fun syncAndroidDnsToGo() {
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return
+            val linkProps = cm.getLinkProperties(cm.activeNetwork) ?: return
+            val dnsList = linkProps.dnsServers
+                .sortedByDescending { it is Inet4Address }
+                .mapNotNull { it.hostAddress?.trim()?.substringBefore('%') }
+                .filter { it.isNotBlank() && !it.startsWith("127.") && it != "::1" }
+                .distinct()
+            if (dnsList.isNotEmpty()) {
+                Webtorengine.setDNSServers(dnsList.joinToString(","))
+            }
+        }
+    }
+
     private suspend fun ensureAutoTunedIfNeeded(applyAutoTune: Boolean): Boolean {
         if (!applyAutoTune) return tunedOnce.get()
         if (tunedOnce.get()) return true
-        val ok = runCatching { torrServerClient.applyFastStreamSettings(baseUrl).isSuccess }.getOrDefault(false)
+        val autoProfile = TorrentResourceAutoTuner.resolve(context)
+        val ok = runCatching {
+            torrServerClient.applyFastStreamSettings(
+                rawBaseUrl = baseUrl,
+                targetCacheBytes = autoProfile.webtorCacheBytes,
+                connectionsLimit = autoProfile.webtorConnectionsLimit
+            ).isSuccess
+        }.getOrDefault(false)
         if (ok) tunedOnce.set(true)
         return ok
     }
 
     fun stop() {
         tunedOnce.set(false)
+        lastHealthyStatus = null
+        lastHealthyAtMs = 0L
         if (jniUnavailableReason != null) return
         try {
             Webtorengine.stopServer()
         } catch (t: Throwable) {
             Log.w(TAG, "Ignored error while stopping Webtor-Core: ${t.message}")
+        }
+    }
+
+    /**
+     * Mutex-serialized shutdown so eco-mode sleep and `ensureRunning()` can never race.
+     */
+    suspend fun stopSafely() = withContext(Dispatchers.IO) {
+        startMutex.withLock {
+            if (!isProcessAlive()) {
+                tunedOnce.set(false)
+                return@withLock
+            }
+            Log.i(TAG, "Stopping embedded Webtor-Core JNI engine cleanly (eco/idle sleep)")
+            stop()
         }
     }
 

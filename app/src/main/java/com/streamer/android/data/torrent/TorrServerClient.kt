@@ -16,12 +16,19 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+data class TorrServerAddResult(
+    val info: TorrServerTorrentInfo,
+    val usedTorrentUpload: Boolean
+)
 
 /**
  * Lightweight, targetSdk-36-safe HTTP client for TorrServer MatriX (e.g. TorrServe on 127.0.0.1:8090
@@ -58,6 +65,21 @@ class TorrServerClient(
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val uploadUnsupportedBases = ConcurrentHashMap.newKeySet<String>()
+
+    fun isUploadKnownUnsupported(rawBaseUrl: String, serverVersion: String? = null): Boolean {
+        val base = normalizeBaseUrl(rawBaseUrl)
+        if (uploadUnsupportedBases.contains(base)) return true
+        val ver = serverVersion?.trim().orEmpty()
+        // Precompiled bundled WebtorCore-anacrolix v1.0 binary does not expose /torrent/upload
+        if (ver.startsWith("WebtorCore-anacrolix/1.0", ignoreCase = true) ||
+            ver.equals("WebtorCore-anacrolix", ignoreCase = true)
+        ) {
+            uploadUnsupportedBases.add(base)
+            return true
+        }
+        return false
+    }
 
     fun normalizeBaseUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim().ifBlank { DEFAULT_TORRSERVE_URL }
@@ -85,10 +107,12 @@ class TorrServerClient(
                 val elapsedMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                 val bodyText = resp.body?.string()?.trim().orEmpty()
                 if (resp.isSuccessful && bodyText.isNotBlank()) {
+                    val ver = bodyText.take(64)
+                    isUploadKnownUnsupported(base, ver)
                     TorrServerStatus(
                         isAvailable = true,
                         baseUrl = base,
-                        version = bodyText.take(64),
+                        version = ver,
                         latencyMs = elapsedMs
                     )
                 } else {
@@ -112,10 +136,15 @@ class TorrServerClient(
     }
 
     /**
-     * Applies benchmark-proven instant-start TorrServer settings (`ResponsiveMode=true`,
-     * `PreloadCache=5`, `PreloadBuffer=false`, `UseDisk=false`) while preserving all other user settings.
+     * Applies benchmark-proven instant-start TorrServer / Webtor-Core v3.0 settings
+     * (`ResponsiveMode=true`, `PreloadCache=2`, `PreloadBuffer=false`, `UseDisk=false`)
+     * with adaptive RAM cache and connection limits tailored to the device.
      */
-    suspend fun applyFastStreamSettings(rawBaseUrl: String): Result<Boolean> = withContext(Dispatchers.IO) {
+    suspend fun applyFastStreamSettings(
+        rawBaseUrl: String,
+        targetCacheBytes: Long = 167_772_160L, // 160 MB default
+        connectionsLimit: Int = 200
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
             val base = normalizeBaseUrl(rawBaseUrl)
             val getPayload = buildJsonObject { put("action", "get") }.toString()
@@ -130,29 +159,29 @@ class TorrServerClient(
                 if (raw.isBlank()) JsonObject(emptyMap()) else json.parseToJsonElement(raw).jsonObject
             }
 
-            val existingCache = currentObj["CacheSize"]?.jsonPrimitive?.longOrNull ?: 0L
-            val targetCacheSize = maxOf(existingCache, 67_108_864L) // At least 64 MB RAM ring cache
+            val safeCacheSize = targetCacheBytes.coerceIn(67_108_864L, 268_435_456L) // 64..256 MB
+            val safeConnections = connectionsLimit.coerceIn(80, 300)
 
             val updatedSets = buildJsonObject {
                 currentObj.forEach { (k, v) -> put(k, v) }
-                put("CacheSize", JsonPrimitive(targetCacheSize))
+                put("CacheSize", JsonPrimitive(safeCacheSize))
                 put("ReaderReadAHead", JsonPrimitive(95))
                 put("PreloadCache", JsonPrimitive(2))
                 put("PreloadBuffer", JsonPrimitive(false))
                 put("ResponsiveMode", JsonPrimitive(true))
                 put("UseDisk", JsonPrimitive(false))
-                put("ConnectionsLimit", JsonPrimitive(100))
+                put("ConnectionsLimit", JsonPrimitive(safeConnections))
                 put("RetrackersMode", JsonPrimitive(1))
                 put("DownloadRateLimit", JsonPrimitive(0))
-                put("UploadRateLimit", JsonPrimitive(0))
+                put("UploadRateLimit", JsonPrimitive(512)) // KB/s cap prevents Wi-Fi upload bufferbloat
                 put("DisableTCP", JsonPrimitive(false))
                 put("DisableUTP", JsonPrimitive(false))
                 put("DisableDHT", JsonPrimitive(false))
                 put("DisablePEX", JsonPrimitive(false))
-                put("DisableUPNP", JsonPrimitive(false))
+                put("DisableUPNP", JsonPrimitive(true))
                 put("ForceEncrypt", JsonPrimitive(false))
                 put("EnableIPv6", JsonPrimitive(false))
-                put("TorrentDisconnectTimeout", JsonPrimitive(30))
+                put("TorrentDisconnectTimeout", JsonPrimitive(45))
             }
 
             val setPayload = buildJsonObject {
@@ -206,6 +235,107 @@ class TorrServerClient(
     }
 
     /**
+     * Uploads a verified `.torrent` file directly to TorrServer MatriX / Webtor-Core (`POST /torrent/upload`)
+     * so metadata (`file_stats`, piece hashes, trackers) is immediately available with 0ms DHT/ut_metadata wait!
+     */
+    suspend fun uploadTorrentFile(
+        rawBaseUrl: String,
+        torrentBytes: ByteArray,
+        title: String = "",
+        poster: String = ""
+    ): Result<TorrServerTorrentInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizeBaseUrl(rawBaseUrl)
+            if (uploadUnsupportedBases.contains(base)) {
+                error("TorrServer upload unsupported on $base (cached 404)")
+            }
+            val safeName = sanitizeFileSegment(title.ifBlank { "torrent" }.removeSuffix(".torrent") + ".torrent")
+            val bodyBuilder = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("save", "false")
+                .addFormDataPart(
+                    "file",
+                    safeName,
+                    torrentBytes.toRequestBody("application/x-bittorrent".toMediaType())
+                )
+            if (title.isNotBlank()) {
+                bodyBuilder.addFormDataPart("title", title.take(120))
+            }
+            if (poster.isNotBlank()) {
+                bodyBuilder.addFormDataPart("poster", poster)
+            }
+            apiClient.newCall(
+                Request.Builder()
+                    .url("$base/torrent/upload")
+                    .post(bodyBuilder.build())
+                    .build()
+            ).execute().use { resp ->
+                if (resp.code == 404 || resp.code == 405) {
+                    uploadUnsupportedBases.add(base)
+                }
+                if (!resp.isSuccessful) error("TorrServer upload failed: HTTP ${resp.code}")
+                val body = resp.body?.string().orEmpty()
+                parseTorrentInfo(body)
+            }
+        }
+    }
+
+    /**
+     * Tries uploading verified `.torrent` bytes via `/torrent/upload` first when supported by the server,
+     * falling back cleanly with zero extra retries to `POST /torrents` (`action: "add"`) if unsupported.
+     */
+    suspend fun addTorrentPreferringFileWithMode(
+        rawBaseUrl: String,
+        magnetOrHash: String,
+        torrentBytes: ByteArray? = null,
+        title: String = "",
+        poster: String = ""
+    ): Result<TorrServerAddResult> {
+        val base = normalizeBaseUrl(rawBaseUrl)
+        if (torrentBytes != null && torrentBytes.size >= 32 && !uploadUnsupportedBases.contains(base)) {
+            val uploaded = uploadTorrentFile(
+                rawBaseUrl = base,
+                torrentBytes = torrentBytes,
+                title = title,
+                poster = poster
+            )
+            if (uploaded.isSuccess) {
+                return Result.success(
+                    TorrServerAddResult(
+                        info = uploaded.getOrThrow(),
+                        usedTorrentUpload = true
+                    )
+                )
+            }
+        }
+        return addTorrent(
+            rawBaseUrl = base,
+            magnetOrHash = magnetOrHash,
+            title = title,
+            poster = poster
+        ).map { info ->
+            TorrServerAddResult(info = info, usedTorrentUpload = false)
+        }
+    }
+
+    /**
+     * Convenience wrapper returning only [TorrServerTorrentInfo] for callers that don't inspect upload mode.
+     */
+    suspend fun addTorrentPreferringFile(
+        rawBaseUrl: String,
+        magnetOrHash: String,
+        torrentBytes: ByteArray? = null,
+        title: String = "",
+        poster: String = ""
+    ): Result<TorrServerTorrentInfo> = addTorrentPreferringFileWithMode(
+        rawBaseUrl = rawBaseUrl,
+        magnetOrHash = magnetOrHash,
+        torrentBytes = torrentBytes,
+        title = title,
+        poster = poster
+    ).map { it.info }
+
+    /**
      * Polls live torrent status (file list, download speed, active peers, seeders, preloaded bytes).
      */
     suspend fun getTorrentStats(
@@ -255,19 +385,24 @@ class TorrServerClient(
     }
 
     /**
-     * Builds the direct HTTP Range stream URL served by TorrServer MatriX for ExoPlayer & MPV.
+     * Builds the direct HTTP Range stream URL served by TorrServer MatriX / Webtor-Core v3.0.
+     * When [downloadMode] is true, appends `&download=1` so Webtor-Core v3.0 immediately enables
+     * its 24–64 MB wide sequential bulk download readahead pipeline instead of seek-throttled streaming!
      */
     fun buildStreamUrl(
         rawBaseUrl: String,
         infoHashOrMagnet: String,
         fileIndex1Based: Int,
-        fileName: String? = null
+        fileName: String? = null,
+        allowAutoZero: Boolean = false,
+        downloadMode: Boolean = false
     ): String {
         val base = normalizeBaseUrl(rawBaseUrl)
         val safeFileSegment = sanitizeFileSegment(fileName)
         val encodedLink = URLEncoder.encode(infoHashOrMagnet.trim(), "UTF-8")
-        val safeIdx = fileIndex1Based.coerceAtLeast(1)
-        return "$base/stream/$safeFileSegment?link=$encodedLink&index=$safeIdx&play"
+        val safeIdx = if (allowAutoZero && fileIndex1Based <= 0) 0 else fileIndex1Based.coerceAtLeast(1)
+        val dlSuffix = if (downloadMode) "&download=1" else ""
+        return "$base/stream/$safeFileSegment?link=$encodedLink&index=$safeIdx&play$dlSuffix"
     }
 
     /**
@@ -278,12 +413,13 @@ class TorrServerClient(
         rawBaseUrl: String,
         infoHashOrMagnet: String,
         fileIndex1Based: Int,
-        fileName: String? = null
+        fileName: String? = null,
+        allowAutoZero: Boolean = false
     ): String {
         val base = normalizeBaseUrl(rawBaseUrl)
         val safeFileSegment = sanitizeFileSegment(fileName)
         val encodedLink = URLEncoder.encode(infoHashOrMagnet.trim(), "UTF-8")
-        val safeIdx = fileIndex1Based.coerceAtLeast(1)
+        val safeIdx = if (allowAutoZero && fileIndex1Based <= 0) 0 else fileIndex1Based.coerceAtLeast(1)
         return "$base/stream/$safeFileSegment?link=$encodedLink&index=$safeIdx&preload"
     }
 
@@ -295,9 +431,10 @@ class TorrServerClient(
         rawBaseUrl: String,
         infoHashOrMagnet: String,
         fileIndex1Based: Int,
-        fileName: String? = null
+        fileName: String? = null,
+        allowAutoZero: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
-        val url = buildPreloadUrl(rawBaseUrl, infoHashOrMagnet, fileIndex1Based, fileName)
+        val url = buildPreloadUrl(rawBaseUrl, infoHashOrMagnet, fileIndex1Based, fileName, allowAutoZero)
         runCatching {
             val req = Request.Builder().url(url).get().build()
             preloadClient.newCall(req).execute().use { resp ->

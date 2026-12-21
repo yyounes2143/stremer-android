@@ -846,6 +846,7 @@ private fun QuickChapterActionButton(
  * Modern Frosted-Glass "More / Player Settings" Sheet accessed from the circular top-bar menu icon.
  * Keeps the player top bar minimal, sleek, and uncluttered while keeping every tool 1 tap away.
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun PlayerMoreSettingsSheet(
     currentEngine: String = "MPV",

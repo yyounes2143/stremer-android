@@ -5,6 +5,7 @@ import android.util.Log
 import com.streamer.android.data.model.ResolvedStream
 import com.streamer.android.data.model.StreamSpeedProbeResult
 import com.streamer.android.data.model.StreamSpeedTier
+import com.streamer.android.data.power.putBounded
 import com.streamer.android.data.torrent.VerifiedPublicTrackers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -68,6 +69,10 @@ class StreamSpeedAndTrackProber(
         return finalCdnUrlCache[originalUrl]
     }
 
+    fun clearCaches() {
+        finalCdnUrlCache.clear()
+    }
+
     /**
      * Zero-body HTTP pre-warm: resolves 302 redirects and warms DNS + TCP + TLS in OkHttp's
      * shared connection pool so ExoPlayer/MPV hit the final CDN immediately on Play tap!
@@ -96,7 +101,7 @@ class StreamSpeedAndTrackProber(
         }.getOrNull()
 
         if (!headFinal.isNullOrBlank()) {
-            finalCdnUrlCache[clean] = headFinal
+            finalCdnUrlCache.putBounded(clean, headFinal, 150)
             return@withContext headFinal
         }
 
@@ -119,7 +124,7 @@ class StreamSpeedAndTrackProber(
         }.getOrNull()
 
         if (!rangeFinal.isNullOrBlank()) {
-            finalCdnUrlCache[clean] = rangeFinal
+            finalCdnUrlCache.putBounded(clean, rangeFinal, 150)
         }
         rangeFinal
     }
@@ -294,7 +299,7 @@ class StreamSpeedAndTrackProber(
                     )
                 }
 
-                if (finalUrl != origUrl) finalCdnUrlCache[origUrl] = finalUrl
+                if (finalUrl != origUrl) finalCdnUrlCache.putBounded(origUrl, finalUrl, 150)
 
                 val totalFileSize = response.header("Content-Range")
                     ?.substringAfter('/', "")?.trim()?.toLongOrNull()

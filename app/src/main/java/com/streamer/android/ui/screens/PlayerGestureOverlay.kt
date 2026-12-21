@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FastForward
+import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
@@ -51,7 +52,190 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+/**
+ * Pure, deterministic YouTube / VLC / mpvKt-style multi-tap gesture classifier.
+ *
+ * Behavior:
+ * - Tap 1 anywhere: emits [TapGestureAction.ScheduleSingleTapToggle]
+ * - Tap 2 within [DOUBLE_TAP_WINDOW_MS] in Left (<30%) or Right (>70%): enters an active seek chain
+ *   and emits [TapGestureAction.SeekBackward10s] / [TapGestureAction.SeekForward10s].
+ * - Tap 3, 4, ..., N within [SEEK_CHAIN_WINDOW_MS] on Left or Right: IMMEDIATELY emits another ±10s
+ *   seek WITHOUT waiting for pairs and WITHOUT toggling controls!
+ * - Tap 2 in Center (30%..70%): emits [TapGestureAction.TogglePlayPauseInstant] and ends any chain.
+ */
+enum class TapGestureAction {
+    ScheduleSingleTapToggle,
+    SeekBackward10s,
+    SeekForward10s,
+    TogglePlayPauseInstant
+}
+
+class MultiTapSeekStateMachine(
+    private val doubleTapWindowMs: Long = DOUBLE_TAP_WINDOW_MS,
+    private val seekChainWindowMs: Long = SEEK_CHAIN_WINDOW_MS
+) {
+    private var lastTapUpTimeMs: Long = 0L
+    private var lastTapX: Float = 0f
+    private var lastTapY: Float = 0f
+    private var lastTapZone: Int = 0 // -1 left, 0 center, +1 right
+    private var activeSeekChainSide: Int = 0 // -1 left, 0 none, +1 right
+    private var lastSeekChainTapUpMs: Long = 0L
+
+    fun reset() {
+        lastTapUpTimeMs = 0L
+        lastTapZone = 0
+        activeSeekChainSide = 0
+        lastSeekChainTapUpMs = 0L
+    }
+
+    fun onTapUp(
+        nowMs: Long,
+        xPx: Float,
+        yPx: Float,
+        surfaceWidthPx: Float,
+        doubleTapSlopPx: Float
+    ): TapGestureAction {
+        val safeW = surfaceWidthPx.coerceAtLeast(1f)
+        val xFrac = (xPx / safeW).coerceIn(0f, 1f)
+        val zone = when {
+            xFrac < 0.30f -> -1
+            xFrac > 0.70f -> 1
+            else -> 0
+        }
+
+        // 1) Active continuous seek chain: every subsequent tap on left/right within 680ms seeks immediately!
+        if (activeSeekChainSide != 0) {
+            val chainDt = nowMs - lastSeekChainTapUpMs
+            if (zone != 0 && chainDt in 0L..seekChainWindowMs) {
+                activeSeekChainSide = zone
+                lastSeekChainTapUpMs = nowMs
+                lastTapUpTimeMs = nowMs
+                lastTapX = xPx
+                lastTapY = yPx
+                lastTapZone = zone
+                return if (zone > 0) TapGestureAction.SeekForward10s else TapGestureAction.SeekBackward10s
+            } else {
+                activeSeekChainSide = 0
+                lastSeekChainTapUpMs = 0L
+            }
+        }
+
+        // 2) Standard 2nd tap detection within double-tap window & slop
+        val dt = nowMs - lastTapUpTimeMs
+        val dist = hypot((xPx - lastTapX).toDouble(), (yPx - lastTapY).toDouble()).toFloat()
+        if (lastTapUpTimeMs > 0L && dt in 1L..doubleTapWindowMs && (dist <= doubleTapSlopPx || (zone != 0 && zone == lastTapZone))) {
+            lastTapUpTimeMs = nowMs
+            lastTapX = xPx
+            lastTapY = yPx
+            lastTapZone = zone
+            return when (zone) {
+                -1 -> {
+                    activeSeekChainSide = -1
+                    lastSeekChainTapUpMs = nowMs
+                    TapGestureAction.SeekBackward10s
+                }
+                1 -> {
+                    activeSeekChainSide = 1
+                    lastSeekChainTapUpMs = nowMs
+                    TapGestureAction.SeekForward10s
+                }
+                else -> {
+                    reset()
+                    TapGestureAction.TogglePlayPauseInstant
+                }
+            }
+        }
+
+        // 3) First tap: arm double-tap window and schedule delayed single-tap controls toggle
+        lastTapUpTimeMs = nowMs
+        lastTapX = xPx
+        lastTapY = yPx
+        lastTapZone = zone
+        return TapGestureAction.ScheduleSingleTapToggle
+    }
+
+    companion object {
+        const val DOUBLE_TAP_WINDOW_MS: Long = 300L
+        const val SEEK_CHAIN_WINDOW_MS: Long = 680L
+    }
+}
+
+/**
+ * Anchors consecutive ±10s seeks against the accumulated/locked target position instead of stale
+ * pre-seek player timestamps (critical on P2P torrent & HTTP streams where rebuffering takes >300ms!).
+ */
+class RelativeSeekAccumulator(
+    private val seekLockDurationMs: Long = 1_350L,
+    private val displayChainTimeoutMs: Long = 1_050L
+) {
+    var pendingTargetMs: Long? = null
+        private set
+    var lastCommittedTargetMs: Long? = null
+        private set
+    var seekLockUntilMs: Long = 0L
+        private set
+    var accumulatedDeltaMs: Long = 0L
+        private set
+    private var lastTapAtMs: Long = 0L
+
+    fun reset() {
+        pendingTargetMs = null
+        lastCommittedTargetMs = null
+        seekLockUntilMs = 0L
+        accumulatedDeltaMs = 0L
+        lastTapAtMs = 0L
+    }
+
+    fun isLocked(nowMs: Long): Boolean = pendingTargetMs != null || nowMs < seekLockUntilMs
+
+    /**
+     * Records a relative step (e.g. +10_000L or -10_000L) and returns Pair(newTargetMs, totalDeltaMs).
+     */
+    fun accumulateStep(
+        stepMs: Long,
+        livePositionMs: Long,
+        durationMs: Long,
+        nowMs: Long
+    ): Pair<Long, Long> {
+        val basePos = when {
+            pendingTargetMs != null -> pendingTargetMs!!
+            nowMs < seekLockUntilMs && lastCommittedTargetMs != null -> lastCommittedTargetMs!!
+            else -> livePositionMs.coerceAtLeast(0L)
+        }
+        val rawTarget = (basePos + stepMs).coerceAtLeast(0L)
+        val clampedTarget = if (durationMs > 0L) rawTarget.coerceAtMost(durationMs) else rawTarget
+
+        val continuingVisualChain = (nowMs - lastTapAtMs) <= displayChainTimeoutMs && lastTapAtMs > 0L
+        accumulatedDeltaMs = if (continuingVisualChain) accumulatedDeltaMs + stepMs else stepMs
+        lastTapAtMs = nowMs
+        pendingTargetMs = clampedTarget
+        seekLockUntilMs = nowMs + seekLockDurationMs
+        return clampedTarget to accumulatedDeltaMs
+    }
+
+    /**
+     * Marks the current [pendingTargetMs] as committed to the media engine while preserving
+     * [lastCommittedTargetMs] and [seekLockUntilMs] so subsequent taps still chain accurately!
+     */
+    fun consumeCommitTarget(nowMs: Long): Long? {
+        val target = pendingTargetMs ?: return null
+        pendingTargetMs = null
+        lastCommittedTargetMs = target
+        seekLockUntilMs = nowMs + seekLockDurationMs
+        return target
+    }
+
+    fun lockExplicitSeek(targetMs: Long, nowMs: Long) {
+        pendingTargetMs = null
+        lastCommittedTargetMs = targetMs.coerceAtLeast(0L)
+        seekLockUntilMs = nowMs + 850L
+        accumulatedDeltaMs = 0L
+        lastTapAtMs = 0L
+    }
+}
 
 /**
  * Isolated full-screen video-surface gesture layer placed BEHIND the player controls overlay.
@@ -61,9 +245,9 @@ import kotlin.math.roundToInt
  *
  * Supported gestures:
  * - Single tap: Toggle player controls visibility
- * - Double tap Left (<30%): Rewind -10s
+ * - Double tap Left (<30%) + continuous rapid taps: Rewind -10s, -20s, -30s...
  * - Double tap Center (30%..70%): Instant Play/Pause WITHOUT showing controls
- * - Double tap Right (>70%): Forward +10s
+ * - Double tap Right (>70%) + continuous rapid taps: Forward +10s, +20s, +30s...
  * - Long press hold (>=360ms): Temporary 2x speed while held; immediately restores previous speed on release
  * - Horizontal drag: Adaptive swipe-to-seek
  * - Left vertical drag: Smooth brightness adjustment
@@ -149,8 +333,7 @@ fun PlayerVideoGestureSurface(
         modifier = modifier
             .pointerInput(Unit) {
                 var pendingSingleTapJob: Job? = null
-                var lastTapUpTimeMs = 0L
-                var lastTapPosition = Offset.Zero
+                val tapStateMachine = MultiTapSeekStateMachine()
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = true)
@@ -218,6 +401,7 @@ fun PlayerVideoGestureSurface(
                         if (pointerStillDown && mode == 0 && !latestIsLocked && !latestIsScrubbing) {
                             pendingSingleTapJob?.cancel()
                             pendingSingleTapJob = null
+                            tapStateMachine.reset()
                             mode = 4
                             preHoldSpeed = latestPlaybackSpeed
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -245,29 +429,37 @@ fun PlayerVideoGestureSurface(
                                         change.consume()
                                     }
                                     0 -> {
-                                        // Pure Tap: distinguish single-tap vs 3-zone double-tap
-                                        val nowUp = change.uptimeMillis
-                                        val dt = nowUp - lastTapUpTimeMs
-                                        val dist = (change.position - lastTapPosition).getDistance()
-                                        if (dt in 1L..290L && dist <= doubleTapSlopPx) {
-                                            pendingSingleTapJob?.cancel()
-                                            pendingSingleTapJob = null
-                                            lastTapUpTimeMs = 0L
-
-                                            val widthF = size.width.toFloat().coerceAtLeast(1f)
-                                            val xFrac = change.position.x / widthF
-                                            when {
-                                                xFrac < 0.30f -> latestOnSeekRelative10s(false)
-                                                xFrac > 0.70f -> latestOnSeekRelative10s(true)
-                                                else -> latestOnTogglePlayPauseInstant()
+                                        // Pure Tap: classify via continuous multi-tap seek chain state machine
+                                        when (
+                                            tapStateMachine.onTapUp(
+                                                nowMs = change.uptimeMillis,
+                                                xPx = change.position.x,
+                                                yPx = change.position.y,
+                                                surfaceWidthPx = size.width.toFloat(),
+                                                doubleTapSlopPx = doubleTapSlopPx
+                                            )
+                                        ) {
+                                            TapGestureAction.SeekBackward10s -> {
+                                                pendingSingleTapJob?.cancel()
+                                                pendingSingleTapJob = null
+                                                latestOnSeekRelative10s(false)
                                             }
-                                        } else {
-                                            lastTapUpTimeMs = nowUp
-                                            lastTapPosition = change.position
-                                            pendingSingleTapJob?.cancel()
-                                            pendingSingleTapJob = gestureScope.launch {
-                                                delay(245L)
-                                                latestOnToggleControls()
+                                            TapGestureAction.SeekForward10s -> {
+                                                pendingSingleTapJob?.cancel()
+                                                pendingSingleTapJob = null
+                                                latestOnSeekRelative10s(true)
+                                            }
+                                            TapGestureAction.TogglePlayPauseInstant -> {
+                                                pendingSingleTapJob?.cancel()
+                                                pendingSingleTapJob = null
+                                                latestOnTogglePlayPauseInstant()
+                                            }
+                                            TapGestureAction.ScheduleSingleTapToggle -> {
+                                                pendingSingleTapJob?.cancel()
+                                                pendingSingleTapJob = gestureScope.launch {
+                                                    delay(250L)
+                                                    latestOnToggleControls()
+                                                }
                                             }
                                         }
                                     }
@@ -302,6 +494,7 @@ fun PlayerVideoGestureSurface(
                                     longPressJob.cancel()
                                     pendingSingleTapJob?.cancel()
                                     pendingSingleTapJob = null
+                                    tapStateMachine.reset()
 
                                     if (abs(totalDx) > abs(totalDy) * 1.15f) {
                                         seekDurationMs = latestGetDur()
@@ -467,3 +660,58 @@ fun InstantCenterPlayPausePulse(
         }
     }
 }
+
+/**
+ * Directional Left/Right multi-tap ±10s seek accumulation pill (+10s, +20s, ..., +100s).
+ */
+@Composable
+fun DirectionalSeekFeedbackBadge(
+    deltaSec: Long,
+    visible: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val isForward = deltaSec >= 0L
+    val absSec = abs(deltaSec)
+    AnimatedVisibility(
+        visible = visible && absSec > 0L,
+        enter = fadeIn(tween(90)) + scaleIn(initialScale = 0.88f, animationSpec = tween(110)),
+        exit = fadeOut(tween(180)) + scaleOut(targetScale = 0.94f, animationSpec = tween(180)),
+        modifier = modifier
+    ) {
+        Surface(
+            color = Color(0xD60C111E),
+            shape = RoundedCornerShape(24.dp),
+            border = BorderStroke(1.2.dp, (if (isForward) CyanAccent else GoldRating).copy(alpha = 0.72f)),
+            modifier = Modifier.testTag("player_directional_seek_badge")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (!isForward) {
+                    Icon(
+                        imageVector = Icons.Filled.FastRewind,
+                        contentDescription = null,
+                        tint = GoldRating,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                Text(
+                    text = if (isForward) "+${absSec}s" else "-${absSec}s",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                    color = Color.White
+                )
+                if (isForward) {
+                    Icon(
+                        imageVector = Icons.Filled.FastForward,
+                        contentDescription = null,
+                        tint = CyanAccent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+

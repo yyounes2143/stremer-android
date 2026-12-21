@@ -40,21 +40,52 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.streamer.android.data.torrent.TorrentBackendRouter
 import com.streamer.android.data.torrent.TorrentStreamState
 import com.streamer.android.ui.components.BadgePill
 import com.streamer.android.ui.theme.CyanAccent
 import com.streamer.android.ui.theme.EmeraldContainer
 import com.streamer.android.ui.theme.EmeraldVerified
 import com.streamer.android.ui.theme.GlassBorder
+import com.streamer.android.ui.theme.GoldRating
 import java.util.Locale
+
+/**
+ * Formats a concise active engine pill (e.g. "MPV • Webtor-Core", "Exo • libtorrent")
+ * so the user always knows which player + torrent engine is serving the stream.
+ */
+fun resolvePlayerEngineBadge(
+    playerLabel: String,
+    isLocalOffline: Boolean,
+    isRouterNasStream: Boolean,
+    isTorrentMode: Boolean,
+    activeTorrentEngineId: String,
+    torrentTelemetry: TorrentStreamState.Ready?
+): String {
+    if (isLocalOffline) return "$playerLabel • Offline"
+    if (isRouterNasStream) return "$playerLabel • LAN Direct"
+    if (isTorrentMode || torrentTelemetry != null) {
+        val fromName = torrentTelemetry?.fileName.orEmpty()
+        return when {
+            fromName.contains("Webtor-Core", ignoreCase = true) ||
+                activeTorrentEngineId == TorrentBackendRouter.BACKEND_EMBEDDED_TORRSERVE ->
+                "$playerLabel • Webtor-Core"
+            fromName.contains("TorrServe", ignoreCase = true) ||
+                activeTorrentEngineId == TorrentBackendRouter.BACKEND_TORRSERVE ->
+                "$playerLabel • TorrServe"
+            else -> "$playerLabel • libtorrent"
+        }
+    }
+    return if (playerLabel == "Exo") "$playerLabel • HTTP/2" else "$playerLabel • Direct"
+}
 
 /**
  * Transparent Live Startup Stage HUD shown while opening a stream before Frame 1 renders.
  *
  * Displays:
- * - Current stage (1/3 Connecting -> 2/3 Parsing duration & headers -> 3/3 Decoding first frame)
- * - Live elapsed seconds timer (`0.8ث` / `0.8s`) & active engine pill
- * - Live torrent speed & peers telemetry when streaming P2P
+ * - Single seamless stage progression (1/3 Connecting -> 2/3 Reading headers/Piece 0 -> 3/3 Decoding first frame)
+ * - Live elapsed seconds timer (`0.8ث` / `0.8s`) & active player + torrent engine pill
+ * - Live torrent status detail, speed & seeds/peers telemetry (plus fallback hint if applicable)
  * - After 6.0s without first frame: 1-tap Rescue Actions (Switch MPV <-> ExoPlayer or Reconnect)
  */
 @Composable
@@ -67,7 +98,9 @@ fun PlayerStartupStageHud(
     alternateEngineLabel: String,
     onSwitchEngine: () -> Unit,
     onReconnect: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    statusDetail: String? = null,
+    fallbackNotice: String? = null
 ) {
     val clampedStage = stageIndex.coerceIn(1, 3)
     val stageTitle = when (clampedStage) {
@@ -84,7 +117,7 @@ fun PlayerStartupStageHud(
         shape = RoundedCornerShape(22.dp),
         border = BorderStroke(1.dp, GlassBorder),
         modifier = modifier
-            .widthIn(min = 240.dp, max = 380.dp)
+            .widthIn(min = 240.dp, max = 390.dp)
             .padding(horizontal = 20.dp)
             .testTag("player_startup_stage_hud")
     ) {
@@ -138,6 +171,17 @@ fun PlayerStartupStageHud(
                 }
             }
 
+            if (!statusDetail.isNullOrBlank()) {
+                Text(
+                    text = statusDetail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
             // Engine & optional live P2P telemetry badges
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -179,6 +223,17 @@ fun PlayerStartupStageHud(
                         contentColor = EmeraldVerified
                     )
                 }
+            }
+
+            if (!fallbackNotice.isNullOrBlank()) {
+                Text(
+                    text = fallbackNotice,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GoldRating.copy(alpha = 0.9f),
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             // 6-second Stall Rescue Actions

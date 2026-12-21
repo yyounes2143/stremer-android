@@ -16,6 +16,9 @@ import com.streamer.android.data.torrent.TorrentMetadataFastFetcher
 import com.streamer.android.data.torrent.TorrentStreamState
 import com.streamer.android.data.torrent.TorrentStreamingEngine
 import com.streamer.android.data.torrent.VerifiedPublicTrackers
+import com.streamer.android.ui.screens.MultiTapSeekStateMachine
+import com.streamer.android.ui.screens.RelativeSeekAccumulator
+import com.streamer.android.ui.screens.TapGestureAction
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -369,69 +372,38 @@ class TorrentPlaybackAndRouterTest {
     }
 
     @Test
-    fun torrServerRouter_detectsAutoTunesEnforcesSingleEngineAndStreams() = runBlocking {
-        LocalMockTorrServer().use { mockServer ->
-            val builtin = FakeBuiltinBackend()
-            val client = TorrServerClient(OkHttpClient())
-            val router = TorrentBackendRouter(
-                builtinBackend = builtin,
-                torrServerClient = client,
-                embeddedTorrServer = null,
-                engineModeProvider = { TorrentEngineMode.EXTERNAL_TORRSERVE },
-                torrServeUrlProvider = { mockServer.baseUrl },
-                torrServeAutoTuneProvider = { true }
-            )
+    fun torrServerRouter_strictWebtorNeverFallsBackToBuiltinWhenOffline() = runBlocking {
+        val builtin = FakeBuiltinBackend()
+        val client = TorrServerClient(OkHttpClient())
+        val router = TorrentBackendRouter(
+            builtinBackend = builtin,
+            torrServerClient = client,
+            embeddedTorrServer = null,
+            engineModeProvider = { TorrentEngineMode.EMBEDDED_TORRSERVE },
+            torrServeUrlProvider = { "http://127.0.0.1:8095" },
+            torrServeAutoTuneProvider = { true }
+        )
 
-            val discoveredPacks = CopyOnWriteArrayList<TorrentPackFile>()
-            val testHash = "0123456789abcdef0123456789abcdef01234567"
-            router.startTorrentStream(
-                infoHash = testHash,
-                magnetUri = null,
-                fileIdx = 1, // 0-based -> TorrServer 1-based id = 2 (S01E02)
-                displayName = "Test Show S01E02",
-                onPackDiscovered = { _, files -> discoveredPacks.addAll(files) }
-            )
+        router.startTorrentStream(
+            infoHash = "0123456789abcdef0123456789abcdef01234567",
+            magnetUri = null,
+            fileIdx = 0,
+            displayName = "Strict Webtor Movie"
+        )
 
-            var ready: TorrentStreamState.Ready? = null
-            repeat(60) {
-                val cur = router.state.value
-                if (cur is TorrentStreamState.Ready) {
-                    ready = cur
-                    return@repeat
-                }
-                delay(50L)
+        var errState: TorrentStreamState.Error? = null
+        repeat(40) {
+            val cur = router.state.value
+            if (cur is TorrentStreamState.Error) {
+                errState = cur
+                return@repeat
             }
-
-            val r = ready ?: throw AssertionError("Expected TorrentStreamState.Ready from TorrServer, got ${router.state.value}")
-            assertEquals(TorrentBackendRouter.BACKEND_TORRSERVE, router.activeEngineId.value)
-            assertTrue("Expected /stream/ URL with index=2&play, got: ${r.localHttpUrl}", r.localHttpUrl.contains("/stream/") && r.localHttpUrl.contains("index=2&play"))
-            assertTrue("Expected TorrServe label in filename, got: ${r.fileName}", r.fileName.contains("TorrServe") && r.fileName.contains("S01E02"))
-            assertEquals("Expected 2 video pack files discovered (excluding README.txt)", 2, discoveredPacks.size)
-
-            assertTrue("Built-in engine must be explicitly stopped before TorrServe starts", builtin.stopCount.get() >= 1)
-            assertEquals("Built-in engine must NOT start when TorrServe handles the torrent", 0, builtin.startCount.get())
-
-            val savedJson = mockServer.lastSavedSettingsJson
-                ?: throw AssertionError("Expected TorrServer auto-tune POST /settings set")
-            val parsedSets = Json.parseToJsonElement(savedJson).jsonObject
-            assertEquals(true, parsedSets["ResponsiveMode"]?.jsonPrimitive?.booleanOrNull)
-            assertEquals(2, parsedSets["PreloadCache"]?.jsonPrimitive?.intOrNull)
-            assertEquals(false, parsedSets["PreloadBuffer"]?.jsonPrimitive?.booleanOrNull)
-            assertEquals(false, parsedSets["UseDisk"]?.jsonPrimitive?.booleanOrNull)
-            assertEquals(67108864, parsedSets["CacheSize"]?.jsonPrimitive?.intOrNull)
-            assertEquals(100, parsedSets["ConnectionsLimit"]?.jsonPrimitive?.intOrNull)
-            assertEquals(95, parsedSets["ReaderReadAHead"]?.jsonPrimitive?.intOrNull)
-            assertEquals(1, parsedSets["RetrackersMode"]?.jsonPrimitive?.intOrNull)
-            assertEquals(false, parsedSets["EnableIPv6"]?.jsonPrimitive?.booleanOrNull)
-            assertTrue(
-                "Expected TorrServer head+tail &preload warm-up before emitting Ready, got ${mockServer.preloadPaths}",
-                mockServer.preloadPaths.any { it.contains("index=2&preload") }
-            )
-
-            router.stopAndCleanupSync()
-            assertEquals(TorrentStreamState.Idle, router.state.value)
-            assertTrue("Expected TorrServer drop call for $testHash", mockServer.droppedHashes.contains(testHash))
+            delay(25L)
         }
+
+        assertTrue("Strict Webtor mode must emit Error instead of falling back to libtorrent", errState != null)
+        assertEquals("Built-in libtorrent must NEVER start when locked to Webtor", 0, builtin.startCount.get())
+        router.stopAndCleanupSync()
     }
 
     @Test
@@ -443,7 +415,7 @@ class TorrentPlaybackAndRouterTest {
             builtinBackend = builtin,
             torrServerClient = client,
             embeddedTorrServer = null,
-            engineModeProvider = { TorrentEngineMode.EMBEDDED_TORRSERVE },
+            engineModeProvider = { TorrentEngineMode.AUTO },
             torrServeUrlProvider = { "http://127.0.0.1:$closedPort" },
             torrServeAutoTuneProvider = { true }
         )
@@ -585,6 +557,23 @@ class TorrentPlaybackAndRouterTest {
     }
 
     @Test
+    fun dynamicTrackerParser_filtersDeadHostsAndKeepsHealthyTrackers() {
+        val raw = """
+            udp://tracker.opentrackr.org:1337/announce
+            udp://tracker.openbittorrent.com:80/announce
+            udp://tracker.publicbt.com:80/announce
+            https://tracker.bt4g.com:443/announce
+            not-a-tracker-line
+            udp://tracker.opentrackr.org:1337/announce
+        """.trimIndent()
+        val parsed = VerifiedPublicTrackers.parseAndFilterTrackerLines(raw)
+        assertEquals(2, parsed.size)
+        assertTrue(parsed.contains("udp://tracker.opentrackr.org:1337/announce"))
+        assertTrue(parsed.contains("https://tracker.bt4g.com:443/announce"))
+        assertFalse(parsed.any { it.contains("openbittorrent") || it.contains("publicbt") })
+    }
+
+    @Test
     fun torrServerRouter_cachesOfflineExternalProbeAndDeduplicatesWarmup() = runBlocking {
         val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
         val builtin = FakeBuiltinBackend()
@@ -593,7 +582,7 @@ class TorrentPlaybackAndRouterTest {
             builtinBackend = builtin,
             torrServerClient = client,
             embeddedTorrServer = null,
-            engineModeProvider = { TorrentEngineMode.EMBEDDED_TORRSERVE },
+            engineModeProvider = { TorrentEngineMode.AUTO },
             torrServeUrlProvider = { "http://127.0.0.1:$closedPort" },
             torrServeAutoTuneProvider = { true }
         )
@@ -801,5 +790,347 @@ class TorrentPlaybackAndRouterTest {
             proxy.shutdown()
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun mpvArabicEmbeddedSubtitles_configUsesBundledFontProviderAndBilingualFallback() {
+        assertEquals("none", StreamerMpvSurfaceView.SUB_FONT_PROVIDER_ANDROID)
+        assertEquals("utf8:cp1256", StreamerMpvSurfaceView.SUB_CODEPAGE_ARABIC)
+        assertEquals("Cairo", StreamerMpvSurfaceView.resolveSubFontName(0))
+        assertEquals("Tajawal", StreamerMpvSurfaceView.resolveSubFontName(1))
+        assertEquals("Almarai", StreamerMpvSurfaceView.resolveSubFontName(2))
+        assertEquals("Noto Sans Arabic", StreamerMpvSurfaceView.resolveSubFontName(3))
+        assertEquals("Amiri", StreamerMpvSurfaceView.resolveSubFontName(4))
+        assertEquals(R.font.cairo, StreamerMpvSurfaceView.resolveSubfontFallbackResId(0))
+        assertEquals(R.font.tajawal, StreamerMpvSurfaceView.resolveSubfontFallbackResId(1))
+        assertEquals(R.font.almarai, StreamerMpvSurfaceView.resolveSubfontFallbackResId(2))
+        assertEquals(R.font.noto_sans_arabic, StreamerMpvSurfaceView.resolveSubfontFallbackResId(3))
+        assertEquals(R.font.amiri, StreamerMpvSurfaceView.resolveSubfontFallbackResId(4))
+
+        // Verify ALL 5 bundled TTF files contain full Arabic + Latin + punctuation glyphs AND match resolveSubFontName!
+        val fontDir = File("src/main/res/font")
+        val arabicSample = "مرحبا بالعالم - اختبار 123."
+        val expectedFonts = listOf(
+            "cairo.ttf" to "Cairo",
+            "tajawal.ttf" to "Tajawal",
+            "almarai.ttf" to "Almarai",
+            "noto_sans_arabic.ttf" to "Noto Sans Arabic",
+            "amiri.ttf" to "Amiri"
+        )
+        expectedFonts.forEach { (fileName, expectedFamily) ->
+            val f = File(fontDir, fileName)
+            assertTrue("Missing font file ${f.absolutePath}", f.exists() && f.length() > 50_000L)
+            val awtFont = java.awt.Font.createFont(java.awt.Font.TRUETYPE_FONT, f)
+            assertEquals("TTF family mismatch for $fileName", expectedFamily, awtFont.family)
+            assertTrue("Font $fileName must display Arabic letters", awtFont.canDisplay('\u0627') && awtFont.canDisplay('\u0645') && awtFont.canDisplay('\u0631'))
+            assertTrue("Font $fileName must display Latin & punctuation", awtFont.canDisplay('A') && awtFont.canDisplay('-') && awtFont.canDisplay('.'))
+            assertEquals("Font $fileName missed a glyph in '$arabicSample'", -1, awtFont.canDisplayUpTo(arabicSample))
+        }
+    }
+
+    @Test
+    fun multiTapSeekStateMachine_chainsTenConsecutiveRightAndLeftTapsWithoutMisfire() {
+        val sm = MultiTapSeekStateMachine()
+        val width = 1000f
+        val slop = 96f
+        val rightX = 860f
+        val leftX = 140f
+        val centerX = 500f
+
+        // 10 consecutive right taps separated by 180ms -> Tap 1 arms, Taps 2..10 ALL emit SeekForward10s!
+        var t = 1_000L
+        val rightActions = mutableListOf<TapGestureAction>()
+        repeat(10) {
+            rightActions += sm.onTapUp(nowMs = t, xPx = rightX, yPx = 300f, surfaceWidthPx = width, doubleTapSlopPx = slop)
+            t += 180L
+        }
+        assertEquals(TapGestureAction.ScheduleSingleTapToggle, rightActions.first())
+        assertEquals(9, rightActions.drop(1).count { it == TapGestureAction.SeekForward10s })
+
+        // Immediate switch to Left tap within chain window (400ms) seeks backward without toggling controls
+        t += 220L
+        assertEquals(
+            TapGestureAction.SeekBackward10s,
+            sm.onTapUp(nowMs = t, xPx = leftX, yPx = 300f, surfaceWidthPx = width, doubleTapSlopPx = slop)
+        )
+
+        // Waiting beyond SEEK_CHAIN_WINDOW_MS (680ms) exits the chain cleanly
+        t += 900L
+        assertEquals(
+            TapGestureAction.ScheduleSingleTapToggle,
+            sm.onTapUp(nowMs = t, xPx = centerX, yPx = 300f, surfaceWidthPx = width, doubleTapSlopPx = slop)
+        )
+        t += 160L
+        assertEquals(
+            TapGestureAction.TogglePlayPauseInstant,
+            sm.onTapUp(nowMs = t, xPx = centerX, yPx = 300f, surfaceWidthPx = width, doubleTapSlopPx = slop)
+        )
+    }
+
+    @Test
+    fun relativeSeekAccumulator_chainsTenRapidTapsDespiteStaleLivePositionAndMidChainCommits() {
+        val acc = RelativeSeekAccumulator(seekLockDurationMs = 1_350L, displayChainTimeoutMs = 1_050L)
+        val staleLivePos = 100_000L
+        val duration = 3_600_000L
+        var now = 10_000L
+
+        var latestTarget = 0L
+        var latestDelta = 0L
+        repeat(10) { idx ->
+            val (target, delta) = acc.accumulateStep(
+                stepMs = 10_000L,
+                livePositionMs = staleLivePos, // player still reports stale pre-seek position while rebuffering!
+                durationMs = duration,
+                nowMs = now
+            )
+            latestTarget = target
+            latestDelta = delta
+            // Simulate a mid-chain commit (like local media immediate seek or debounce firing mid-burst)
+            if (idx == 3) {
+                val committed = acc.consumeCommitTarget(now + 200L)
+                assertEquals(140_000L, committed)
+            }
+            now += 350L
+        }
+
+        assertEquals(200_000L, latestTarget)
+        assertEquals(100_000L, latestDelta)
+        assertTrue(acc.isLocked(now))
+        assertEquals(200_000L, acc.consumeCommitTarget(now))
+
+        // Verify preload head-start budget stays fast (<= 350ms)
+        assertTrue(TorrentBackendRouter.PRELOAD_HEADSTART_MS in 150L..350L)
+    }
+
+    @Test
+    fun libtorrentPieceMath_multiFileOffsetAndBoundaryClampingPreventCorruptReads() {
+        val pieceLen = 4 * 1024 * 1024L // 4 MB pieces
+        // Simulate Episode 2 inside a season pack starting at an UNALIGNED offset (2.5 MB inside piece 100)
+        val fileOffsetInTorrent = 100L * pieceLen + 2_500_000L
+        val firstPiece = 100
+        val lastPiece = 400
+
+        // Byte 0 of Episode 2 lies inside piece 100, with only (4MB - 2.5MB) remaining before piece 101!
+        assertEquals(
+            100,
+            TorrentStreamingEngine.pieceIndexForFileByte(fileOffsetInTorrent, 0L, pieceLen, firstPiece, lastPiece)
+        )
+        assertEquals(
+            pieceLen - 2_500_000L,
+            TorrentStreamingEngine.bytesRemainingInPiece(fileOffsetInTorrent, 0L, pieceLen)
+        )
+
+        // Byte just before boundary stays in piece 100 with 1 byte remaining; next byte crosses cleanly to piece 101!
+        val lastByteOfPiece100 = pieceLen - 2_500_000L - 1L
+        assertEquals(
+            100,
+            TorrentStreamingEngine.pieceIndexForFileByte(fileOffsetInTorrent, lastByteOfPiece100, pieceLen, firstPiece, lastPiece)
+        )
+        assertEquals(
+            1L,
+            TorrentStreamingEngine.bytesRemainingInPiece(fileOffsetInTorrent, lastByteOfPiece100, pieceLen)
+        )
+        assertEquals(
+            101,
+            TorrentStreamingEngine.pieceIndexForFileByte(fileOffsetInTorrent, lastByteOfPiece100 + 1L, pieceLen, firstPiece, lastPiece)
+        )
+        assertEquals(
+            pieceLen,
+            TorrentStreamingEngine.bytesRemainingInPiece(fileOffsetInTorrent, lastByteOfPiece100 + 1L, pieceLen)
+        )
+    }
+
+    @Test
+    fun libtorrentStartupDeadlines_laserFocusesPiece0WithoutSpraying13Pieces() {
+        // Large 4 MB MKV pieces -> ONLY firstPiece at 0ms (never sprays 13 pieces = 52 MB!)
+        val mkvLarge = TorrentStreamingEngine.computeStartupDeadlines(
+            firstPiece = 42,
+            lastPiece = 500,
+            pieceLengthBytes = 4 * 1024 * 1024,
+            isMp4Family = false
+        )
+        assertEquals(listOf(42 to 0), mkvLarge)
+
+        // Small 512 KB MKV pieces -> firstPiece at 0ms + second piece at 250ms
+        val mkvSmall = TorrentStreamingEngine.computeStartupDeadlines(
+            firstPiece = 0,
+            lastPiece = 1000,
+            pieceLengthBytes = 512 * 1024,
+            isMp4Family = false
+        )
+        assertEquals(listOf(0 to 0, 1 to 250), mkvSmall)
+
+        // Large 4 MB MP4 pieces -> firstPiece at 0ms + tail piece at 350ms (for moov atom)
+        val mp4Large = TorrentStreamingEngine.computeStartupDeadlines(
+            firstPiece = 10,
+            lastPiece = 300,
+            pieceLengthBytes = 4 * 1024 * 1024,
+            isMp4Family = true
+        )
+        assertEquals(listOf(10 to 0, 300 to 350), mp4Large)
+    }
+
+    @Test
+    fun libtorrentMetadataProbeDetection_protectsPiece0FromEofCuesAndSmallProbes() {
+        val totalLen = 2_000_000_000L // 2 GB MKV
+
+        // Tail MKV Cues / MP4 moov read (even an open-ended Range near EOF) must NOT wipe Piece-0 deadlines!
+        assertTrue(
+            TorrentStreamingEngine.isTailOrSmallMetadataProbe(
+                startByte = totalLen - 2_000_000L,
+                contentLen = 2_000_000L,
+                totalLen = totalLen
+            )
+        )
+        // Small bounded header probe (<= 512 KB) must NOT wipe Piece-0 deadlines
+        assertTrue(
+            TorrentStreamingEngine.isTailOrSmallMetadataProbe(
+                startByte = 0L,
+                contentLen = 131_072L,
+                totalLen = totalLen
+            )
+        )
+        // Genuine user mid-file seek (open-ended read at 500 MB) MUST trigger seek reprioritization
+        assertFalse(
+            TorrentStreamingEngine.isTailOrSmallMetadataProbe(
+                startByte = 500_000_000L,
+                contentLen = totalLen - 500_000_000L,
+                totalLen = totalLen
+            )
+        )
+    }
+
+    @Test
+    fun torrServerClient_allowAutoZeroSupportsEmbeddedAutoSelectWhileKeepingDefaultSafe() {
+        val client = TorrServerClient(OkHttpClient())
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+
+        // Default (external TorrServe safety): fileIndex1Based <= 0 coerces to 1
+        val externalUrl = client.buildStreamUrl("http://127.0.0.1:8090", hash, fileIndex1Based = 0, fileName = "movie.mkv")
+        assertTrue("Default buildStreamUrl should coerce 0 to index=1, got $externalUrl", externalUrl.contains("index=1&play"))
+
+        // Embedded Webtor-Core auto-largest-video mode: allowAutoZero=true preserves index=0
+        val embeddedAutoUrl = client.buildStreamUrl(
+            "http://127.0.0.1:8095",
+            hash,
+            fileIndex1Based = 0,
+            fileName = "movie.mkv",
+            allowAutoZero = true
+        )
+        assertTrue("Embedded auto-select URL must preserve index=0&play, got $embeddedAutoUrl", embeddedAutoUrl.contains("index=0&play"))
+    }
+
+    @Test
+    fun playerEngineBadge_displaysActiveTorrentEngineClearly() {
+        assertEquals(
+            "MPV • Webtor-Core",
+            com.streamer.android.ui.screens.resolvePlayerEngineBadge(
+                playerLabel = "MPV",
+                isLocalOffline = false,
+                isRouterNasStream = false,
+                isTorrentMode = true,
+                activeTorrentEngineId = TorrentBackendRouter.BACKEND_EMBEDDED_TORRSERVE,
+                torrentTelemetry = null
+            )
+        )
+        assertEquals(
+            "Exo • libtorrent",
+            com.streamer.android.ui.screens.resolvePlayerEngineBadge(
+                playerLabel = "Exo",
+                isLocalOffline = false,
+                isRouterNasStream = false,
+                isTorrentMode = true,
+                activeTorrentEngineId = TorrentBackendRouter.BACKEND_LIBTORRENT,
+                torrentTelemetry = null
+            )
+        )
+        assertEquals(
+            "MPV • LAN Direct",
+            com.streamer.android.ui.screens.resolvePlayerEngineBadge(
+                playerLabel = "MPV",
+                isLocalOffline = false,
+                isRouterNasStream = true,
+                isTorrentMode = false,
+                activeTorrentEngineId = TorrentBackendRouter.BACKEND_EMBEDDED_TORRSERVE,
+                torrentTelemetry = null
+            )
+        )
+    }
+
+    @Test
+    fun cacheAwareAutoRouting_prefersWebtorWhenCachedAndRasterbarWhenUncached() = runBlocking {
+        assertEquals(
+            TorrentBackendRouter.BACKEND_EMBEDDED_TORRSERVE,
+            TorrentBackendRouter.resolveAutoPreferredEngine(hasCachedTorrent = true)
+        )
+        assertEquals(
+            TorrentBackendRouter.BACKEND_LIBTORRENT,
+            TorrentBackendRouter.resolveAutoPreferredEngine(hasCachedTorrent = false)
+        )
+
+        val builtin = FakeBuiltinBackend()
+        val client = TorrServerClient(OkHttpClient())
+        val router = TorrentBackendRouter(
+            builtinBackend = builtin,
+            torrServerClient = client,
+            embeddedTorrServer = null,
+            engineModeProvider = { TorrentEngineMode.AUTO },
+            torrServeUrlProvider = { "http://127.0.0.1:8095" },
+            torrServeAutoTuneProvider = { true },
+            hasCachedTorrentProvider = { false }
+        )
+
+        router.startTorrentStream(
+            infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            magnetUri = null,
+            fileIdx = 0,
+            displayName = "Cold Magnet Movie"
+        )
+        repeat(40) {
+            if (router.state.value is TorrentStreamState.Ready) return@repeat
+            delay(20L)
+        }
+        assertEquals(TorrentBackendRouter.BACKEND_LIBTORRENT, router.activeEngineId.value)
+        assertEquals(1, builtin.startCount.get())
+        router.stopAndCleanupSync()
+    }
+
+    @Test
+    fun torrServerClient_downloadModeAppendsBulkReadaheadParam() {
+        val client = TorrServerClient(OkHttpClient())
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+
+        val playUrl = client.buildStreamUrl(
+            rawBaseUrl = "http://127.0.0.1:8095",
+            infoHashOrMagnet = hash,
+            fileIndex1Based = 1,
+            fileName = "movie.mkv"
+        )
+        assertFalse("Playback URL should not include download=1", playUrl.contains("download=1"))
+
+        val dlUrl = client.buildStreamUrl(
+            rawBaseUrl = "http://127.0.0.1:8095",
+            infoHashOrMagnet = hash,
+            fileIndex1Based = 1,
+            fileName = "movie.mkv",
+            downloadMode = true
+        )
+        assertTrue("Bulk download URL must include &download=1, got $dlUrl", dlUrl.endsWith("&play&download=1"))
+    }
+
+    @Test
+    fun torrentResourceAutoTuner_scalesTiersAcrossRamAndDataSaver() {
+        val low = com.streamer.android.data.torrent.TorrentResourceAutoTuner.resolveForRamGb(4.0, isTurboActive = true)
+        val mid = com.streamer.android.data.torrent.TorrentResourceAutoTuner.resolveForRamGb(8.0, isTurboActive = true)
+        val high = com.streamer.android.data.torrent.TorrentResourceAutoTuner.resolveForRamGb(12.0, isTurboActive = true)
+        val saver = com.streamer.android.data.torrent.TorrentResourceAutoTuner.resolveForRamGb(8.0, isTurboActive = false, isMetered = true)
+
+        assertEquals(96, low.webtorCacheMb)
+        assertEquals(160, mid.webtorCacheMb)
+        assertEquals(224, high.webtorCacheMb)
+        assertTrue(low.rasterbarBulkConnections < mid.rasterbarBulkConnections)
+        assertTrue(mid.rasterbarBulkConnections < high.rasterbarBulkConnections)
+        assertTrue("Data saver should throttle connections vs turbo", saver.rasterbarStreamConnections < mid.rasterbarStreamConnections)
+        assertTrue(mid.formatSummary(isArabic = true).contains("160MB"))
     }
 }

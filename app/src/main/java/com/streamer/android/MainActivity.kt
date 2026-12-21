@@ -74,6 +74,7 @@ import com.streamer.android.data.model.MediaItem
 import com.streamer.android.ui.i18n.ArabicStrings
 import com.streamer.android.ui.i18n.EnglishStrings
 import com.streamer.android.ui.i18n.LocalAppStrings
+import com.streamer.android.ui.navigation.AnimeReleasesRoute
 import com.streamer.android.ui.navigation.DiscoverRoute
 import com.streamer.android.ui.navigation.DownloadedSeriesRoute
 import com.streamer.android.ui.navigation.DownloadsRoute
@@ -82,6 +83,7 @@ import com.streamer.android.ui.navigation.LibraryRoute
 import com.streamer.android.ui.navigation.MediaDetailRoute
 import com.streamer.android.ui.navigation.PersonDetailRoute
 import com.streamer.android.ui.navigation.PlayerRoute
+import com.streamer.android.ui.navigation.RouterStorageRoute
 import com.streamer.android.ui.navigation.SettingsRoute
 import com.streamer.android.ui.navigation.StreamsRoute
 import com.streamer.android.ui.navigation.StremioAddonsRoute
@@ -94,6 +96,8 @@ import com.streamer.android.ui.screens.LibraryScreen
 import com.streamer.android.ui.screens.MediaDetailScreen
 import com.streamer.android.ui.screens.PersonDetailScreen
 import com.streamer.android.ui.screens.PlayerScreen
+import com.streamer.android.ui.screens.RecentAnimeReleasesScreen
+import com.streamer.android.ui.screens.RouterStorageScreen
 import com.streamer.android.ui.screens.SettingsScreen
 import com.streamer.android.ui.screens.StreamsScreen
 import com.streamer.android.ui.screens.StremioAddonsScreen
@@ -101,12 +105,14 @@ import com.streamer.android.ui.screens.UniversalResolversScreen
 import com.streamer.android.ui.theme.GlassBorder
 import com.streamer.android.ui.theme.StreamerTheme
 import com.streamer.android.ui.components.StoragePermissionSetupDialog
+import com.streamer.android.ui.viewmodel.AnimeReleasesViewModel
 import com.streamer.android.ui.viewmodel.DiscoverViewModel
 import com.streamer.android.ui.viewmodel.DownloadsViewModel
 import com.streamer.android.ui.viewmodel.HomeViewModel
 import com.streamer.android.ui.viewmodel.LibraryViewModel
 import com.streamer.android.ui.viewmodel.MediaDetailViewModel
 import com.streamer.android.ui.viewmodel.PersonDetailViewModel
+import com.streamer.android.ui.viewmodel.RouterStorageViewModel
 import com.streamer.android.ui.viewmodel.SettingsViewModel
 import com.streamer.android.ui.viewmodel.StreamsViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -252,6 +258,22 @@ private fun StreamerRootApp(
     ) { /* handled gracefully whether granted or denied */ }
 
     val isOnDownloadsRoute = currentDest?.hasRoute<DownloadsRoute>() == true
+    val activePlaybackSession by repository.activePlaybackSession.collectAsStateWithLifecycle()
+    val isInOfflineDownloadsZone = androidx.compose.runtime.remember(currentDest, activePlaybackSession) {
+        val inDownloadsUi = currentDest?.hasRoute<DownloadsRoute>() == true ||
+            currentDest?.hasRoute<DownloadedSeriesRoute>() == true
+        val inOfflinePlayer = currentDest?.hasRoute<PlayerRoute>() == true &&
+            activePlaybackSession?.let { s ->
+                s.isLocalOffline ||
+                    s.streamUrl.startsWith("content://", ignoreCase = true) ||
+                    s.streamUrl.startsWith("file://", ignoreCase = true)
+            } == true
+        inDownloadsUi || inOfflinePlayer
+    }
+    LaunchedEffect(isInOfflineDownloadsZone) {
+        repository.setOfflineDownloadsZone(isInOfflineDownloadsZone)
+    }
+
     var askedNotifOnceOnDownloads by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(activeDownloadBadgeCount > 0, isOnDownloadsRoute) {
@@ -303,7 +325,8 @@ private fun StreamerRootApp(
                 type = item.type,
                 id = item.id,
                 title = item.title,
-                posterUrl = item.posterUrl.orEmpty()
+                posterUrl = item.posterUrl.orEmpty(),
+                sourceAddonUrl = item.sourceAddonUrl
             )
         )
     }
@@ -446,7 +469,17 @@ private fun StreamerRootApp(
                                 navController.navigate(PlayerRoute)
                             },
                             onOpenPlayer = { navController.navigate(PlayerRoute) },
-                            onOpenAddons = { navController.navigate(StremioAddonsRoute) }
+                            onOpenAddons = { navController.navigate(StremioAddonsRoute) },
+                            onOpenAnimeReleases = { navController.navigate(AnimeReleasesRoute) }
+                        )
+                    }
+
+                    composable<AnimeReleasesRoute> {
+                        val vm: AnimeReleasesViewModel = viewModel(factory = AnimeReleasesViewModel.Factory(repository))
+                        RecentAnimeReleasesScreen(
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() },
+                            onMediaClick = openMediaDetail
                         )
                     }
 
@@ -540,7 +573,25 @@ private fun StreamerRootApp(
                         SettingsScreen(
                             viewModel = vm,
                             onOpenStremioAddons = { navController.navigate(StremioAddonsRoute) },
-                            onOpenUniversalResolvers = { navController.navigate(UniversalResolversRoute) }
+                            onOpenUniversalResolvers = { navController.navigate(UniversalResolversRoute) },
+                            onOpenRouterStorage = { openSetup ->
+                                navController.navigate(RouterStorageRoute(openSetupDirectly = openSetup))
+                            }
+                        )
+                    }
+
+                    composable<RouterStorageRoute> { entry ->
+                        val route = entry.toRoute<RouterStorageRoute>()
+                        val vm: RouterStorageViewModel = viewModel(
+                            factory = RouterStorageViewModel.Factory(
+                                repository = repository,
+                                openSetupDirectly = route.openSetupDirectly
+                            )
+                        )
+                        RouterStorageScreen(
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() },
+                            onOpenPlayer = { navController.navigate(PlayerRoute) }
                         )
                     }
 
@@ -552,7 +603,8 @@ private fun StreamerRootApp(
                                 mediaType = route.type,
                                 mediaId = route.id,
                                 initialTitle = route.title,
-                                initialPosterUrl = route.posterUrl
+                                initialPosterUrl = route.posterUrl,
+                                preferredSourceAddonUrl = route.sourceAddonUrl
                             )
                         )
                         MediaDetailScreen(
