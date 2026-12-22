@@ -25,7 +25,10 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class RegisteredRouterStream(
@@ -41,16 +44,21 @@ data class RegisteredRouterStream(
  * and sidecar subtitle parsers with:
  * - Strict loopback-only binding (`127.0.0.1`) + 128-bit random per-session token (constant-time verified)
  * - Full HTTP `206 Partial Content` byte-range seeking + `HEAD` support
- * - 16–64 MB RAM sliding ring-buffer prefetch via [BufferedPrefetchRingReader]
+ * - 12–32 MB heap-bounded RAM sliding ring-buffer prefetch via [BufferedPrefetchRingReader]
  * - Automatic serving of sidecar `.srt` / `.ass` / `.vtt` subtitles from the same HDD folder
  */
 class RouterMediaStreamServer(
     private val storageClient: RouterStorageClient
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val workerPool = Executors.newCachedThreadPool { r ->
-        Thread(r, "NAS-HTTP-Worker").apply { isDaemon = true }
-    }
+    private val workerPool = ThreadPoolExecutor(
+        2,
+        16,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        { r -> Thread(r, "NAS-HTTP-Worker").apply { isDaemon = true } }
+    )
     private val secureRandom = SecureRandom()
 
     private val serverLock = Any()
@@ -101,11 +109,24 @@ class RouterMediaStreamServer(
         runCatching {
             val port = ensureServerStarted()
             val randomAccess = storageClient.openRandomAccessFile(config, videoItem)
-            val ringReader = BufferedPrefetchRingReader(
-                source = randomAccess,
-                bufferSizeMb = config.bufferSizeMb,
-                turboPrefetch = config.turboPrefetch
-            )
+            // Release old ring buffer BEFORE allocating the new 12-32 MB array to prevent 2x heap spikes
+            telemetryJob?.cancel()
+            telemetryJob = null
+            val previous = activeSession
+            activeSession = null
+            previous?.subtitleByteCache?.clear()
+            previous?.reader?.close()
+
+            val ringReader = try {
+                BufferedPrefetchRingReader(
+                    source = randomAccess,
+                    bufferSizeMb = config.bufferSizeMb,
+                    turboPrefetch = config.turboPrefetch
+                )
+            } catch (t: Throwable) {
+                runCatching { randomAccess.close() }
+                throw t
+            }
 
             val tokenHex = generateRandomTokenHex()
             val newSession = ActiveMediaSession(
@@ -115,9 +136,7 @@ class RouterMediaStreamServer(
                 sidecarFiles = sidecarSubtitleItems
             )
 
-            val previous = activeSession
             activeSession = newSession
-            previous?.reader?.close()
 
             startTelemetryPolling(ringReader)
 
@@ -208,7 +227,12 @@ class RouterMediaStreamServer(
                     client.sendBufferSize = 1024 * 1024
                     client.soTimeout = 30_000
                 }
-                workerPool.execute { handleClientSocket(client) }
+                try {
+                    workerPool.execute { handleClientSocket(client) }
+                } catch (_: RejectedExecutionException) {
+                    runCatching { writeSimpleError(client.getOutputStream(), 503, "Server Busy") }
+                    runCatching { client.close() }
+                }
             } catch (e: IOException) {
                 if (running.get()) {
                     Log.w(TAG, "Accept error: ${e.message}")

@@ -150,12 +150,18 @@ class StreamerRepository(
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    init {
+        stremioClient.attachDiskCache(context.cacheDir)
+    }
+
     /**
      * Shared HTTP/2 + TLS connection-pooled OkHttpClient for ExoPlayer OkHttpDataSource.
      * Derived from `stremioClient.okHttpClient` so it reuses the exact same ConnectionPool warmed
-     * by `StreamSpeedAndTrackProber.prewarmHttpRedirect()`!
+     * by `StreamSpeedAndTrackProber.prewarmHttpRedirect()`, with `.cache(null)` so multi-GB video
+     * chunks never evict cached Stremio JSON responses from the 25 MiB API disk cache!
      */
     val streamingOkHttpClient: okhttp3.OkHttpClient = stremioClient.okHttpClient.newBuilder()
+        .cache(null)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
@@ -168,6 +174,7 @@ class StreamerRepository(
     private val episodeDetailCache = ConcurrentHashMap<String, Pair<Long, MediaDetail>>()
     private val tvMazeEpisodeCache = ConcurrentHashMap<String, Pair<Long, List<EpisodeItem>>>()
     private val streamResolveCache = ConcurrentHashMap<String, Pair<Long, List<ResolvedStream>>>()
+    private val parsedManifestCache = ConcurrentHashMap<String, StremioManifest>()
     private val addonFailureCounts = ConcurrentHashMap<String, Int>()
     private val addonCooldownUntilMs = ConcurrentHashMap<String, Long>()
     private val warmupDeferredBySessionKey = ConcurrentHashMap<String, Deferred<String?>>()
@@ -195,12 +202,24 @@ class StreamerRepository(
         episodeDetailCache.clear()
         tvMazeEpisodeCache.clear()
         streamResolveCache.clear()
+        parsedManifestCache.clear()
         addonFailureCounts.clear()
         addonCooldownUntilMs.clear()
         mediaEnrichmentClient.clearCaches()
         discoverSearchEngine.clearCaches()
         streamProber.clearCaches()
         isolatedSubtitleProber.clearCaches()
+    }
+
+    private fun getOrParseManifest(addon: InstalledAddonEntity): StremioManifest? {
+        val raw = addon.manifestJson
+        val key = "${addon.baseUrl}|${raw.length}|${raw.hashCode()}"
+        parsedManifestCache[key]?.let { return it }
+        val parsed = runCatching {
+            stremioClient.json.decodeFromString<StremioManifest>(raw)
+        }.getOrNull() ?: return null
+        parsedManifestCache.putBounded(key, parsed, maxSize = 64)
+        return parsed
     }
 
     private fun warmupSessionKey(session: PlaybackSession): String =
@@ -269,6 +288,9 @@ class StreamerRepository(
         }
         warmupDeferredBySessionKey[key] = deferred
     }
+
+    fun hasWarmupForSession(session: PlaybackSession): Boolean =
+        warmupDeferredBySessionKey.containsKey(warmupSessionKey(session))
 
     suspend fun awaitWarmupDirectUrl(session: PlaybackSession, timeoutMs: Long = 2_600L): String? {
         val key = warmupSessionKey(session)
@@ -1295,9 +1317,7 @@ class StreamerRepository(
         val activeResolver = prefs.resolverStates.firstOrNull { it.apiKey.isNotBlank() }
 
         val streamAddons = enabled.filter { addon ->
-            val manifest = runCatching {
-                stremioClient.json.decodeFromString<StremioManifest>(addon.manifestJson)
-            }.getOrNull() ?: return@filter false
+            val manifest = getOrParseManifest(addon) ?: return@filter false
             manifest.supportsResource("stream") ||
                 addon.baseUrl.contains("torrentio", ignoreCase = true) ||
                 addon.baseUrl.contains("comet", ignoreCase = true) ||
@@ -1779,9 +1799,7 @@ class StreamerRepository(
 
         val enabled = dao.getEnabledAddons()
         val subtitleAddons = enabled.filter { addon ->
-            val manifest = runCatching {
-                stremioClient.json.decodeFromString<StremioManifest>(addon.manifestJson)
-            }.getOrNull() ?: return@filter false
+            val manifest = getOrParseManifest(addon) ?: return@filter false
             manifest.supportsResource("subtitles") ||
                 addon.baseUrl.contains("opensubtitles", ignoreCase = true) ||
                 addon.baseUrl.contains("subdl", ignoreCase = true) ||
@@ -1794,21 +1812,25 @@ class StreamerRepository(
         val tracks = coroutineScope {
             val addonJobs = subtitleAddons.map { addon ->
                 async {
-                    stremioClient.fetchSubtitles(
-                        baseUrl = addon.baseUrl,
-                        providerName = addon.name,
-                        type = type,
-                        id = id
-                    ).getOrElse { emptyList() }
+                    withTimeoutOrNull(SUBTITLE_ADDON_TIMEOUT_MS) {
+                        stremioClient.fetchSubtitles(
+                            baseUrl = addon.baseUrl,
+                            providerName = addon.name,
+                            type = type,
+                            id = id
+                        ).getOrElse { emptyList() }
+                    }.orEmpty()
                 }
             }
             val subsourceJob = async {
                 if (subsourceKey.isNotBlank()) {
-                    subSourceClient.fetchSubtitles(
-                        apiKey = subsourceKey,
-                        mediaType = type,
-                        stremioId = id
-                    ).getOrElse { emptyList() }
+                    withTimeoutOrNull(SUBSOURCE_TIMEOUT_MS) {
+                        subSourceClient.fetchSubtitles(
+                            apiKey = subsourceKey,
+                            mediaType = type,
+                            stremioId = id
+                        ).getOrElse { emptyList() }
+                    }.orEmpty()
                 } else {
                     emptyList()
                 }
@@ -1872,6 +1894,8 @@ class StreamerRepository(
 
     companion object {
         private const val SUBTITLE_CACHE_TTL_MS = 10 * 60 * 1000L
+        private const val SUBTITLE_ADDON_TIMEOUT_MS = 5_000L
+        private const val SUBSOURCE_TIMEOUT_MS = 5_500L
         private const val EPISODE_DETAIL_CACHE_TTL_MS = 15 * 60 * 1000L
         private const val TVMAZE_CACHE_TTL_MS = 30 * 60 * 1000L
         private const val STREAM_RESOLVE_CACHE_TTL_MS = 3 * 60 * 1000L

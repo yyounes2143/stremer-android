@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -17,13 +16,11 @@ const maxTorrentMetaBytes = 12 * 1024 * 1024
 var metaFastHTTPClient = &http.Client{
 	Timeout: 3200 * time.Millisecond,
 	Transport: &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   2500 * time.Millisecond,
-			KeepAlive: 30 * time.Second,
-			Resolver:  androidDNSResolver,
-		}).DialContext,
+		DialContext:         androidDialContext,
+		ForceAttemptHTTP2:   true,
 		TLSHandshakeTimeout: 2500 * time.Millisecond,
 		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     30 * time.Second,
 	},
 }
@@ -31,6 +28,16 @@ var metaFastHTTPClient = &http.Client{
 type fetchedMetainfo struct {
 	mi  *metainfo.MetaInfo
 	raw []byte
+}
+
+func metadataMirrorsForHash(hexHash string) []string {
+	upper := strings.ToUpper(strings.TrimSpace(hexHash))
+	return []string{
+		"https://itorrents.org/torrent/" + upper + ".torrent",
+		"https://btcache.me/torrent/" + upper,
+		"https://torrage.info/torrent.php?h=" + upper,
+		"https://watercache.libertycorp.org/get/" + upper + "/file.torrent",
+	}
 }
 
 // fetchFastMetainfo races public HTTPS .torrent metadata caches in parallel.
@@ -41,17 +48,9 @@ func fetchFastMetainfo(parentCtx context.Context, hexHash string) *fetchedMetain
 	if len(clean) != 40 {
 		return nil
 	}
-	upper := strings.ToUpper(clean)
 	lower := strings.ToLower(clean)
 	expectedHash := metainfo.NewHashFromHex(lower)
-
-	mirrors := []string{
-		"https://itorrents.org/torrent/" + upper + ".torrent",
-		"https://btcache.me/torrent/" + upper,
-		"https://torrage.info/torrent.php?h=" + upper,
-		"https://watercache.libertycorp.org/get/" + upper + "/file.torrent",
-		"https://itorrents.org/torrent/" + lower + ".torrent",
-	}
+	mirrors := metadataMirrorsForHash(clean)
 
 	ctx, cancel := context.WithTimeout(parentCtx, 3200*time.Millisecond)
 	defer cancel()
@@ -101,19 +100,23 @@ func downloadAndVerifyMetainfo(ctx context.Context, mirrorURL string, expectedHa
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTorrentMetaBytes))
-	if err != nil || len(raw) < 32 {
+	if err != nil {
 		return nil
 	}
-	if raw[0] != 'd' || raw[len(raw)-1] != 'e' {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 32 {
+		return nil
+	}
+	if trimmed[0] != 'd' || trimmed[len(trimmed)-1] != 'e' {
 		return nil
 	}
 
-	mi, err := metainfo.Load(bytes.NewReader(raw))
+	mi, err := metainfo.Load(bytes.NewReader(trimmed))
 	if err != nil || mi == nil {
 		return nil
 	}
 	if mi.HashInfoBytes() != expectedHash {
 		return nil
 	}
-	return &fetchedMetainfo{mi: mi, raw: raw}
+	return &fetchedMetainfo{mi: mi, raw: trimmed}
 }

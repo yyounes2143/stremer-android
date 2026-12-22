@@ -385,6 +385,7 @@ class RouterDirectDownloadEngine(
 
         // Strictly bounded RAM queue: max 6 slices * 1-2 MB = 6-12 MB RAM ceiling
         val writeChannel = Channel<RamWriteSlice>(capacity = SMB_RAM_QUEUE_CAPACITY)
+        val sliceBufferPool = Channel<ByteArray>(capacity = SMB_RAM_QUEUE_CAPACITY)
 
         try {
             coroutineScope {
@@ -397,6 +398,7 @@ class RouterDirectDownloadEngine(
                         try {
                             for (slice in writeChannel) {
                                 writer.writeAt(slice.offset, slice.data, 0, slice.length)
+                                sliceBufferPool.trySend(slice.data)
                                 completedRanges.add(
                                     RemoteRangeSerializer.ByteRange(
                                         slice.offset,
@@ -407,7 +409,7 @@ class RouterDirectDownloadEngine(
                                 completedRanges.clear()
                                 completedRanges.addAll(merged)
 
-                                val totalDone = RemoteRangeSerializer.totalCoveredBytes(completedRanges)
+                                val totalDone = merged.sumOf { it.length }
                                 writtenBytes.set(totalDone)
                                 bytesSinceEmit += slice.length
 
@@ -438,7 +440,7 @@ class RouterDirectDownloadEngine(
                             writer.flush()
                         } finally {
                             withContext(NonCancellable) {
-                                val done = RemoteRangeSerializer.totalCoveredBytes(completedRanges)
+                                val done = completedRanges.sumOf { it.length }
                                 onRangesUpdated?.invoke(
                                     RemoteRangeSerializer.encode(completedRanges),
                                     done.coerceAtMost(totalBytes),
@@ -459,6 +461,7 @@ class RouterDirectDownloadEngine(
                                 isNetworkAvailable = isNetworkAvailable,
                                 refreshMutex = refreshMutex,
                                 onRefreshUrl = onRefreshUrl,
+                                bufferPool = sliceBufferPool,
                                 onWaitingNetwork = {
                                     onProgress(
                                         RouterTransferProgress(
@@ -483,9 +486,11 @@ class RouterDirectDownloadEngine(
         } catch (t: Throwable) {
             writeChannel.close(t)
             throw t
+        } finally {
+            sliceBufferPool.close()
         }
 
-        val verified = RemoteRangeSerializer.totalCoveredBytes(completedRanges)
+        val verified = completedRanges.sumOf { it.length }
         if (verified < totalBytes) {
             throw IOException("لم تكتمل جميع الأجزاء على القرص ($verified / $totalBytes بايت).")
         }
@@ -550,66 +555,73 @@ class RouterDirectDownloadEngine(
                 }
 
                 outStream.use { out ->
-                    coroutineScope {
-                        val window = ArrayDeque<Deferred<ByteArray>>(FTP_PREFETCH_WINDOW)
-                        var nextFetch = resumeOffset
-                        var lastEmitMs = System.currentTimeMillis()
-                        var bytesSinceEmit = 0L
+                    val ftpBufferPool = Channel<ByteArray>(capacity = FTP_PREFETCH_WINDOW)
+                    try {
+                        coroutineScope {
+                            val window = ArrayDeque<Deferred<ByteArray>>(FTP_PREFETCH_WINDOW)
+                            var nextFetch = resumeOffset
+                            var lastEmitMs = System.currentTimeMillis()
+                            var bytesSinceEmit = 0L
 
-                        fun scheduleNextIfAvailable() {
-                            while (window.size < FTP_PREFETCH_WINDOW && nextFetch < totalBytes) {
-                                val sliceStart = nextFetch
-                                val sliceEnd = minOf(sliceStart + FTP_PREFETCH_SLICE_BYTES, totalBytes)
-                                nextFetch = sliceEnd
-                                val job = async(Dispatchers.IO) {
-                                    fetchExactRangeWithRetry(
-                                        urlRef = activeUrl,
-                                        start = sliceStart,
-                                        endExclusive = sliceEnd,
-                                        isNetworkAvailable = isNetworkAvailable,
-                                        refreshMutex = refreshMutex,
-                                        onRefreshUrl = onRefreshUrl,
-                                        onWaitingNetwork = {
-                                            onProgress(
-                                                RouterTransferProgress(
-                                                    downloadedBytes = resumeOffset,
-                                                    totalBytes = totalBytes,
-                                                    speedBps = 0L,
-                                                    activeConnections = 0,
-                                                    isWaitingForNetwork = true
+                            fun scheduleNextIfAvailable() {
+                                while (window.size < FTP_PREFETCH_WINDOW && nextFetch < totalBytes) {
+                                    val sliceStart = nextFetch
+                                    val sliceEnd = minOf(sliceStart + FTP_PREFETCH_SLICE_BYTES, totalBytes)
+                                    nextFetch = sliceEnd
+                                    val job = async(Dispatchers.IO) {
+                                        fetchExactRangeWithRetry(
+                                            urlRef = activeUrl,
+                                            start = sliceStart,
+                                            endExclusive = sliceEnd,
+                                            isNetworkAvailable = isNetworkAvailable,
+                                            refreshMutex = refreshMutex,
+                                            onRefreshUrl = onRefreshUrl,
+                                            bufferPool = ftpBufferPool,
+                                            onWaitingNetwork = {
+                                                onProgress(
+                                                    RouterTransferProgress(
+                                                        downloadedBytes = resumeOffset,
+                                                        totalBytes = totalBytes,
+                                                        speedBps = 0L,
+                                                        activeConnections = 0,
+                                                        isWaitingForNetwork = true
+                                                    )
                                                 )
-                                            )
-                                        }
-                                    )
+                                            }
+                                        )
+                                    }
+                                    window.addLast(job)
                                 }
-                                window.addLast(job)
                             }
-                        }
 
-                        scheduleNextIfAvailable()
-                        while (window.isNotEmpty() && isActive) {
-                            val chunk = window.removeFirst().await()
                             scheduleNextIfAvailable()
-                            out.write(chunk)
-                            resumeOffset += chunk.size
-                            bytesSinceEmit += chunk.size
-                            val now = System.currentTimeMillis()
-                            val dt = now - lastEmitMs
-                            if (dt >= 450L) {
-                                val speed = (bytesSinceEmit * 1000L) / dt.coerceAtLeast(1L)
-                                onProgress(
-                                    RouterTransferProgress(
-                                        downloadedBytes = resumeOffset.coerceAtMost(totalBytes),
-                                        totalBytes = totalBytes,
-                                        speedBps = speed,
-                                        activeConnections = FTP_PREFETCH_WINDOW
+                            while (window.isNotEmpty() && isActive) {
+                                val chunk = window.removeFirst().await()
+                                scheduleNextIfAvailable()
+                                out.write(chunk)
+                                ftpBufferPool.trySend(chunk)
+                                resumeOffset += chunk.size
+                                bytesSinceEmit += chunk.size
+                                val now = System.currentTimeMillis()
+                                val dt = now - lastEmitMs
+                                if (dt >= 450L) {
+                                    val speed = (bytesSinceEmit * 1000L) / dt.coerceAtLeast(1L)
+                                    onProgress(
+                                        RouterTransferProgress(
+                                            downloadedBytes = resumeOffset.coerceAtMost(totalBytes),
+                                            totalBytes = totalBytes,
+                                            speedBps = speed,
+                                            activeConnections = FTP_PREFETCH_WINDOW
+                                        )
                                     )
-                                )
-                                lastEmitMs = now
-                                bytesSinceEmit = 0L
+                                    lastEmitMs = now
+                                    bytesSinceEmit = 0L
+                                }
                             }
+                            out.flush()
                         }
-                        out.flush()
+                    } finally {
+                        ftpBufferPool.close()
                     }
                 }
             }.exceptionOrNull()
@@ -761,62 +773,70 @@ class RouterDirectDownloadEngine(
 
                     // Bounded 8 MB RAM producer-consumer queue so network read & router write overlap
                     val pipe = Channel<RamSequentialChunk>(capacity = PIPE_CHANNEL_CAPACITY)
+                    val recyclePool = Channel<ByteArray>(capacity = PIPE_CHANNEL_CAPACITY)
                     var lastEmitMs = System.currentTimeMillis()
                     var bytesSinceEmit = 0L
 
                     writerStream.use { out ->
-                        coroutineScope {
-                            val producer = launch(Dispatchers.IO) {
-                                try {
-                                    while (isActive) {
-                                        val buf = ByteArray(PIPE_CHUNK_BYTES)
-                                        var filled = 0
-                                        while (filled < buf.size) {
-                                            val n = bodyStream.read(buf, filled, buf.size - filled)
-                                            if (n == -1) break
-                                            if (n > 0) filled += n
+                        try {
+                            coroutineScope {
+                                val producer = launch(Dispatchers.IO) {
+                                    try {
+                                        while (isActive) {
+                                            val buf = recyclePool.tryReceive().getOrNull() ?: ByteArray(PIPE_CHUNK_BYTES)
+                                            var filled = 0
+                                            while (filled < buf.size) {
+                                                val n = bodyStream.read(buf, filled, buf.size - filled)
+                                                if (n == -1) break
+                                                if (n > 0) filled += n
+                                            }
+                                            if (filled > 0) {
+                                                pipe.send(RamSequentialChunk(buf, filled))
+                                            } else {
+                                                recyclePool.trySend(buf)
+                                            }
+                                            if (filled < buf.size) break
                                         }
-                                        if (filled > 0) {
-                                            pipe.send(RamSequentialChunk(buf, filled))
-                                        }
-                                        if (filled < buf.size) break
+                                        pipe.close()
+                                    } catch (t: Throwable) {
+                                        pipe.close(t)
+                                        throw t
                                     }
-                                    pipe.close()
+                                }
+
+                                try {
+                                    for (chunk in pipe) {
+                                        out.write(chunk.data, 0, chunk.length)
+                                        recyclePool.trySend(chunk.data)
+                                        downloaded += chunk.length
+                                        bytesSinceEmit += chunk.length
+                                        val now = System.currentTimeMillis()
+                                        val dt = now - lastEmitMs
+                                        if (dt >= 450L) {
+                                            val speed = (bytesSinceEmit * 1000L) / dt.coerceAtLeast(1L)
+                                            onProgress(
+                                                RouterTransferProgress(
+                                                    downloadedBytes = downloaded,
+                                                    totalBytes = totalLength.coerceAtLeast(downloaded),
+                                                    speedBps = speed,
+                                                    seeds = seedsProvider(),
+                                                    peers = peersProvider(),
+                                                    activeConnections = 1
+                                                )
+                                            )
+                                            lastEmitMs = now
+                                            bytesSinceEmit = 0L
+                                        }
+                                    }
+                                    out.flush()
+                                    producer.join()
                                 } catch (t: Throwable) {
-                                    pipe.close(t)
+                                    producer.cancel()
                                     throw t
                                 }
                             }
-
-                            try {
-                                for (chunk in pipe) {
-                                    out.write(chunk.data, 0, chunk.length)
-                                    downloaded += chunk.length
-                                    bytesSinceEmit += chunk.length
-                                    val now = System.currentTimeMillis()
-                                    val dt = now - lastEmitMs
-                                    if (dt >= 450L) {
-                                        val speed = (bytesSinceEmit * 1000L) / dt.coerceAtLeast(1L)
-                                        onProgress(
-                                            RouterTransferProgress(
-                                                downloadedBytes = downloaded,
-                                                totalBytes = totalLength.coerceAtLeast(downloaded),
-                                                speedBps = speed,
-                                                seeds = seedsProvider(),
-                                                peers = peersProvider(),
-                                                activeConnections = 1
-                                            )
-                                        )
-                                        lastEmitMs = now
-                                        bytesSinceEmit = 0L
-                                    }
-                                }
-                                out.flush()
-                                producer.join()
-                            } catch (t: Throwable) {
-                                producer.cancel()
-                                throw t
-                            }
+                        } finally {
+                            recyclePool.close()
                         }
                     }
 
@@ -868,6 +888,7 @@ class RouterDirectDownloadEngine(
         isNetworkAvailable: () -> Boolean,
         refreshMutex: Mutex,
         onRefreshUrl: (suspend () -> String?)?,
+        bufferPool: Channel<ByteArray>? = null,
         onWaitingNetwork: suspend () -> Unit
     ): ByteArray {
         val expectedSize = (endExclusive - start).toInt()
@@ -875,57 +896,66 @@ class RouterDirectDownloadEngine(
         var attempt = 0
         val maxAttempts = 6
         var lastError: Throwable? = null
+        var reusableOut: ByteArray? = null
 
-        while (attempt < maxAttempts) {
-            attempt++
-            while (!isNetworkAvailable()) {
-                onWaitingNetwork()
-                delay(1_200L)
-            }
-            val currentUrl = urlRef.get()
-            val req = Request.Builder()
-                .url(currentUrl)
-                .header("Range", "bytes=$start-$endInclusive")
-                .get()
-                .build()
+        try {
+            while (attempt < maxAttempts) {
+                attempt++
+                while (!isNetworkAvailable()) {
+                    onWaitingNetwork()
+                    delay(1_200L)
+                }
+                val currentUrl = urlRef.get()
+                val req = Request.Builder()
+                    .url(currentUrl)
+                    .header("Range", "bytes=$start-$endInclusive")
+                    .get()
+                    .build()
 
-            try {
-                transferClient.newCall(req).execute().use { resp ->
-                    if (resp.code in listOf(401, 403, 410) && onRefreshUrl != null) {
-                        val refreshed = refreshMutex.withLock {
-                            if (urlRef.get() == currentUrl) {
-                                onRefreshUrl()?.also { if (it.isNotBlank()) urlRef.set(it) }
-                            } else {
-                                urlRef.get()
+                try {
+                    transferClient.newCall(req).execute().use { resp ->
+                        if (resp.code in listOf(401, 403, 410) && onRefreshUrl != null) {
+                            val refreshed = refreshMutex.withLock {
+                                if (urlRef.get() == currentUrl) {
+                                    onRefreshUrl()?.also { if (it.isNotBlank()) urlRef.set(it) }
+                                } else {
+                                    urlRef.get()
+                                }
+                            }
+                            if (!refreshed.isNullOrBlank()) {
+                                continue
                             }
                         }
-                        if (!refreshed.isNullOrBlank()) {
-                            continue
+                        if (resp.code != 206 && !resp.isSuccessful) {
+                            throw IOException("HTTP ${resp.code} for range $start-$endInclusive")
                         }
+                        val stream = resp.body?.byteStream() ?: throw IOException("Empty HTTP body")
+                        val out = reusableOut
+                            ?: bufferPool?.tryReceive()?.getOrNull()?.takeIf { it.size == expectedSize }
+                            ?: ByteArray(expectedSize)
+                        reusableOut = out
+                        var readTotal = 0
+                        while (readTotal < expectedSize) {
+                            val n = stream.read(out, readTotal, expectedSize - readTotal)
+                            if (n == -1) break
+                            if (n > 0) readTotal += n
+                        }
+                        if (readTotal != expectedSize) {
+                            throw IOException("Incomplete HTTP slice ($readTotal / $expectedSize bytes)")
+                        }
+                        reusableOut = null
+                        return out
                     }
-                    if (resp.code != 206 && !resp.isSuccessful) {
-                        throw IOException("HTTP ${resp.code} for range $start-$endInclusive")
-                    }
-                    val stream = resp.body?.byteStream() ?: throw IOException("Empty HTTP body")
-                    val out = ByteArray(expectedSize)
-                    var readTotal = 0
-                    while (readTotal < expectedSize) {
-                        val n = stream.read(out, readTotal, expectedSize - readTotal)
-                        if (n == -1) break
-                        if (n > 0) readTotal += n
-                    }
-                    if (readTotal != expectedSize) {
-                        throw IOException("Incomplete HTTP slice ($readTotal / $expectedSize bytes)")
-                    }
-                    return out
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    lastError = t
+                    if (attempt >= maxAttempts) break
+                    delay(800L * attempt.coerceAtMost(4))
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                lastError = t
-                if (attempt >= maxAttempts) break
-                delay(800L * attempt.coerceAtMost(4))
             }
+        } finally {
+            reusableOut?.let { buf -> bufferPool?.trySend(buf) }
         }
         throw lastError ?: IOException("تعذر تنزيل الجزء [$start..$endExclusive]")
     }

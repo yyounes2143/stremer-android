@@ -255,7 +255,12 @@ class DownloadStorageManager(
                 relativeFolder
             ).apply { mkdirs() }
             val destFile = File(destDir, fileName)
-            copyFileToFileZeroCopy(sourceFile, destFile, onProgress)
+            if (destFile.exists()) runCatching { destFile.delete() }
+            if (sourceFile.renameTo(destFile)) {
+                onProgress?.invoke(100)
+            } else {
+                copyFileToFileZeroCopy(sourceFile, destFile, onProgress)
+            }
             Uri.fromFile(destFile).toString()
         }
     }
@@ -704,7 +709,7 @@ class DownloadStorageManager(
     companion object {
         private const val TAG = "DownloadStorageManager"
         private const val ZERO_COPY_CHUNK_BYTES = 4L * 1024L * 1024L
-        private const val FALLBACK_STREAM_BUFFER_BYTES = 1024 * 1024
+        private const val FALLBACK_STREAM_BUFFER_BYTES = 2 * 1024 * 1024
         private val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "m4v", "webm", "avi", "ts", "mov", "wmv")
     }
 }

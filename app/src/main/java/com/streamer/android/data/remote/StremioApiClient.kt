@@ -24,8 +24,13 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Cache
+import okhttp3.CacheControl
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -41,31 +46,46 @@ inline fun <T> runCatchingNonCancellable(block: () -> T): Result<T> {
 }
 
 class StremioApiClient(
-    val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    okHttpClient: OkHttpClient = defaultOkHttpClient(cacheDir = null),
+    cacheDir: File? = null
 ) {
+    @Volatile
+    var okHttpClient: OkHttpClient = if (cacheDir != null && okHttpClient.cache == null) {
+        okHttpClient.newBuilder()
+            .cache(Cache(File(cacheDir, HTTP_CACHE_DIR_NAME), HTTP_DISK_CACHE_BYTES))
+            .build()
+    } else {
+        okHttpClient
+    }
+        private set
+
     /**
      * Dedicated fast-timeout client for live search & Discover catalog browsing
      * so a single sluggish Stremio addon can never stall the UI for 25 seconds.
      */
-    val fastSearchClient: OkHttpClient = okHttpClient.newBuilder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(6, TimeUnit.SECONDS)
-        .build()
+    @Volatile
+    var fastSearchClient: OkHttpClient = buildFastSearchClient(this.okHttpClient)
+        private set
 
     /**
      * Dedicated stream-addon client with tight connect/read/call caps so a single hung or
      * rate-limited Stremio addon never stalls stream resolution for 20+ seconds.
      */
-    val streamFetchClient: OkHttpClient = okHttpClient.newBuilder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(7500, TimeUnit.MILLISECONDS)
-        .callTimeout(8500, TimeUnit.MILLISECONDS)
-        .build()
+    @Volatile
+    var streamFetchClient: OkHttpClient = buildStreamFetchClient(this.okHttpClient)
+        private set
+
+    @Synchronized
+    fun attachDiskCache(cacheDir: File) {
+        if (okHttpClient.cache != null) return
+        val diskDir = File(cacheDir, HTTP_CACHE_DIR_NAME).apply { mkdirs() }
+        val updated = okHttpClient.newBuilder()
+            .cache(Cache(diskDir, HTTP_DISK_CACHE_BYTES))
+            .build()
+        okHttpClient = updated
+        fastSearchClient = buildFastSearchClient(updated)
+        streamFetchClient = buildStreamFetchClient(updated)
+    }
 
     val json = Json {
         ignoreUnknownKeys = true
@@ -312,7 +332,11 @@ class StremioApiClient(
     ): Result<List<ResolvedStream>> = withContext(Dispatchers.IO) {
         runCatchingNonCancellable {
             val url = "${baseUrl.trimEnd('/')}/stream/${encodeSegment(type)}/${encodeSegment(id)}.json"
-            val body = executeGet(url, clientOverride = streamFetchClient)
+            val body = executeGet(
+                url = url,
+                clientOverride = streamFetchClient,
+                cacheControl = CacheControl.FORCE_NETWORK
+            )
             val response = json.decodeFromString<StremioStreamsResponse>(body)
             response.streams.mapIndexedNotNull { idx, stream ->
                 val directUrl = stream.url?.takeIf { it.isNotBlank() }
@@ -443,7 +467,8 @@ class StremioApiClient(
     private fun executeGet(
         url: String,
         useFastClient: Boolean = false,
-        clientOverride: OkHttpClient? = null
+        clientOverride: OkHttpClient? = null,
+        cacheControl: CacheControl? = null
     ): String {
         val request = Request.Builder()
             .url(url)
@@ -452,6 +477,9 @@ class StremioApiClient(
                 "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
             )
             .header("Accept", "application/json, text/plain, */*")
+            .apply {
+                if (cacheControl != null) cacheControl(cacheControl)
+            }
             .get()
             .build()
         val client = clientOverride ?: if (useFastClient) fastSearchClient else okHttpClient
@@ -645,5 +673,41 @@ class StremioApiClient(
         if (hasSeasonTokenOnly) return true
 
         return false
+    }
+
+    companion object {
+        private const val HTTP_CACHE_DIR_NAME = "http_cache"
+        private const val HTTP_DISK_CACHE_BYTES = 25L * 1024L * 1024L
+
+        fun defaultOkHttpClient(cacheDir: File? = null): OkHttpClient {
+            val dispatcher = Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 16
+            }
+            return OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(24, 5, TimeUnit.MINUTES))
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .apply {
+                    if (cacheDir != null) {
+                        cache(Cache(File(cacheDir, HTTP_CACHE_DIR_NAME).apply { mkdirs() }, HTTP_DISK_CACHE_BYTES))
+                    }
+                }
+                .build()
+        }
+
+        private fun buildFastSearchClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .build()
+
+        private fun buildStreamFetchClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(7500, TimeUnit.MILLISECONDS)
+            .callTimeout(8500, TimeUnit.MILLISECONDS)
+            .build()
     }
 }

@@ -14,6 +14,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -130,14 +132,15 @@ class MediaEnrichmentClient(
                     !result.containsKey(ep.id) &&
                     !result.containsKey(key)
             }
-            .take(15)
+            .take(12)
 
         if (toTranslate.isEmpty()) return@withContext result
 
+        val sem = Semaphore(6)
         coroutineScope {
-            toTranslate.chunked(4).forEach { batch ->
-                batch.map { ep ->
-                    async {
+            toTranslate.map { ep ->
+                async {
+                    sem.withPermit {
                         val translated = translateEnToAr(ep.overview.orEmpty())
                         if (!translated.isNullOrBlank()) {
                             synchronized(result) {
@@ -146,8 +149,8 @@ class MediaEnrichmentClient(
                             }
                         }
                     }
-                }.awaitAll()
-            }
+                }
+            }.awaitAll()
         }
         result
     }
@@ -243,14 +246,17 @@ class MediaEnrichmentClient(
         }
         if (baseList.isEmpty()) return@withContext emptyList()
 
+        val sem = Semaphore(6)
         coroutineScope {
             baseList.map { person ->
                 async {
-                    val snap = fetchPersonSnapshot(person.name)
-                    person.copy(
-                        photoUrl = snap?.photoUrl,
-                        knownFor = snap?.knownFor
-                    )
+                    sem.withPermit {
+                        val snap = fetchPersonSnapshot(person.name)
+                        person.copy(
+                            photoUrl = snap?.photoUrl,
+                            knownFor = snap?.knownFor
+                        )
+                    }
                 }
             }.awaitAll()
         }

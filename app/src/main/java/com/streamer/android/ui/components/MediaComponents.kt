@@ -76,6 +76,16 @@ import com.streamer.android.ui.theme.GlassBorder
 import com.streamer.android.ui.theme.GlassOverlay
 import com.streamer.android.ui.theme.GoldRating
 
+private val PosterBottomVignetteBrush = Brush.verticalGradient(
+    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f))
+)
+private val ContinueCardVignetteBrush = Brush.verticalGradient(
+    colors = listOf(Color.Black.copy(alpha = 0.25f), Color.Black.copy(alpha = 0.55f))
+)
+private val ReleaseThumbVignetteBrush = Brush.verticalGradient(
+    colors = listOf(Color.Transparent, Color(0xCC06080F))
+)
+
 @Composable
 fun HeroBannerSection(
     featured: MediaItem?,
@@ -86,6 +96,36 @@ fun HeroBannerSection(
 ) {
     val strings = LocalAppStrings.current
     val bgColor = MaterialTheme.colorScheme.background
+    val fallbackVignetteBrush = remember(bgColor) {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.0f to bgColor.copy(alpha = 0.50f),
+                0.45f to Color.Transparent,
+                0.85f to bgColor.copy(alpha = 0.94f),
+                1.0f to bgColor
+            )
+        )
+    }
+    val heroVignetteBrush = remember(bgColor) {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.0f to bgColor.copy(alpha = 0.52f),
+                0.28f to Color.Transparent,
+                0.58f to bgColor.copy(alpha = 0.66f),
+                0.86f to bgColor.copy(alpha = 0.94f),
+                1.0f to bgColor
+            )
+        )
+    }
+    val heroBottomGlowBrush = remember(bgColor) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.Transparent,
+                CinemaIndigo.copy(alpha = 0.08f),
+                bgColor
+            )
+        )
+    }
     val items = remember(featured, featuredItems) {
         val list = featuredItems.ifEmpty { listOfNotNull(featured) }
         list.distinctBy { "${it.type}:${it.id}" }
@@ -108,16 +148,7 @@ fun HeroBannerSection(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colorStops = arrayOf(
-                                0.0f to bgColor.copy(alpha = 0.50f),
-                                0.45f to Color.Transparent,
-                                0.85f to bgColor.copy(alpha = 0.94f),
-                                1.0f to bgColor
-                            )
-                        )
-                    )
+                    .background(fallbackVignetteBrush)
             )
             Column(
                 modifier = Modifier
@@ -167,7 +198,7 @@ fun HeroBannerSection(
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
-            beyondViewportPageCount = 1
+            beyondViewportPageCount = 0
         ) { page ->
             val currentItem = items[page]
             Box(modifier = Modifier.fillMaxSize()) {
@@ -194,17 +225,7 @@ fun HeroBannerSection(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0.0f to bgColor.copy(alpha = 0.52f),
-                                    0.28f to Color.Transparent,
-                                    0.58f to bgColor.copy(alpha = 0.66f),
-                                    0.86f to bgColor.copy(alpha = 0.94f),
-                                    1.0f to bgColor
-                                )
-                            )
-                        )
+                        .background(heroVignetteBrush)
                 )
 
                 // Subtle indigo cinema bottom glow
@@ -213,15 +234,7 @@ fun HeroBannerSection(
                         .fillMaxWidth()
                         .height(140.dp)
                         .align(Alignment.BottomCenter)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    CinemaIndigo.copy(alpha = 0.08f),
-                                    bgColor
-                                )
-                            )
-                        )
+                        .background(heroBottomGlowBrush)
                 )
 
                 Column(
@@ -413,11 +426,7 @@ fun MediaPosterCard(
                     .fillMaxWidth()
                     .height(48.dp)
                     .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f))
-                        )
-                    )
+                    .background(PosterBottomVignetteBrush)
             )
 
             item.rating?.takeIf { it.isNotBlank() }?.let { rating ->
@@ -504,14 +513,7 @@ fun ContinueWatchingCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Black.copy(alpha = 0.25f),
-                                    Color.Black.copy(alpha = 0.55f)
-                                )
-                            )
-                        )
+                        .background(ContinueCardVignetteBrush)
                 )
                 Box(
                     modifier = Modifier
@@ -840,11 +842,7 @@ fun EpisodeReleaseUpdateCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, Color(0xCC06080F))
-                            )
-                        )
+                        .background(ReleaseThumbVignetteBrush)
                 )
 
                 Surface(

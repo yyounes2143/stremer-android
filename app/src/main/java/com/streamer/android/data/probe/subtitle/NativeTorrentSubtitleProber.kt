@@ -129,8 +129,10 @@ class NativeTorrentSubtitleProber(
     private val probeCacheRoot: File
         get() = File(context.cacheDir, PROBE_CACHE_DIR_NAME).apply { mkdirs() }
 
+    // Separate DHT state file so the manual subtitle prober never races/corrupts
+    // TorrentStreamingEngine's libtorrent_dht_state.bin.
     private val sharedDhtStateFile: File
-        get() = File(context.cacheDir, "libtorrent_dht_state.bin")
+        get() = File(context.cacheDir, "libtorrent_subprobe_dht.bin")
 
     fun isAvailable(): Boolean = !nativeUnavailable
 

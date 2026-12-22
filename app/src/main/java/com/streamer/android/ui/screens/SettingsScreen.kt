@@ -62,8 +62,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -493,8 +496,13 @@ fun SettingsScreen(
                         val activeEngineMode = com.streamer.android.data.torrent.TorrentEngineMode.fromKey(preferences.torrentEngineMode)
                         val isBuiltinSelected = activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.BUILTIN_ONLY
                         val isWebtorSelected = activeEngineMode == com.streamer.android.data.torrent.TorrentEngineMode.EMBEDDED_TORRSERVE
-                        val autoResourceProfile = remember(context) {
-                            com.streamer.android.data.torrent.TorrentResourceAutoTuner.resolve(context)
+                        val autoResourceProfile by produceState<com.streamer.android.data.torrent.TorrentAutoResourceProfile?>(
+                            initialValue = null,
+                            key1 = context
+                        ) {
+                            value = withContext(Dispatchers.IO) {
+                                com.streamer.android.data.torrent.TorrentResourceAutoTuner.resolve(context)
+                            }
                         }
 
                         Row(
@@ -567,7 +575,8 @@ fun SettingsScreen(
                                 .testTag("settings_auto_resource_profile_pill")
                         ) {
                             Text(
-                                text = autoResourceProfile.formatSummary(isArabic = isAr),
+                                text = autoResourceProfile?.formatSummary(isArabic = isAr)
+                                    ?: if (isAr) "جارٍ حساب ملف الموارد..." else "Resolving resource profile...",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = CyanAccent,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -1504,7 +1513,8 @@ fun SettingsScreen(
                     ) {
                         items(
                             items = com.streamer.android.ui.theme.SubtitleFontCatalog.all,
-                            key = { it.id }
+                            key = { it.id },
+                            contentType = { "font_option" }
                         ) { fontOpt ->
                             val isSelected = fontOpt.id == preferences.subtitleFontId
                             Surface(

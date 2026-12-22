@@ -2,6 +2,7 @@ package com.streamer.android.data.torrent
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -15,15 +16,20 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 data class TorrServerAddResult(
     val info: TorrServerTorrentInfo,
@@ -67,12 +73,18 @@ class TorrServerClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val uploadUnsupportedBases = ConcurrentHashMap.newKeySet<String>()
 
+    fun isEmbeddedWebtorCore(serverVersion: String?): Boolean =
+        serverVersion?.trim()?.startsWith("WebtorCore-anacrolix", ignoreCase = true) == true
+
     fun isUploadKnownUnsupported(rawBaseUrl: String, serverVersion: String? = null): Boolean {
         val base = normalizeBaseUrl(rawBaseUrl)
         if (uploadUnsupportedBases.contains(base)) return true
         val ver = serverVersion?.trim().orEmpty()
-        // Precompiled bundled WebtorCore-anacrolix v1.0 binary does not expose /torrent/upload
+        // Precompiled WebtorCore-anacrolix v1.0/v2.0 (and bare) binaries lack /torrent/upload;
+        // WebtorCore-anacrolix/3.0 implements POST /torrent/upload (go-webtor-engine/engine.go:236, 393),
+        // and any server returning 404/405 is cached automatically in uploadUnsupportedBases.
         if (ver.startsWith("WebtorCore-anacrolix/1.0", ignoreCase = true) ||
+            ver.startsWith("WebtorCore-anacrolix/2.0", ignoreCase = true) ||
             ver.equals("WebtorCore-anacrolix", ignoreCase = true)
         ) {
             uploadUnsupportedBases.add(base)
@@ -435,12 +447,21 @@ class TorrServerClient(
         allowAutoZero: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         val url = buildPreloadUrl(rawBaseUrl, infoHashOrMagnet, fileIndex1Based, fileName, allowAutoZero)
-        runCatching {
-            val req = Request.Builder().url(url).get().build()
-            preloadClient.newCall(req).execute().use { resp ->
-                resp.isSuccessful
-            }
-        }.getOrDefault(false)
+        val req = Request.Builder().url(url).get().build()
+        val call = preloadClient.newCall(req)
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resume(false)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val ok = response.use { it.isSuccessful }
+                    if (cont.isActive) cont.resume(ok)
+                }
+            })
+        }
     }
 
     private fun sanitizeFileSegment(fileName: String?): String =

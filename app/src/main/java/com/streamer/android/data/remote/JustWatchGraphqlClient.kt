@@ -66,16 +66,18 @@ class JustWatchGraphqlClient(
         )
 
         // If a narrow regional storefront returned very few items on page 1, try US global storefront
-        // with the exact same productionCountries + genre filters to pull the full worldwide catalog!
-        if (page == 1 && primary.items.size < 6 && primaryStorefront != "US") {
-            val globalFallback = executeDiscoverQuery(
-                storefrontCountry = "US",
-                filter = filter,
-                page = 1,
-                afterCursor = null,
-                pageSize = pageSize
-            )
-            if (globalFallback.items.size > primary.items.size) {
+        // with the exact same productionCountries + genre filters under a tight 3.5s cap.
+        if (page == 1 && primary.items.size < 3 && primaryStorefront != "US") {
+            val globalFallback = kotlinx.coroutines.withTimeoutOrNull(3_500L) {
+                executeDiscoverQuery(
+                    storefrontCountry = "US",
+                    filter = filter,
+                    page = 1,
+                    afterCursor = null,
+                    pageSize = pageSize
+                )
+            }
+            if (globalFallback != null && globalFallback.items.size > primary.items.size) {
                 val merged = (primary.items + globalFallback.items).distinctBy {
                     "${it.type}_${it.id.lowercase(Locale.US)}"
                 }

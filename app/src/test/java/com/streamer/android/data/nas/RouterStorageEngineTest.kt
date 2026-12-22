@@ -18,6 +18,7 @@ class RouterStorageEngineTest {
         override val protocol: RouterProtocol = RouterProtocol.SMB
     ) : RouterRandomAccessFile {
         val readCalls = AtomicInteger(0)
+        val probeCalls = AtomicInteger(0)
         override val fileSize: Long = data.size.toLong()
 
         override fun readAt(fileOffset: Long, buffer: ByteArray, offset: Int, length: Int): Int {
@@ -26,6 +27,13 @@ class RouterStorageEngineTest {
             val avail = minOf(length, data.size - fileOffset.toInt())
             System.arraycopy(data, fileOffset.toInt(), buffer, offset, avail)
             return avail
+        }
+
+        override fun readDirectProbe(fileOffset: Long, length: Int): ByteArray? {
+            if (fileOffset < 0L || fileOffset >= data.size || length <= 0) return null
+            probeCalls.incrementAndGet()
+            val avail = minOf(length, data.size - fileOffset.toInt())
+            return data.copyOfRange(fileOffset.toInt(), fileOffset.toInt() + avail)
         }
 
         override fun close() = Unit
@@ -70,7 +78,8 @@ class RouterStorageEngineTest {
 
     @Test
     fun ringBufferReader_servesSequentialRandomSeeksAndTailCacheAccurately() {
-        val totalSize = 5 * 1024 * 1024 + 137 // ~5 MB deterministic payload
+        // 14 MB > 8 MB ring buffer + 4 MB tail probe window, guaranteeing prefetch stays < tailProbeWindowStart
+        val totalSize = 14 * 1024 * 1024 + 137
         val payload = ByteArray(totalSize) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
         val source = InMemoryRouterFile(payload)
 
@@ -83,12 +92,13 @@ class RouterStorageEngineTest {
             val tailOffset = (totalSize - 64 * 1024).toLong()
             val tail1 = readExact(reader, tailOffset, 64 * 1024)
             assertArrayEquals(payload.copyOfRange(tailOffset.toInt(), totalSize), tail1)
+            val probesAfterTail1 = source.probeCalls.get()
+            assertTrue("Expected direct tail probe to fire at least once", probesAfterTail1 >= 1)
 
-            // 3) Second tail probe must hit RAM cache without extra source reads
-            val callsBefore = source.readCalls.get()
+            // 3) Second tail probe must hit RAM probeCacheBytes without extra direct probe calls
             val tail2 = readExact(reader, tailOffset + 1024, 32 * 1024)
             assertArrayEquals(payload.copyOfRange(tailOffset.toInt() + 1024, tailOffset.toInt() + 1024 + 32 * 1024), tail2)
-            assertEquals(callsBefore, source.readCalls.get())
+            assertEquals(probesAfterTail1, source.probeCalls.get())
 
             // 4) Mid-file random seek
             val midOffset = 3L * 1024L * 1024L + 777L

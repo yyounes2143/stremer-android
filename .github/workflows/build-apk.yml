@@ -39,37 +39,46 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Build Full Universal Signed APK
-        run: gradle :app:assembleDebug
+      - name: Run Unit Tests
+        run: gradle :app:testDebugUnitTest
 
-      - name: Prepare Release APK
+      - name: Build Release APKs (R8 + ABI Splits)
+        run: gradle :app:assembleRelease
+
+      - name: Prepare Release APKs
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/Streamer-v2.7.0-signed.apk
-          ls -lh dist/Streamer-v2.7.0-signed.apk
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk dist/Streamer-v5.2.0-arm64-v8a-release.apk
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist/Streamer-v5.2.0-armeabi-v7a-release.apk
+          cp app/build/outputs/apk/release/app-x86_64-release.apk dist/Streamer-v5.2.0-x86_64-release.apk
+          cp app/build/outputs/apk/release/app-universal-release.apk dist/Streamer-v5.2.0-universal-release.apk
+          ls -lh dist/
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish APKs to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Streamer Android v2.7.0 (REX MPV Engine • Full Signed APK)
+          name: Streamer Android v5.2.0 (R8 Release • ABI Splits)
           body: |
-            ## Streamer Android — Full Universal Signed APK (v2.7.0)
-            - دمج محرك **libmpv + libass** الأصلي (نفس محرك REX-Player و mpvKt) كمحرك افتراضي داخل التطبيق!
-            - عرض مثالي للترجمات المدمجة (ASS/SSA/PGS/VobSub/SRT) مع خطوط الأنمي والمؤثرات وتشكيل العربية عبر HarfBuzz + FriBidi
-            - تبديل لحظي فوري لأوضاع فك الترميز (+HW / HW / SW / AutoCopy) بدون إعادة تحميل الفيديو مع دعم 10-bit HEVC و AV1 و DTS و TrueHD
-            - تشغيل ملفات التنزيلات عبر تقنية `fdclose://` الأصلية مع الفصول (Chapters) واستوديو الترجمة والسحب الأفقي للتقديم
-            - إمكانية التبديل في أي وقت بين محرك REX MPV ومحرك ExoPlayer (المُصلَح بالكامل) من إعدادات المشغل (⋮)
+            ## Streamer Android — Release v5.2.0 (R8 + تقليص الموارد + ABI Splits)
+            - **تحسين البناء وحجم التطبيق**: تفعيل R8 وتقليص الموارد (`isShrinkResources`) وتقسيم المعالجات (`arm64-v8a` الخفيف والسريع + `universal` لجميع الأجهزة)، إضافة `androidx.profileinstaller`، وإصلاح `copySignedApkToRepo` باستخدام بث SHA-256 بدون تحميل APK كامل في الذاكرة.
+            - **إدارة الذاكرة وبدء التشغيل**: إصلاح مسح الكاش العنيف في `AppResourceGovernor` عند التبديل بين التطبيقات، إضافة مهلة انتظار قبل إيقاف المحركات الخاملة في شاشة التنزيلات، وإصلاح سباق حالة السكون.
+            - **تسريع المشغّل و libmpv**: توحيد مجلد الخطوط العربية لإزالة النسخ المزدوجة على القرص، ضبط `embeddedfonts=no` للبث الشبكي لمنع تأخير الإطار الأول، إعادة تحديثات `time-pos` إلى 1 Hz، وتسريع الانتقال الفوري لـ P2P عند غياب Debrid.
+            - **تحسين الواجهة وتحميل الصور**: إعادة استخدام `OkHttpClient` في Coil مع `RGB_565` وذاكرة 20% + كاش قرص 100 MiB، نقل فحص كاش التورنت والخطوط إلى الخلفية، إصلاح مفاتيح القوائم وإضافة `contentType`، وحذف خط `plus_jakarta_sans.ttf` غير المستخدم.
+            - **تسريع الشبكة والبحث**: كاش قرص OkHttp (25 MB) مع توسيع `Dispatcher`/`ConnectionPool`، مهل زمنية لإضافات الترجمة، كاش تحليل manifests، تسريع HTTP BEP-48، وتوازي البحث العربي.
+            - **التورنت والتنزيلات و NAS**: إصلاح توقيت `waitSpins` بالزمن الحقيقي، منع الإقلاع المزدوج في وضع `AUTO`، ضبط حدود كاش RAM، إصلاح سباق `coalesce` مع `work-stealing` وإضافة دمج الكتابة 256 KB للتنزيل الأحادي، وتقليل ذروة الذاكرة في `BufferedPrefetchRingReader`.
+            - **تحسينات مصدرية لمحرك Go Webtor-Core**: إصلاح DNS failover والكاش، حماية القطع المثبتة أثناء الإخلاء والـ linger، منع `SeekEnd` من إفساد `playheadPiece`، ومنع إعادة إحياء التورنتات الملغاة.
 
-            حمّل ملف `Streamer-v2.7.0-signed.apk` أدناه وثبّته مباشرةً على هاتفك.
+            حمّل `Streamer-v5.2.0-arm64-v8a-release.apk` لأغلب الهواتف الحديثة (أصغر حجم وأسرع تثبيت)، أو `Streamer-v5.2.0-universal-release.apk` كنسخة شاملة لجميع الأجهزة.
           draft: false
           prerelease: false
           make_latest: true
           files: |
-            dist/Streamer-v2.7.0-signed.apk
+            dist/Streamer-v5.2.0-arm64-v8a-release.apk
+            dist/Streamer-v5.2.0-universal-release.apk
 
-      - name: Upload APK Artifact (Backup)
+      - name: Upload APK Artifacts (Backup)
         uses: actions/upload-artifact@v4
         with:
-          name: Streamer-v2.7.0-signed-apk
-          path: dist/Streamer-v2.7.0-signed.apk
+          name: Streamer-v5.2.0-release-apks
+          path: dist/Streamer-v5.2.0-*.apk

@@ -403,7 +403,9 @@ class StreamSpeedAndTrackProber(
 
         val udpJobs = udpTrackers.map { trackerUrl ->
             async(Dispatchers.IO) {
-                val res = runCatching { scrapeSingleUdpTracker(trackerUrl, uniqueHashes) }.getOrNull()
+                val res = com.streamer.android.data.remote.runCatchingNonCancellable {
+                    scrapeSingleUdpTracker(trackerUrl, uniqueHashes)
+                }.getOrNull()
                 res?.forEach { (hash, stats) ->
                     merged.compute(hash) { _, existing ->
                         if (existing == null || stats.seeders > existing.seeders ||
@@ -413,14 +415,21 @@ class StreamSpeedAndTrackProber(
                 }
             }
         }
-        udpJobs.awaitAll()
 
-        // HTTP/HTTPS BEP-48 fallback for any hashes that didn't get UDP responses
+        // Wait up to 1.0s for fast UDP trackers, then overlap HTTP/HTTPS BEP-48 fallback
+        // while capping slow/dead UDP trackers at 1.8s total instead of stalling 3.2s+ sequentially.
+        val udpHeadstartDone = kotlinx.coroutines.withTimeoutOrNull(1_000L) {
+            udpJobs.awaitAll()
+            true
+        } ?: false
+
         val missingHashes = uniqueHashes.filter { !merged.containsKey(it) }
-        if (missingHashes.isNotEmpty()) {
-            val httpJobs = VerifiedPublicTrackers.LIVE_HTTP_SCRAPE_TRACKERS.map { scrapeUrl ->
+        val httpJobs = if (missingHashes.isNotEmpty()) {
+            VerifiedPublicTrackers.LIVE_HTTP_SCRAPE_TRACKERS.map { scrapeUrl ->
                 async(Dispatchers.IO) {
-                    val res = runCatching { scrapeSingleHttpTracker(scrapeUrl, missingHashes.take(40)) }.getOrNull()
+                    val res = com.streamer.android.data.remote.runCatchingNonCancellable {
+                        scrapeSingleHttpTracker(scrapeUrl, missingHashes.take(40))
+                    }.getOrNull()
                     res?.forEach { (hash, stats) ->
                         merged.compute(hash) { _, existing ->
                             if (existing == null || stats.seeders > existing.seeders) stats else existing
@@ -428,7 +437,17 @@ class StreamSpeedAndTrackProber(
                     }
                 }
             }
-            httpJobs.awaitAll()
+        } else {
+            emptyList()
+        }
+
+        if (!udpHeadstartDone) {
+            kotlinx.coroutines.withTimeoutOrNull(800L) { udpJobs.awaitAll() }
+            udpJobs.forEach { it.cancel() }
+        }
+        if (httpJobs.isNotEmpty()) {
+            kotlinx.coroutines.withTimeoutOrNull(2_500L) { httpJobs.awaitAll() }
+            httpJobs.forEach { it.cancel() }
         }
 
         merged
@@ -493,7 +512,7 @@ class StreamSpeedAndTrackProber(
         )
     }
 
-    private fun scrapeSingleUdpTracker(
+    private suspend fun scrapeSingleUdpTracker(
         trackerUrl: String,
         hashes: List<String>
     ): Map<String, TrackerScrapeStats> {
@@ -503,54 +522,62 @@ class StreamSpeedAndTrackProber(
         val addr = InetAddress.getByName(host)
         val out = HashMap<String, TrackerScrapeStats>()
 
-        DatagramSocket().use { socket ->
-            socket.soTimeout = 1_600
-            val rng = Random()
-            val txId1 = rng.nextInt()
-            val connReq = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).apply {
-                putLong(0x41727101980L)
-                putInt(0)
-                putInt(txId1)
-            }.array()
-            val t0 = System.nanoTime()
-            socket.send(DatagramPacket(connReq, connReq.size, addr, port))
-
-            val connBuf = ByteArray(64)
-            val connRespPkt = DatagramPacket(connBuf, connBuf.size)
-            socket.receive(connRespPkt)
-            val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-            if (connRespPkt.length < 16) return emptyMap()
-            val connResp = ByteBuffer.wrap(connBuf, 0, connRespPkt.length).order(ByteOrder.BIG_ENDIAN)
-            val action1 = connResp.int
-            val rxTxId1 = connResp.int
-            if (action1 != 0 || rxTxId1 != txId1) return emptyMap()
-            val connectionId = connResp.long
-
-            for (chunk in hashes.chunked(74)) {
-                val txId2 = rng.nextInt()
-                val scrapeReq = ByteBuffer.allocate(16 + chunk.size * 20).order(ByteOrder.BIG_ENDIAN).apply {
-                    putLong(connectionId)
-                    putInt(2)
-                    putInt(txId2)
-                    chunk.forEach { put(hexToBytes(it)) }
+        val socket = DatagramSocket()
+        val handle = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion {
+            runCatching { socket.close() }
+        }
+        try {
+            socket.use { s ->
+                s.soTimeout = 1_200
+                val rng = Random()
+                val txId1 = rng.nextInt()
+                val connReq = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).apply {
+                    putLong(0x41727101980L)
+                    putInt(0)
+                    putInt(txId1)
                 }.array()
-                socket.send(DatagramPacket(scrapeReq, scrapeReq.size, addr, port))
+                val t0 = System.nanoTime()
+                s.send(DatagramPacket(connReq, connReq.size, addr, port))
 
-                val respBuf = ByteArray(8 + chunk.size * 12 + 64)
-                val respPkt = DatagramPacket(respBuf, respBuf.size)
-                socket.receive(respPkt)
-                if (respPkt.length < 8 + chunk.size * 12) continue
-                val resp = ByteBuffer.wrap(respBuf, 0, respPkt.length).order(ByteOrder.BIG_ENDIAN)
-                val action2 = resp.int
-                val rxTxId2 = resp.int
-                if (action2 != 2 || rxTxId2 != txId2) continue
-                for (hash in chunk) {
-                    val seeders = resp.int.coerceAtLeast(0)
-                    val completed = resp.int.coerceAtLeast(0)
-                    val leechers = resp.int.coerceAtLeast(0)
-                    out[hash] = TrackerScrapeStats(seeders, completed, leechers, latencyMs)
+                val connBuf = ByteArray(64)
+                val connRespPkt = DatagramPacket(connBuf, connBuf.size)
+                s.receive(connRespPkt)
+                val latencyMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+                if (connRespPkt.length < 16) return emptyMap()
+                val connResp = ByteBuffer.wrap(connBuf, 0, connRespPkt.length).order(ByteOrder.BIG_ENDIAN)
+                val action1 = connResp.int
+                val rxTxId1 = connResp.int
+                if (action1 != 0 || rxTxId1 != txId1) return emptyMap()
+                val connectionId = connResp.long
+
+                for (chunk in hashes.chunked(74)) {
+                    val txId2 = rng.nextInt()
+                    val scrapeReq = ByteBuffer.allocate(16 + chunk.size * 20).order(ByteOrder.BIG_ENDIAN).apply {
+                        putLong(connectionId)
+                        putInt(2)
+                        putInt(txId2)
+                        chunk.forEach { put(hexToBytes(it)) }
+                    }.array()
+                    s.send(DatagramPacket(scrapeReq, scrapeReq.size, addr, port))
+
+                    val respBuf = ByteArray(8 + chunk.size * 12 + 64)
+                    val respPkt = DatagramPacket(respBuf, respBuf.size)
+                    s.receive(respPkt)
+                    if (respPkt.length < 8 + chunk.size * 12) continue
+                    val resp = ByteBuffer.wrap(respBuf, 0, respPkt.length).order(ByteOrder.BIG_ENDIAN)
+                    val action2 = resp.int
+                    val rxTxId2 = resp.int
+                    if (action2 != 2 || rxTxId2 != txId2) continue
+                    for (hash in chunk) {
+                        val seeders = resp.int.coerceAtLeast(0)
+                        val completed = resp.int.coerceAtLeast(0)
+                        val leechers = resp.int.coerceAtLeast(0)
+                        out[hash] = TrackerScrapeStats(seeders, completed, leechers, latencyMs)
+                    }
                 }
             }
+        } finally {
+            handle?.dispose()
         }
         return out
     }

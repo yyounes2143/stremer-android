@@ -286,7 +286,11 @@ fun RecentAnimeReleasesScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.testTag("anime_releases_filter_row")
                 ) {
-                    items(rangeOptions, key = { it.first }) { (days, label) ->
+                    items(
+                        items = rangeOptions,
+                        key = { it.first },
+                        contentType = { "range_chip" }
+                    ) { (days, label) ->
                         val selected = state.selectedDaysRange == days
                         Surface(
                             color = if (selected) animePurple.copy(alpha = 0.22f)
@@ -312,7 +316,7 @@ fun RecentAnimeReleasesScreen(
                         }
                     }
 
-                    item(key = "library_only_chip") {
+                    item(key = "library_only_chip", contentType = "library_chip") {
                         val selected = state.onlyInLibrary
                         Surface(
                             color = if (selected) EmeraldVerified.copy(alpha = 0.22f)
@@ -427,19 +431,23 @@ fun RecentAnimeReleasesScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             groupedByDate.forEach { (dateKey, dayEpisodes) ->
-                                item(key = "header_$dateKey") {
+                                val uniqueDayEpisodes = dayEpisodes.distinctBy {
+                                    "${it.sourceAddonUrl}:${it.mediaId}:${it.episode}:${it.airingAtEpochSec ?: 0L}"
+                                }
+                                item(key = "header_$dateKey", contentType = "date_header") {
                                     DateGroupHeader(
                                         dateIso = dateKey,
-                                        daysAgo = dayEpisodes.firstOrNull()?.daysSinceRelease,
-                                        count = dayEpisodes.size,
+                                        daysAgo = uniqueDayEpisodes.firstOrNull()?.daysSinceRelease,
+                                        count = uniqueDayEpisodes.size,
                                         isArabic = isAr,
                                         accentColor = animePurple
                                     )
                                 }
 
                                 items(
-                                    items = dayEpisodes,
-                                    key = { ep -> "rel_${ep.mediaId}_${ep.episode}_${ep.airingAtEpochSec ?: 0L}" }
+                                    items = uniqueDayEpisodes,
+                                    key = { ep -> "rel_${ep.sourceAddonUrl}_${ep.mediaId}_${ep.episode}_${ep.airingAtEpochSec ?: 0L}" },
+                                    contentType = { "anime_release_row" }
                                 ) { ep ->
                                     RecentAnimeReleaseRowCard(
                                         item = ep,
@@ -450,7 +458,7 @@ fun RecentAnimeReleasesScreen(
                                 }
                             }
 
-                            item(key = "pagination_footer") {
+                            item(key = "pagination_footer", contentType = "pagination_footer") {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()

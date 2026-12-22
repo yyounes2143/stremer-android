@@ -11,20 +11,21 @@ import (
 // lingerEntry mirrors webtor-io/torrent-web-seeder's linger.go grace-period mechanism:
 // When MPV or ExoPlayer closes an HTTP Range socket briefly (during reconnects or micro-probes),
 // anacrolix/torrent normally drops piece priorities to None immediately, wasting in-flight blocks.
-// lingerManager holds those pieces at PiecePriorityNormal for a short grace period (20s),
-// and cancels them immediately if a distant Seek arrives or the torrent is dropped!
+// lingerManager holds unpinned/inactive pieces at PiecePriorityNormal for a short grace period (20s),
+// and cancels them immediately if a distant Seek arrives or the torrent is dropped.
 type lingerEntry struct {
+	ih         metainfo.Hash
 	t          *torrent.Torrent
 	startPiece int
 	endPiece   int
 	timer      *time.Timer
-	cancelCh   chan struct{}
 }
 
 type lingerManager struct {
-	mu      sync.Mutex
-	entries map[metainfo.Hash]*lingerEntry
-	grace   time.Duration
+	mu       sync.Mutex
+	entries  map[metainfo.Hash]*lingerEntry
+	grace    time.Duration
+	canClear func(ih metainfo.Hash, pieceIdx int) bool
 }
 
 func newLingerManager(grace time.Duration) *lingerManager {
@@ -37,7 +38,16 @@ func newLingerManager(grace time.Duration) *lingerManager {
 	}
 }
 
-// HoldWindow keeps pieces [startPiece..endPiece] at PiecePriorityNormal for the grace period.
+// SetCanClear installs a guard predicate deciding whether a piece may be downgraded or cleared.
+// Return false for pinned metadata pieces or pieces held by an active reader.
+func (lm *lingerManager) SetCanClear(fn func(ih metainfo.Hash, pieceIdx int) bool) {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	lm.canClear = fn
+}
+
+// HoldWindow keeps eligible pieces [startPiece..endPiece] at PiecePriorityNormal for the grace period.
+// Pinned or actively-read pieces are never downgraded.
 func (lm *lingerManager) HoldWindow(t *torrent.Torrent, startPiece, endPiece int) {
 	if t == nil || t.Info() == nil {
 		return
@@ -67,18 +77,20 @@ func (lm *lingerManager) HoldWindow(t *torrent.Torrent, startPiece, endPiece int
 	}
 
 	for i := startPiece; i <= endPiece; i++ {
+		if lm.canClear != nil && !lm.canClear(ih, i) {
+			continue
+		}
 		p := t.Piece(i)
 		if !p.State().Complete {
 			p.SetPriority(torrent.PiecePriorityNormal)
 		}
 	}
 
-	cancelCh := make(chan struct{})
 	entry := &lingerEntry{
+		ih:         ih,
 		t:          t,
 		startPiece: startPiece,
 		endPiece:   endPiece,
-		cancelCh:   cancelCh,
 	}
 	entry.timer = time.AfterFunc(lm.grace, func() {
 		lm.mu.Lock()
@@ -132,6 +144,9 @@ func (lm *lingerManager) releaseEntryLocked(entry *lingerEntry) {
 		numPieces := entry.t.NumPieces()
 		for i := entry.startPiece; i <= entry.endPiece && i < numPieces; i++ {
 			if i >= 0 {
+				if lm.canClear != nil && !lm.canClear(entry.ih, i) {
+					continue
+				}
 				entry.t.Piece(i).SetPriority(torrent.PiecePriorityNone)
 			}
 		}

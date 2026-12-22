@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Pins the target file's head piece (`firstPiece`, holding MKV EBML header / MP4 ftyp+moov)
  *   and tail piece (`lastPiece`, holding MKV Cues / MP4 tail moov) so demuxer probes, track
  *   switches, and keep-alive reconnects always resolve in 0ms from RAM!
- * - Evicts oldest unpinned pieces automatically once [maxBytes] (32–48 MB) is reached so
+ * - Evicts oldest unpinned pieces automatically once [maxBytes] (4–192 MB, heap-bounded) is reached so
  *   memory footprint stays strictly bounded even across 50+ GB 4K remuxes.
  */
 class TorrentRamRingCache(
@@ -41,6 +41,8 @@ class TorrentRamRingCache(
             currentBytes = 0L
         }
     }
+
+    fun capacityBytes(): Long = synchronized(lock) { maxCapacityBytes }
 
     fun cachedBytes(): Long = synchronized(lock) { currentBytes }
 
@@ -124,11 +126,13 @@ class TorrentRamRingCache(
  */
 class SubPieceBlockTracker {
     private val blocksByPiece = ConcurrentHashMap<Int, ConcurrentHashMap<Int, Long>>()
+    private val pieceLastAccessMs = ConcurrentHashMap<Int, Long>()
     private val verifiedPieces = ConcurrentHashMap.newKeySet<Int>()
     private val trackedBlockCount = AtomicInteger(0)
 
     fun reset() {
         blocksByPiece.clear()
+        pieceLastAccessMs.clear()
         verifiedPieces.clear()
         trackedBlockCount.set(0)
     }
@@ -141,6 +145,7 @@ class SubPieceBlockTracker {
             pruneOldestPiecesExcept(pieceIdx)
         }
         val pieceMap = blocksByPiece.computeIfAbsent(pieceIdx) { ConcurrentHashMap() }
+        pieceLastAccessMs[pieceIdx] = nowMs
         if (pieceMap.putIfAbsent(blockIdx, nowMs) == null) {
             trackedBlockCount.incrementAndGet()
         }
@@ -149,6 +154,7 @@ class SubPieceBlockTracker {
     fun onPieceFinished(pieceIdx: Int) {
         if (pieceIdx < 0) return
         verifiedPieces.add(pieceIdx)
+        pieceLastAccessMs.remove(pieceIdx)
         val removed = blocksByPiece.remove(pieceIdx)
         if (removed != null) {
             trackedBlockCount.addAndGet(-removed.size)
@@ -176,6 +182,7 @@ class SubPieceBlockTracker {
         }
         val pieceMap = blocksByPiece[pieceIdx] ?: return 0L
         if (pieceMap.isEmpty()) return 0L
+        pieceLastAccessMs[pieceIdx] = nowMs
 
         val startBlock = (offsetInPiece / BLOCK_SIZE_BYTES).toInt()
         val totalBlocksInPiece = ((pieceLength + BLOCK_SIZE_BYTES - 1L) / BLOCK_SIZE_BYTES).toInt()
@@ -193,10 +200,14 @@ class SubPieceBlockTracker {
 
     private fun pruneOldestPiecesExcept(keepPiece: Int) {
         var removedCount = 0
-        val keys = blocksByPiece.keys.toList()
-        for (p in keys) {
-            if (p == keepPiece) continue
+        val oldestFirst = blocksByPiece.keys
+            .asSequence()
+            .filter { it != keepPiece && it != 0 }
+            .sortedBy { pieceLastAccessMs[it] ?: 0L }
+            .toList()
+        for (p in oldestFirst) {
             val map = blocksByPiece.remove(p)
+            pieceLastAccessMs.remove(p)
             if (map != null) {
                 removedCount += map.size
                 if (removedCount >= MAX_TRACKED_BLOCKS / 2) break

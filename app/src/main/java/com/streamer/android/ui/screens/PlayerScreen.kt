@@ -293,12 +293,13 @@ fun PlayerScreen(
             val hasDebridConfigured = prefs.resolverStates.any { it.apiKey.isNotBlank() }
             val warmedUrl = if (hasDebridConfigured) {
                 isResolvingDebrid = true
-                val resolved = repository.awaitWarmupDirectUrl(session, timeoutMs = 2_600L)
-                    ?: if (!repository.torrentRouter.isSameStreamActive(extractedHash, session.fileIdx)) {
-                        repository.resolveInfoHashToDirectHttp(extractedHash, session.fileIdx)
-                    } else {
-                        null
-                    }
+                val hadWarmup = resolutionRetryToken == 0 && repository.hasWarmupForSession(session)
+                val resolved = if (hadWarmup) {
+                    // Warmup already raced Debrid with a 2.5s budget; don't add a second serial 2.5s wait!
+                    repository.awaitWarmupDirectUrl(session, timeoutMs = 2_600L)
+                } else {
+                    repository.resolveInfoHashToDirectHttp(extractedHash, session.fileIdx)
+                }
                 isResolvingDebrid = false
                 resolved
             } else {

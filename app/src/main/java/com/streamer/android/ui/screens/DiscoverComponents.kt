@@ -116,7 +116,11 @@ internal fun DiscoverMultiRowFilterPanel(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    items(DiscoverContentType.entries, key = { "type_${it.key}" }) { type ->
+                    items(
+                        items = DiscoverContentType.entries,
+                        key = { "type_${it.key}" },
+                        contentType = { "type_pill" }
+                    ) { type ->
                         val selected = filterState.contentType == type
                         DiscoverPrimaryTypePill(
                             label = if (isAr) type.labelAr else type.labelEn,
@@ -155,7 +159,7 @@ internal fun DiscoverMultiRowFilterPanel(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    item(key = "sort_label") {
+                    item(key = "sort_label", contentType = "filter_label") {
                         Text(
                             text = if (isAr) "الترتيب" else "Sort",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -163,7 +167,11 @@ internal fun DiscoverMultiRowFilterPanel(
                             modifier = Modifier.padding(end = 4.dp)
                         )
                     }
-                    items(DiscoverSort.entries, key = { "sort_${it.key}" }) { sort ->
+                    items(
+                        items = DiscoverSort.entries,
+                        key = { "sort_${it.key}" },
+                        contentType = { "sort_pill" }
+                    ) { sort ->
                         val selected = filterState.sortBy == sort
                         DiscoverSecondaryPill(
                             label = if (isAr) sort.labelAr else sort.labelEn,
@@ -174,7 +182,7 @@ internal fun DiscoverMultiRowFilterPanel(
                         )
                     }
                     if (!filterState.isDefault) {
-                        item(key = "reset_filters_chip") {
+                        item(key = "reset_filters_chip", contentType = "reset_chip") {
                             Surface(
                                 onClick = onReset,
                                 shape = CircleShape,
@@ -258,7 +266,7 @@ private fun <T> DiscoverFilterStripRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        item(key = "${rowLabel}_header") {
+        item(key = "${rowLabel}_header", contentType = "filter_label") {
             Text(
                 text = rowLabel,
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -266,7 +274,7 @@ private fun <T> DiscoverFilterStripRow(
                 modifier = Modifier.padding(end = 4.dp)
             )
         }
-        items(items, key = keyFor) { entry ->
+        items(items, key = keyFor, contentType = { "filter_pill" }) { entry ->
             DiscoverSecondaryPill(
                 label = labelFor(entry),
                 selected = entry == selectedItem,
@@ -334,7 +342,7 @@ internal fun ActiveFilterSummaryBar(
         if (filterState.sortBy != DiscoverSort.POPULAR) {
             add(if (isAr) filterState.sortBy.labelAr else filterState.sortBy.labelEn)
         }
-    }
+    }.distinct()
     if (chips.isEmpty()) return
 
     LazyRow(
@@ -344,7 +352,11 @@ internal fun ActiveFilterSummaryBar(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        itemsIndexed(chips, key = { i, label -> "active_chip_${i}_$label" }) { _, label ->
+        items(
+            items = chips,
+            key = { label -> "active_chip_$label" },
+            contentType = { "active_chip" }
+        ) { label ->
             Surface(
                 onClick = onExpand,
                 shape = CircleShape,
@@ -359,7 +371,7 @@ internal fun ActiveFilterSummaryBar(
                 )
             }
         }
-        item(key = "collapsed_reset") {
+        item(key = "collapsed_reset", contentType = "reset_chip") {
             Surface(
                 onClick = onReset,
                 shape = CircleShape,
@@ -589,14 +601,18 @@ internal fun DiscoverSuggestionsDropdown(
 
                 HorizontalDivider(color = GlassBorder)
 
+                val uniqueSuggestions = androidx.compose.runtime.remember(suggestions) {
+                    suggestions.distinctBy { "${it.sourceAddonUrl}:${it.type}:${it.id}" }
+                }
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 240.dp)
                 ) {
                     itemsIndexed(
-                        items = suggestions,
-                        key = { idx, item -> "sugg_${idx}_${item.type}_${item.id}" }
+                        items = uniqueSuggestions,
+                        key = { _, item -> "sugg_${item.sourceAddonUrl}_${item.type}_${item.id}" },
+                        contentType = { _, _ -> "suggestion_row" }
                     ) { idx, item ->
                         DiscoverSuggestionRow(
                             item = item,
@@ -604,7 +620,7 @@ internal fun DiscoverSuggestionsDropdown(
                             onOpenItem = { onOpenItem(item) },
                             onFillQuery = { onFillQuery(item.title) }
                         )
-                        if (idx < suggestions.lastIndex) {
+                        if (idx < uniqueSuggestions.lastIndex) {
                             HorizontalDivider(
                                 color = GlassBorder.copy(alpha = 0.45f),
                                 modifier = Modifier.padding(horizontal = 12.dp)

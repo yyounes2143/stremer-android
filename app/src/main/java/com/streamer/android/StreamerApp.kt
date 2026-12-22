@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class StreamerApp : Application(), ImageLoaderFactory {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startedActivityCount = AtomicInteger(0)
+    @Volatile private var coilInitialized = false
 
     val database by lazy { StreamerDatabase.getInstance(this) }
     val preferencesManager by lazy { PreferencesManager(this) }
@@ -294,7 +295,7 @@ class StreamerApp : Application(), ImageLoaderFactory {
             trimMemoryCaches = { clearImageMemoryCache ->
                 repository.clearMemoryCaches()
                 arabicSearchResolver.clearCaches()
-                if (clearImageMemoryCache) {
+                if (clearImageMemoryCache && coilInitialized) {
                     runCatching { Coil.imageLoader(this@StreamerApp).memoryCache?.clear() }
                 }
             },
@@ -327,16 +328,20 @@ class StreamerApp : Application(), ImageLoaderFactory {
     }
 
     override fun newImageLoader(): ImageLoader {
+        coilInitialized = true
         return ImageLoader.Builder(this)
+            .okHttpClient { stremioClient.okHttpClient.newBuilder().cache(null).build() }
+            .allowRgb565(true)
+            .crossfade(false)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.18)
+                    .maxSizePercent(0.20)
                     .build()
             }
             .diskCache {
                 DiskCache.Builder()
                     .directory(File(cacheDir, "image_cache"))
-                    .maxSizeBytes(80L * 1024L * 1024L)
+                    .maxSizeBytes(100L * 1024L * 1024L)
                     .build()
             }
             .respectCacheHeaders(false)
@@ -345,12 +350,14 @@ class StreamerApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
-        com.streamer.android.data.torrent.TorrentFileCacheStore.initialize(cacheDir)
         registerAppForegroundCallbacks()
         downloadEngine.initialize()
 
-        // 1) Startup stale cache sweep (reclaims crashed streaming chunks & temp MPV subs — zero touch to user downloads!)
+        // 1) Initialize .torrent disk index & run startup stale cache sweep off the main thread
         appScope.launch {
+            runCatching {
+                com.streamer.android.data.torrent.TorrentFileCacheStore.initialize(cacheDir)
+            }
             runCatching {
                 if (torrentEngine.isIdle()) {
                     StorageCacheCleaner.sweepDirectoryContents(File(cacheDir, "torrent_fallback"))

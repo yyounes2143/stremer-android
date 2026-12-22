@@ -8,11 +8,13 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -199,7 +201,8 @@ class AppResourceGovernor(
     private val trimMemoryCaches: (clearImageMemoryCache: Boolean) -> Unit,
     private val prewarmStreamingEngine: suspend () -> Unit,
     private val backgroundSleepDelayMs: Long = DEFAULT_BACKGROUND_SLEEP_DELAY_MS,
-    dispatcher: CoroutineDispatcher = Dispatchers.IO
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val offlineZoneSleepDelayMs: Long = DEFAULT_OFFLINE_ZONE_SLEEP_DELAY_MS
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val transitionMutex = Mutex()
@@ -210,6 +213,7 @@ class AppResourceGovernor(
     private val enginesCurrentlySleeping = AtomicBoolean(false)
 
     @Volatile private var backgroundIdleJob: Job? = null
+    @Volatile private var offlineZoneSleepJob: Job? = null
     @Volatile private var transitionJob: Job? = null
 
     fun isInOfflineEcoMode(): Boolean = inOfflineDownloadsZone.get() || inOfflinePlayback.get()
@@ -225,12 +229,31 @@ class AppResourceGovernor(
         if (!changed) return
 
         if (inZone) {
-            scheduleTransition {
-                enterEcoSleepInternal(trimCaches = inOfflinePlayback.get())
+            offlineZoneSleepJob?.cancel()
+            if (inOfflinePlayback.get()) {
+                scheduleTransition {
+                    enterEcoSleepInternal(trimCaches = true)
+                }
+            } else {
+                // Debounce brief visits to the Downloads tab so torrent engines aren't thrashed
+                offlineZoneSleepJob = scope.launch {
+                    delay(offlineZoneSleepDelayMs)
+                    if (inOfflineDownloadsZone.get() && !inOfflinePlayback.get()) {
+                        transitionMutex.withLock {
+                            if (inOfflineDownloadsZone.get()) {
+                                enterEcoSleepLocked(trimCaches = inOfflinePlayback.get())
+                            }
+                        }
+                    }
+                }
             }
-        } else if (!inOfflinePlayback.get() && appInForeground.get()) {
-            scheduleTransition {
-                wakeAndPrewarmInternal()
+        } else {
+            offlineZoneSleepJob?.cancel()
+            offlineZoneSleepJob = null
+            if (!inOfflinePlayback.get() && appInForeground.get()) {
+                scheduleTransition {
+                    wakeAndPrewarmInternal()
+                }
             }
         }
     }
@@ -245,6 +268,8 @@ class AppResourceGovernor(
         if (!changed && !active) return
 
         if (active) {
+            offlineZoneSleepJob?.cancel()
+            offlineZoneSleepJob = null
             scheduleTransition {
                 enterEcoSleepInternal(trimCaches = true)
             }
@@ -301,8 +326,10 @@ class AppResourceGovernor(
 
     fun onSystemTrimMemory(level: Int) {
         @Suppress("DEPRECATION")
-        val shouldTrim = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        // Exclude TRIM_MEMORY_UI_HIDDEN (20) so quick app switches retain warm memory caches.
+        val shouldTrim = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
         if (!shouldTrim) return
 
         scope.launch {
@@ -328,39 +355,46 @@ class AppResourceGovernor(
     }
 
     private suspend fun enterEcoSleepLocked(trimCaches: Boolean) {
-        // Always cancel lingering manual subtitle probes (never affects playback or downloads)
-        runCatching { cancelSubtitleProbes() }
+        // Keep engine teardown + sleeping flag atomic so cancellation can never leave
+        // enginesCurrentlySleeping=false after stopping EmbeddedTorrServer.
+        withContext(NonCancellable) {
+            // Always cancel lingering manual subtitle probes (never affects playback or downloads)
+            runCatching { cancelSubtitleProbes() }
 
-        val activeStream = runCatching { hasActiveOnlineStream() }.getOrDefault(false)
-        val activeDownloads = runCatching { hasActiveDownloads() }.getOrDefault(false)
+            val activeStream = runCatching { hasActiveOnlineStream() }.getOrDefault(false)
+            val activeDownloads = runCatching { hasActiveDownloads() }.getOrDefault(false)
 
-        if (!activeStream) {
-            // Built-in libtorrent streaming engine is completely independent from DownloadManagerEngine!
-            runCatching { shutdownIdleBuiltinTorrent() }
-        }
+            if (!activeStream) {
+                // Built-in libtorrent streaming engine is completely independent from DownloadManagerEngine!
+                runCatching { shutdownIdleBuiltinTorrent() }
+            }
 
-        if (!activeStream && !activeDownloads) {
-            runCatching { stopEmbeddedTorrServer() }
-            runCatching { shutdownIdleDownloadBt() }
-            enginesCurrentlySleeping.set(true)
-            Log.i(TAG, "Eco sleep active: idle torrent engines stopped (0% background DHT/RAM)")
-        }
+            if (!activeStream && !activeDownloads) {
+                runCatching { stopEmbeddedTorrServer() }
+                runCatching { shutdownIdleDownloadBt() }
+                enginesCurrentlySleeping.set(true)
+                Log.i(TAG, "Eco sleep active: idle torrent engines stopped (0% background DHT/RAM)")
+            }
 
-        runCatching { evictIdleHttpConnections(!activeDownloads) }
-        if (trimCaches) {
-            runCatching { trimMemoryCaches(true) }
+            runCatching { evictIdleHttpConnections(!activeDownloads) }
+            if (trimCaches) {
+                runCatching { trimMemoryCaches(true) }
+            }
         }
     }
 
     private suspend fun wakeAndPrewarmInternal() {
-        val wasSleeping = enginesCurrentlySleeping.getAndSet(false)
-        if (!wasSleeping) return
-        Log.i(TAG, "Exiting Eco sleep: pre-warming preferred streaming engine for instant playback")
-        runCatching { prewarmStreamingEngine() }
+        withContext(NonCancellable) {
+            val wasSleeping = enginesCurrentlySleeping.getAndSet(false)
+            if (!wasSleeping) return@withContext
+            Log.i(TAG, "Exiting Eco sleep: pre-warming preferred streaming engine for instant playback")
+            runCatching { prewarmStreamingEngine() }
+        }
     }
 
     companion object {
         private const val TAG = "AppResourceGovernor"
         const val DEFAULT_BACKGROUND_SLEEP_DELAY_MS: Long = 60_000L
+        const val DEFAULT_OFFLINE_ZONE_SLEEP_DELAY_MS: Long = 5_000L
     }
 }

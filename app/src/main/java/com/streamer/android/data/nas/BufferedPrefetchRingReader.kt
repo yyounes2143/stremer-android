@@ -33,7 +33,7 @@ class BufferedPrefetchRingReader(
     val fileName: String = source.fileName
     val protocol: RouterProtocol = source.protocol
 
-    val capacityBytes: Int = (bufferSizeMb.coerceIn(8, 64) * 1024 * 1024)
+    val capacityBytes: Int = (minOf(bufferSizeMb.coerceIn(8, 64), maxSafeBufferMb()) * 1024 * 1024)
         .let { cap -> if (fileSize in 1L until cap.toLong()) fileSize.toInt().coerceAtLeast(MIN_BUFFER_BYTES) else cap }
 
     private val backBufferBytes: Int = minOf(4 * 1024 * 1024, capacityBytes / 4)
@@ -59,6 +59,7 @@ class BufferedPrefetchRingReader(
 
     // Consumer priority counter: >0 pauses background bulk prefetch so urgent probes never starve
     private val urgentConsumerReads = AtomicInteger(0)
+    private val probeWaitLock = Object()
 
     private val lock = ReentrantLock()
     private val dataAvailable = lock.newCondition()
@@ -204,7 +205,9 @@ class BufferedPrefetchRingReader(
             val fetched = try {
                 source.readDirectProbe(position, fetchLen)
             } finally {
-                urgentConsumerReads.decrementAndGet()
+                if (urgentConsumerReads.decrementAndGet() == 0) {
+                    synchronized(probeWaitLock) { probeWaitLock.notifyAll() }
+                }
             } ?: return -1
 
             probeCacheStart = position
@@ -224,7 +227,11 @@ class BufferedPrefetchRingReader(
         while (!closed.get()) {
             // Yield immediately if the player is executing an urgent direct probe read
             if (urgentConsumerReads.get() > 0) {
-                runCatching { Thread.sleep(2) }
+                synchronized(probeWaitLock) {
+                    if (urgentConsumerReads.get() > 0 && !closed.get()) {
+                        runCatching { probeWaitLock.wait(5L) }
+                    }
+                }
                 continue
             }
 
@@ -391,6 +398,9 @@ class BufferedPrefetchRingReader(
             dataAvailable.signalAll()
             spaceAvailable.signalAll()
         }
+        synchronized(probeWaitLock) {
+            probeWaitLock.notifyAll()
+        }
         runCatching { source.close() }
         runCatching { prefetchThread.interrupt() }
     }
@@ -408,5 +418,15 @@ class BufferedPrefetchRingReader(
         private const val TAIL_PROBE_WINDOW_BYTES = 4L * 1024L * 1024L // Last 4 MB eligible for non-destructive MKV Cues / MP4 moov probes
         private const val TAIL_PROBE_SLICE_BYTES = 256 * 1024       // 256 KB mini-cache per tail probe hit
         private const val FORWARD_WAIT_THRESHOLD_BYTES = 1024L * 1024L
+
+        private fun maxSafeBufferMb(): Int {
+            val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+            return when {
+                maxHeapMb <= 192L -> 12
+                maxHeapMb <= 256L -> 16
+                maxHeapMb <= 384L -> 24
+                else -> 32
+            }
+        }
     }
 }

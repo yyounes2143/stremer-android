@@ -46,7 +46,12 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -100,7 +105,18 @@ class TorrentStreamingEngine(
     override val id: String = TorrentBackendRouter.BACKEND_LIBTORRENT
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val httpExecutor = Executors.newCachedThreadPool()
+    private val httpThreadSeq = AtomicInteger(0)
+    private val httpExecutor = ThreadPoolExecutor(
+        2,
+        16,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(32),
+        ThreadFactory { r ->
+            Thread(r, "TorrentHttp-${httpThreadSeq.incrementAndGet()}").apply { isDaemon = true }
+        },
+        ThreadPoolExecutor.AbortPolicy()
+    ).apply { allowCoreThreadTimeOut(true) }
     private val sessionLock = Any()
 
     private val _state = MutableStateFlow<TorrentStreamState>(TorrentStreamState.Idle)
@@ -118,6 +134,7 @@ class TorrentStreamingEngine(
     @Volatile private var activeFirstPiece: Int = 0
     @Volatile private var activeLastPiece: Int = 0
     @Volatile private var activePieceLength: Long = 1L
+    @Volatile private var activeRingCapacityBytes: Long = TorrentRamRingCache.DEFAULT_MAX_BYTES
 
     private var serverSocket: ServerSocket? = null
     private var serverPort: Int = 0
@@ -130,6 +147,8 @@ class TorrentStreamingEngine(
     private val lastFocusedPiece = AtomicInteger(-1)
     private val lastFocusTimestampMs = AtomicLong(0L)
     private val lastStallReannounceMs = AtomicLong(0L)
+    private val dhtSaveInFlight = AtomicBoolean(false)
+    private val inFlightCacheLoads = ConcurrentHashMap.newKeySet<Int>()
     private val pieceWaitLock = Object()
     private val ramRingCache = TorrentRamRingCache()
     private val subPieceTracker = SubPieceBlockTracker()
@@ -161,7 +180,7 @@ class TorrentStreamingEngine(
                 ensureSessionStarted()
                 // Persist warmed DHT table after initial bootstrap so next cold start is instant
                 delay(12_000L)
-                saveDhtSessionState()
+                saveDhtSessionStateAsync()
             }.onFailure { Log.w(TAG, "Background DHT prewarm failed: ${it.message}") }
         }
     }
@@ -250,6 +269,7 @@ class TorrentStreamingEngine(
             activeTorrentHash = cleanHash
             subPieceTracker.reset()
             ramRingCache.clear()
+            inFlightCacheLoads.clear()
 
             val cachedTorrentBytes = TorrentFileCacheStore.getCachedBytes(cleanHash)
             val preloadedTi = cachedTorrentBytes?.let { bytes ->
@@ -265,20 +285,35 @@ class TorrentStreamingEngine(
             )
             val sm = ensureSessionStarted()
             val workDir = File(cacheRoot, "stream_${cleanHash.take(12)}")
-            // Always start from a clean workDir so libtorrent NEVER stalls in CHECKING_FILES
-            // hashing incomplete sparse files left over from an earlier interrupted stream!
-            runCatching {
-                cacheRoot.listFiles()?.forEach { child ->
-                    if (child.isDirectory && child.name.startsWith("stream_")) {
-                        child.deleteRecursively()
-                    }
+            // Rename existing workDir in <1ms so libtorrent starts cleanly without CHECKING_FILES,
+            // and delete stale/previous stream directories asynchronously off the startup path!
+            if (workDir.exists()) {
+                val staleDir = File(cacheRoot, "stale_${cleanHash.take(8)}_${System.nanoTime()}")
+                if (!workDir.renameTo(staleDir)) {
+                    runCatching { workDir.deleteRecursively() }
                 }
             }
             workDir.mkdirs()
             activeWorkDir = workDir
             lastActiveHash = cleanHash
+            scope.launch {
+                runCatching {
+                    cacheRoot.listFiles()?.forEach { child ->
+                        if (child.isDirectory && child != workDir &&
+                            (child.name.startsWith("stream_") || child.name.startsWith("stale_"))
+                        ) {
+                            child.deleteRecursively()
+                        }
+                    }
+                }
+            }
 
-            val cachedTrackers = TorrentFileCacheStore.getCachedSummary(cleanHash)?.trackerUrls.orEmpty()
+            // Extract announce/announce-list directly from already-loaded cachedTorrentBytes without re-hashing info!
+            val cachedTrackers: List<String> = if (cachedTorrentBytes != null) {
+                extractRootTrackersFast(cachedTorrentBytes)
+            } else {
+                emptyList()
+            }
             val mergedSources = extraSources + cachedTrackers.map { "tracker:$it" }
             val richMagnet = VerifiedPublicTrackers.buildRichMagnetUri(
                 infoHash = cleanHash,
@@ -300,154 +335,159 @@ class TorrentStreamingEngine(
                 }
             } else null
 
-            val preTargetIdx = preloadedTi?.let { selectVideoFileIndex(it, fileIdx) }
-            val preFilePrios = if (preloadedTi != null && preTargetIdx != null && preloadedTi.numFiles() > 1) {
-                Array(preloadedTi.numFiles()) { i -> if (i == preTargetIdx) Priority.DEFAULT else Priority.IGNORE }
-            } else null
-
-            synchronized(sessionLock) {
-                if (preloadedTi != null) {
-                    if (preFilePrios != null) {
-                        runCatching {
-                            sm.download(preloadedTi, workDir, null, preFilePrios, null, torrent_flags_t())
-                        }.onFailure {
-                            sm.download(preloadedTi, workDir)
-                        }
-                    } else {
-                        sm.download(preloadedTi, workDir)
-                    }
-                } else {
-                    sm.download(richMagnet, workDir, torrent_flags_t())
-                }
-            }
-
-            val sha1 = runCatching { Sha1Hash.parseHex(cleanHash) }.getOrNull()
-            var handle: TorrentHandle? = null
-            repeat(80) {
-                if (!scope.isActive) return
-                handle = sha1?.let { runCatching { sm.find(it) }.getOrNull() }
-                if (handle != null && handle!!.isValid) return@repeat
-                delay(15L)
-            }
-            var validHandle = handle ?: error("تعذر إنشاء جلسة التورنت.")
-            activeHandle = validHandle
-
-            runCatching {
-                validHandle.setDownloadLimit(0)
-                validHandle.unsetFlags(TorrentFlags.AUTO_MANAGED)
-                validHandle.unsetFlags(TorrentFlags.PAUSED)
-                // NEVER enable SEQUENTIAL_DOWNLOAD — focused deadlines beat it massively on start & seeks!
-                validHandle.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                validHandle.resume()
-            }
+            var validHandle: TorrentHandle
             val effectiveTrackers = VerifiedPublicTrackers.selectLeanFastTrackers(
                 rawTrackers = cachedTrackers + extraSources
                     .filter { it.startsWith("tracker:", true) }
                     .map { it.substringAfter("tracker:") },
                 maxTotal = VerifiedPublicTrackers.MAX_MAGNET_TRACKERS
             )
-            effectiveTrackers.forEach { tr ->
-                runCatching { validHandle.addTracker(AnnounceEntry(tr)) }
-            }
-            runCatching {
-                validHandle.forceReannounce()
-                validHandle.forceDHTAnnounce()
-            }
-
-            // Race peer ut_metadata vs fast HTTPS `.torrent` cache without stalling either side!
-            val metaDeadline = System.currentTimeMillis() + 35_000L
             var ti: TorrentInfo? = preloadedTi
-            var checkedFastMeta = preloadedTi != null
-            var lastMetaMsgAt = 0L
-            while (ti == null && scope.isActive && System.currentTimeMillis() < metaDeadline && validHandle.isValid) {
-                val st = runCatching { validHandle.status() }.getOrNull()
-                if (st != null && st.hasMetadata()) {
-                    ti = runCatching { validHandle.torrentFile() }.getOrNull()
-                    if (ti != null && ti.isValid) break
-                }
-                if (!checkedFastMeta && fastMetaJob != null && fastMetaJob.isCompleted) {
-                    checkedFastMeta = true
-                    val fastRaw = runCatching { fastMetaJob.await() }.getOrNull()
-                    val fastTi = fastRaw?.let { runCatching { TorrentInfo.bdecode(it) }.getOrNull()?.takeIf { t -> t.isValid } }
-                    if (fastTi != null) {
-                        val alreadyHasMeta = runCatching { validHandle.status().hasMetadata() }.getOrDefault(false)
-                        if (alreadyHasMeta) {
-                            ti = runCatching { validHandle.torrentFile() }.getOrNull()?.takeIf { it.isValid } ?: fastTi
-                            break
-                        }
-                        // CRITICAL: `SessionManager.download(TorrentInfo, ...)` silently returns without attaching
-                        // metadata if a metadata-less magnet handle with the same InfoHash already exists!
-                        // Remove the magnet-only handle first, then re-add `fastTi` with atomic file priorities.
-                        Log.i(TAG, "Parallel HTTPS metadata won race for $cleanHash (${fastTi.numFiles()} files) — swapping magnet handle")
-                        val fastTargetIdx = selectVideoFileIndex(fastTi, fileIdx)
-                        val fastFilePrios = if (fastTi.numFiles() > 1) {
-                            Array(fastTi.numFiles()) { i -> if (i == fastTargetIdx) Priority.DEFAULT else Priority.IGNORE }
-                        } else null
 
-                        synchronized(sessionLock) {
-                            runCatching { sm.remove(validHandle) }
-                        }
-                        if (sha1 != null) {
-                            repeat(20) {
-                                val leftover = runCatching { sm.find(sha1) }.getOrNull()
-                                if (leftover == null || !leftover.isValid) return@repeat
-                                delay(15L)
+            try {
+                val preTargetIdx = preloadedTi?.let { selectVideoFileIndex(it, fileIdx) }
+                val preFilePrios = if (preloadedTi != null && preTargetIdx != null && preloadedTi.numFiles() > 1) {
+                    Array(preloadedTi.numFiles()) { i -> if (i == preTargetIdx) Priority.DEFAULT else Priority.IGNORE }
+                } else null
+
+                synchronized(sessionLock) {
+                    if (preloadedTi != null) {
+                        if (preFilePrios != null) {
+                            runCatching {
+                                sm.download(preloadedTi, workDir, null, preFilePrios, null, torrent_flags_t())
+                            }.onFailure {
+                                sm.download(preloadedTi, workDir)
                             }
+                        } else {
+                            sm.download(preloadedTi, workDir)
                         }
-                        synchronized(sessionLock) {
-                            if (fastFilePrios != null) {
-                                runCatching {
-                                    sm.download(fastTi, workDir, null, fastFilePrios, null, torrent_flags_t())
-                                }.onFailure {
+                    } else {
+                        sm.download(richMagnet, workDir, torrent_flags_t())
+                    }
+                }
+
+                val sha1 = runCatching { Sha1Hash.parseHex(cleanHash) }.getOrNull()
+                var handle: TorrentHandle? = null
+                repeat(80) {
+                    if (!scope.isActive) return
+                    handle = sha1?.let { runCatching { sm.find(it) }.getOrNull() }
+                    if (handle != null && handle!!.isValid) return@repeat
+                    delay(15L)
+                }
+                validHandle = handle ?: error("تعذر إنشاء جلسة التورنت.")
+                activeHandle = validHandle
+
+                runCatching {
+                    validHandle.setDownloadLimit(0)
+                    validHandle.unsetFlags(TorrentFlags.AUTO_MANAGED)
+                    validHandle.unsetFlags(TorrentFlags.PAUSED)
+                    // NEVER enable SEQUENTIAL_DOWNLOAD — focused deadlines beat it massively on start & seeks!
+                    validHandle.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                    validHandle.resume()
+                }
+                effectiveTrackers.forEach { tr ->
+                    runCatching { validHandle.addTracker(AnnounceEntry(tr)) }
+                }
+                runCatching {
+                    validHandle.forceReannounce()
+                    validHandle.forceDHTAnnounce()
+                }
+
+                // Race peer ut_metadata vs fast HTTPS `.torrent` cache without stalling either side!
+                val metaDeadline = System.currentTimeMillis() + 35_000L
+                var checkedFastMeta = preloadedTi != null
+                var lastMetaMsgAt = 0L
+                while (ti == null && scope.isActive && System.currentTimeMillis() < metaDeadline && validHandle.isValid) {
+                    val st = runCatching { validHandle.status() }.getOrNull()
+                    if (st != null && st.hasMetadata()) {
+                        ti = runCatching { validHandle.torrentFile() }.getOrNull()
+                        if (ti != null && ti.isValid) break
+                    }
+                    if (!checkedFastMeta && fastMetaJob != null && fastMetaJob.isCompleted) {
+                        checkedFastMeta = true
+                        val fastRaw = runCatching { fastMetaJob.await() }.getOrNull()
+                        val fastTi = fastRaw?.let { runCatching { TorrentInfo.bdecode(it) }.getOrNull()?.takeIf { t -> t.isValid } }
+                        if (fastTi != null) {
+                            val alreadyHasMeta = runCatching { validHandle.status().hasMetadata() }.getOrDefault(false)
+                            if (alreadyHasMeta) {
+                                ti = runCatching { validHandle.torrentFile() }.getOrNull()?.takeIf { it.isValid } ?: fastTi
+                                break
+                            }
+                            // CRITICAL: `SessionManager.download(TorrentInfo, ...)` silently returns without attaching
+                            // metadata if a metadata-less magnet handle with the same InfoHash already exists!
+                            // Remove the magnet-only handle first, then re-add `fastTi` with atomic file priorities.
+                            Log.i(TAG, "Parallel HTTPS metadata won race for $cleanHash (${fastTi.numFiles()} files) — swapping magnet handle")
+                            val fastTargetIdx = selectVideoFileIndex(fastTi, fileIdx)
+                            val fastFilePrios = if (fastTi.numFiles() > 1) {
+                                Array(fastTi.numFiles()) { i -> if (i == fastTargetIdx) Priority.DEFAULT else Priority.IGNORE }
+                            } else null
+
+                            synchronized(sessionLock) {
+                                runCatching { sm.remove(validHandle) }
+                            }
+                            if (sha1 != null) {
+                                repeat(20) {
+                                    val leftover = runCatching { sm.find(sha1) }.getOrNull()
+                                    if (leftover == null || !leftover.isValid) return@repeat
+                                    delay(15L)
+                                }
+                            }
+                            synchronized(sessionLock) {
+                                if (fastFilePrios != null) {
+                                    runCatching {
+                                        sm.download(fastTi, workDir, null, fastFilePrios, null, torrent_flags_t())
+                                    }.onFailure {
+                                        runCatching { sm.download(fastTi, workDir) }
+                                    }
+                                } else {
                                     runCatching { sm.download(fastTi, workDir) }
                                 }
-                            } else {
-                                runCatching { sm.download(fastTi, workDir) }
                             }
-                        }
-                        var refreshed: TorrentHandle? = null
-                        repeat(40) {
-                            if (!scope.isActive) return
-                            refreshed = sha1?.let { runCatching { sm.find(it) }.getOrNull() }
-                            if (refreshed != null && refreshed!!.isValid) return@repeat
-                            delay(15L)
-                        }
-                        if (refreshed != null && refreshed!!.isValid) {
-                            validHandle = refreshed!!
-                            activeHandle = refreshed
-                            runCatching {
-                                validHandle.setDownloadLimit(0)
-                                validHandle.unsetFlags(TorrentFlags.AUTO_MANAGED)
-                                validHandle.unsetFlags(TorrentFlags.PAUSED)
-                                validHandle.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
-                                validHandle.resume()
+                            var refreshed: TorrentHandle? = null
+                            repeat(40) {
+                                if (!scope.isActive) return
+                                refreshed = sha1?.let { runCatching { sm.find(it) }.getOrNull() }
+                                if (refreshed != null && refreshed!!.isValid) return@repeat
+                                delay(15L)
                             }
-                            effectiveTrackers.forEach { tr ->
-                                runCatching { validHandle.addTracker(AnnounceEntry(tr)) }
+                            if (refreshed != null && refreshed!!.isValid) {
+                                validHandle = refreshed!!
+                                activeHandle = refreshed
+                                runCatching {
+                                    validHandle.setDownloadLimit(0)
+                                    validHandle.unsetFlags(TorrentFlags.AUTO_MANAGED)
+                                    validHandle.unsetFlags(TorrentFlags.PAUSED)
+                                    validHandle.unsetFlags(TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                                    validHandle.resume()
+                                }
+                                effectiveTrackers.forEach { tr ->
+                                    runCatching { validHandle.addTracker(AnnounceEntry(tr)) }
+                                }
+                                runCatching {
+                                    validHandle.forceReannounce()
+                                    validHandle.forceDHTAnnounce()
+                                }
+                                ti = runCatching { validHandle.torrentFile() }.getOrNull()?.takeIf { it.isValid } ?: fastTi
+                                break
                             }
-                            runCatching {
-                                validHandle.forceReannounce()
-                                validHandle.forceDHTAnnounce()
-                            }
-                            ti = runCatching { validHandle.torrentFile() }.getOrNull()?.takeIf { it.isValid } ?: fastTi
-                            break
                         }
                     }
-                }
-                val now = System.currentTimeMillis()
-                if (now - lastMetaMsgAt >= 900L) {
-                    lastMetaMsgAt = now
-                    val pCount = st?.numPeers()?.coerceAtLeast(0) ?: 0
-                    val sCount = st?.numSeeds()?.coerceAtLeast(0) ?: 0
-                    if (pCount > 0 || sCount > 0) {
-                        _state.value = TorrentStreamState.Connecting(
-                            "Rasterbar 2.0 ⚡ — تم الاتصال بـ $pCount أقران ($sCount سيدر) • جاري سحب الفهرس..."
-                        )
+                    val now = System.currentTimeMillis()
+                    if (now - lastMetaMsgAt >= 900L) {
+                        lastMetaMsgAt = now
+                        val pCount = st?.numPeers()?.coerceAtLeast(0) ?: 0
+                        val sCount = st?.numSeeds()?.coerceAtLeast(0) ?: 0
+                        if (pCount > 0 || sCount > 0) {
+                            _state.value = TorrentStreamState.Connecting(
+                                "Rasterbar 2.0 ⚡ — تم الاتصال بـ $pCount أقران ($sCount سيدر) • جاري سحب الفهرس..."
+                            )
+                        }
                     }
+                    delay(15L)
                 }
-                delay(15L)
+            } finally {
+                fastMetaJob?.cancel()
             }
-            fastMetaJob?.cancel()
             val validTi = ti ?: error("تعذر جلب بيانات التورنت (لم يتم العثور على مصادر كافية).")
 
             // Auto-persist resolved peer metadata to shared `.torrent` cache so future plays/downloads start at 0ms!
@@ -521,6 +561,7 @@ class TorrentStreamingEngine(
             lastFocusedPiece.set(firstPiece)
             lastFocusTimestampMs.set(System.currentTimeMillis())
             val autoRes = TorrentResourceAutoTuner.resolve(context, currentProfile)
+            activeRingCapacityBytes = autoRes.rasterbarStreamRingCacheBytes
             ramRingCache.configure(
                 maxBytes = autoRes.rasterbarStreamRingCacheBytes,
                 firstPiece = firstPiece,
@@ -552,7 +593,7 @@ class TorrentStreamingEngine(
                         }
                         if (!dhtSavedOnce) {
                             dhtSavedOnce = true
-                            saveDhtSessionState()
+                            saveDhtSessionStateAsync()
                         }
                     } else if (System.currentTimeMillis() - streamStartMs > 45_000L && speed == 0L && peers == 0) {
                         error("لا توجد مصادر نشطة كافية لتشغيل هذا الرابط.")
@@ -577,22 +618,6 @@ class TorrentStreamingEngine(
             }
         }
     }
-
-    private fun hasMp4MoovInHead(file: File): Boolean = runCatching {
-        val head = ByteArray(65_536)
-        val n = RandomAccessFile(file, "r").use { it.read(head, 0, head.size) }
-        if (n <= 8) return@runCatching false
-        for (i in 0 until (n - 4)) {
-            if (head[i] == 'm'.code.toByte() &&
-                head[i + 1] == 'o'.code.toByte() &&
-                head[i + 2] == 'o'.code.toByte() &&
-                head[i + 3] == 'v'.code.toByte()
-            ) {
-                return@runCatching true
-            }
-        }
-        false
-    }.getOrDefault(false)
 
     /**
      * Tier-2 On-Demand Peer `ut_metadata` `.torrent` extractor (downloads 0 bytes of video!).
@@ -852,8 +877,9 @@ class TorrentStreamingEngine(
         activeTorrentHash = null
         subPieceTracker.reset()
         ramRingCache.clear()
+        inFlightCacheLoads.clear()
         synchronized(pieceWaitLock) { pieceWaitLock.notifyAll() }
-        saveDhtSessionState()
+        saveDhtSessionStateAsync()
         val h = activeHandle
         activeHandle = null
         activeVideoFile = null
@@ -873,15 +899,32 @@ class TorrentStreamingEngine(
         }
     }
 
+    private fun saveDhtSessionStateAsync() {
+        if (dhtSaveInFlight.get()) return
+        scope.launch {
+            saveDhtSessionState()
+        }
+    }
+
     private fun saveDhtSessionState() {
-        runCatching {
-            val bytes = synchronized(sessionLock) {
-                val sm = sessionManager
-                if (sm != null && sm.isRunning) sm.saveState() else null
+        if (!dhtSaveInFlight.compareAndSet(false, true)) return
+        try {
+            runCatching {
+                val bytes = synchronized(sessionLock) {
+                    val sm = sessionManager
+                    if (sm != null && sm.isRunning) sm.saveState() else null
+                }
+                if (bytes != null && bytes.size > 32) {
+                    val tmp = File(dhtStateFile.parentFile, "${dhtStateFile.name}.tmp")
+                    tmp.writeBytes(bytes)
+                    if (!tmp.renameTo(dhtStateFile)) {
+                        dhtStateFile.writeBytes(bytes)
+                        tmp.delete()
+                    }
+                }
             }
-            if (bytes != null && bytes.size > 32) {
-                dhtStateFile.writeBytes(bytes)
-            }
+        } finally {
+            dhtSaveInFlight.set(false)
         }
     }
 
@@ -1031,16 +1074,25 @@ class TorrentStreamingEngine(
         serverSocket = ss
         serverPort = ss.localPort
         serverRunning.set(true)
-        httpExecutor.execute {
-            while (serverRunning.get() && !ss.isClosed) {
-                try {
-                    val client = ss.accept()
-                    httpExecutor.execute { handleHttpClient(client) }
-                } catch (_: SocketException) {
-                    break
-                } catch (_: Throwable) {
+        try {
+            httpExecutor.execute {
+                while (serverRunning.get() && !ss.isClosed) {
+                    try {
+                        val client = ss.accept()
+                        try {
+                            httpExecutor.execute { handleHttpClient(client) }
+                        } catch (_: RejectedExecutionException) {
+                            runCatching { client.close() }
+                        }
+                    } catch (_: SocketException) {
+                        break
+                    } catch (_: Throwable) {
+                    }
                 }
             }
+        } catch (_: RejectedExecutionException) {
+            runCatching { ss.close() }
+            serverRunning.set(false)
         }
     }
 
@@ -1220,7 +1272,8 @@ class TorrentStreamingEngine(
                     var raf: RandomAccessFile? = null
                     var lastBoostedPiece = -1
                     var streamBroken = false
-                    var waitSpins = 0
+                    var lastDeadlineBoostNs = 0L
+                    var stallStartedNs = 0L
                     var sentInResponse = 0L
                     try {
                         while (pos <= end && !s.isClosed && serverRunning.get()) {
@@ -1243,6 +1296,8 @@ class TorrentStreamingEngine(
                             }
                             if (piece != lastBoostedPiece) {
                                 lastBoostedPiece = piece
+                                stallStartedNs = 0L
+                                lastDeadlineBoostNs = System.nanoTime()
                                 if (!isSmallMetadataProbe) {
                                     lastFocusedPiece.set(piece)
                                     lastFocusTimestampMs.set(System.currentTimeMillis())
@@ -1276,7 +1331,7 @@ class TorrentStreamingEngine(
                                 maxLen = desiredRead
                             )
                             if (ramRead > 0) {
-                                waitSpins = 0
+                                stallStartedNs = 0L
                                 out.write(buf, 0, ramRead)
                                 if (sentInResponse < INITIAL_FAST_FLUSH_BYTES || ramRead >= buf.size || bytesLeftInPiece <= ramRead) {
                                     out.flush()
@@ -1317,7 +1372,7 @@ class TorrentStreamingEngine(
                                             raf.read(buf, 0, subToRead).coerceAtLeast(0)
                                         }
                                         if (subRead > 0 && SubPieceBlockTracker.isSafeSubPiecePayload(buf, subRead, pos)) {
-                                            waitSpins = 0
+                                            stallStartedNs = 0L
                                             out.write(buf, 0, subRead)
                                             out.flush()
                                             pos += subRead
@@ -1327,9 +1382,14 @@ class TorrentStreamingEngine(
                                     }
                                 }
 
-                                waitSpins++
-                                // Re-assert urgent deadline every ~240ms (16 * 15ms)
-                                if (waitSpins % 16 == 0) {
+                                val nowNs = System.nanoTime()
+                                if (stallStartedNs == 0L) {
+                                    stallStartedNs = nowNs
+                                    if (lastDeadlineBoostNs == 0L) lastDeadlineBoostNs = nowNs
+                                }
+                                // Wall-clock deadline re-assert every 250ms (immune to BlockFinishedAlert wakeup rate!)
+                                if (nowNs - lastDeadlineBoostNs >= DEADLINE_REASSERT_NS) {
+                                    lastDeadlineBoostNs = nowNs
                                     runCatching {
                                         h.setPieceDeadline(piece, 0)
                                         if (piece + 1 <= activeLastPiece && !h.havePiece(piece + 1)) {
@@ -1337,9 +1397,9 @@ class TorrentStreamingEngine(
                                         }
                                     }
                                 }
-                                // Weak-swarm recovery: if stalled >4.2s on a missing piece, trigger rate-limited
-                                // DHT + tracker peer discovery (max once per 45s to avoid tracker IP bans).
-                                if (waitSpins >= 280 && waitSpins % 280 == 0) {
+                                // Weak-swarm recovery: if genuinely stalled >= 4.2s on a missing piece, trigger
+                                // rate-limited DHT + tracker peer discovery (max once per 45s to avoid tracker bans).
+                                if (nowNs - stallStartedNs >= STALL_REANNOUNCE_WAIT_NS) {
                                     val now = System.currentTimeMillis()
                                     val prevReann = lastStallReannounceMs.get()
                                     if (now - prevReann >= STALL_REANNOUNCE_COOLDOWN_MS &&
@@ -1350,6 +1410,7 @@ class TorrentStreamingEngine(
                                             h.forceReannounce()
                                         }
                                     }
+                                    stallStartedNs = nowNs
                                 }
                                 // Event-driven wait: wakes in <1ms upon BlockFinished/PieceFinishedAlert (15ms safety fallback!)
                                 synchronized(pieceWaitLock) {
@@ -1362,7 +1423,7 @@ class TorrentStreamingEngine(
                                 continue
                             }
 
-                            waitSpins = 0
+                            stallStartedNs = 0L
                             if (!file.exists()) {
                                 synchronized(pieceWaitLock) { runCatching { pieceWaitLock.wait(20L) } }
                                 continue
@@ -1390,29 +1451,38 @@ class TorrentStreamingEngine(
                             pos += read
                             sentInResponse += read
 
+                            val maxCacheablePiece = minOf(MAX_RAM_CACHE_PIECE_BYTES, activeRingCapacityBytes / 4L)
                             if (sentInResponse >= INITIAL_FAST_FLUSH_BYTES &&
+                                activePieceLength <= maxCacheablePiece &&
                                 !ramRingCache.containsPiece(piece) &&
-                                activePieceLength <= TorrentRamRingCache.MAX_SINGLE_PIECE_CACHE_BYTES
+                                inFlightCacheLoads.add(piece)
                             ) {
-                                val pieceStartInTorrent = piece.toLong() * activePieceLength
-                                val pieceFileStart = pieceStartInTorrent - activeFileOffset
-                                if (pieceFileStart >= 0L && pieceFileStart < totalLen) {
-                                    val pieceSliceLen = minOf(activePieceLength, totalLen - pieceFileStart).toInt()
-                                    if (pieceSliceLen > 0 && raf.length() >= pieceFileStart + pieceSliceLen) {
-                                        runCatching {
-                                            val pieceBuf = ByteArray(pieceSliceLen)
-                                            raf.seek(pieceFileStart)
-                                            var filled = 0
-                                            while (filled < pieceSliceLen) {
-                                                val n = raf.read(pieceBuf, filled, pieceSliceLen - filled)
-                                                if (n <= 0) break
-                                                filled += n
-                                            }
-                                            if (filled == pieceSliceLen) {
-                                                ramRingCache.putVerifiedPiece(piece, pieceBuf)
+                                try {
+                                    val pieceStartInTorrent = piece.toLong() * activePieceLength
+                                    val pieceFileStart = pieceStartInTorrent - activeFileOffset
+                                    if (pieceFileStart >= 0L && pieceFileStart < totalLen) {
+                                        val pieceSliceLen = minOf(activePieceLength, totalLen - pieceFileStart).toInt()
+                                        if (pieceSliceLen > 0 &&
+                                            pieceSliceLen.toLong() <= maxCacheablePiece &&
+                                            raf.length() >= pieceFileStart + pieceSliceLen
+                                        ) {
+                                            runCatching {
+                                                val pieceBuf = ByteArray(pieceSliceLen)
+                                                raf.seek(pieceFileStart)
+                                                var filled = 0
+                                                while (filled < pieceSliceLen) {
+                                                    val n = raf.read(pieceBuf, filled, pieceSliceLen - filled)
+                                                    if (n <= 0) break
+                                                    filled += n
+                                                }
+                                                if (filled == pieceSliceLen) {
+                                                    ramRingCache.putVerifiedPiece(piece, pieceBuf)
+                                                }
                                             }
                                         }
                                     }
+                                } finally {
+                                    inFlightCacheLoads.remove(piece)
                                 }
                             }
                         }
@@ -1465,7 +1535,10 @@ class TorrentStreamingEngine(
         private const val STARTUP_FOCUSED_WINDOW_PIECES = 3
         private const val LINGER_PIECE_RADIUS = 3
         private const val LINGER_GRACE_MS = 20_000L
+        private const val DEADLINE_REASSERT_NS = 250_000_000L
+        private const val STALL_REANNOUNCE_WAIT_NS = 4_200_000_000L
         private const val STALL_REANNOUNCE_COOLDOWN_MS = 45_000L
+        private const val MAX_RAM_CACHE_PIECE_BYTES = 4L * 1024L * 1024L
         private const val INITIAL_HTTP_CHUNK_BYTES = 64 * 1024
         private const val INITIAL_FAST_FLUSH_BYTES = 256L * 1024L
         private const val SMALL_METADATA_PROBE_MAX_BYTES = 512L * 1024L
@@ -1593,6 +1666,117 @@ class TorrentStreamingEngine(
                 out[firstPiece + 3] = if (pieceLengthBytes <= 2_097_152L) 420 else 500
             }
             return out.entries.map { it.key to it.value }
+        }
+
+        /**
+         * Reads `announce` and `announce-list` from a `.torrent` root dictionary without parsing
+         * or SHA-1 hashing the `info` section (stops immediately when encountering `"info"`).
+         */
+        internal fun extractRootTrackersFast(data: ByteArray): List<String> {
+            if (data.size < 4 || data[0] != 'd'.code.toByte()) return emptyList()
+            fun readStr(offset: Int): Pair<String, Int>? {
+                if (offset < 0 || offset >= data.size) return null
+                var colon = offset
+                while (colon < data.size && data[colon] != ':'.code.toByte()) {
+                    if (data[colon] < '0'.code.toByte() || data[colon] > '9'.code.toByte()) return null
+                    colon++
+                }
+                if (colon == offset || colon >= data.size) return null
+                val len = String(data, offset, colon - offset, Charsets.US_ASCII).toIntOrNull() ?: return null
+                val start = colon + 1
+                if (len < 0 || start + len > data.size) return null
+                return String(data, start, len, Charsets.UTF_8) to (start + len)
+            }
+            fun skipValue(offset: Int): Int {
+                if (offset < 0 || offset >= data.size) return -1
+                return when (data[offset]) {
+                    'i'.code.toByte() -> {
+                        var p = offset + 1
+                        while (p < data.size && data[p] != 'e'.code.toByte()) p++
+                        if (p < data.size) p + 1 else -1
+                    }
+                    'l'.code.toByte() -> {
+                        var p = offset + 1
+                        while (p < data.size && data[p] != 'e'.code.toByte()) {
+                            p = skipValue(p)
+                            if (p < 0) return -1
+                        }
+                        if (p < data.size) p + 1 else -1
+                    }
+                    'd'.code.toByte() -> {
+                        var p = offset + 1
+                        while (p < data.size && data[p] != 'e'.code.toByte()) {
+                            val key = readStr(p) ?: return -1
+                            p = skipValue(key.second)
+                            if (p < 0) return -1
+                        }
+                        if (p < data.size) p + 1 else -1
+                    }
+                    else -> {
+                        var colon = offset
+                        while (colon < data.size && data[colon] != ':'.code.toByte()) {
+                            if (data[colon] < '0'.code.toByte() || data[colon] > '9'.code.toByte()) return -1
+                            colon++
+                        }
+                        if (colon == offset || colon >= data.size) return -1
+                        val len = String(data, offset, colon - offset, Charsets.US_ASCII).toIntOrNull() ?: return -1
+                        val end = colon + 1 + len
+                        if (len < 0 || end > data.size) -1 else end
+                    }
+                }
+            }
+            val out = LinkedHashSet<String>()
+            var pos = 1
+            while (pos < data.size && data[pos] != 'e'.code.toByte()) {
+                val (key, valStart) = readStr(pos) ?: break
+                if (key == "info") break
+                when (key) {
+                    "announce" -> {
+                        val (url, next) = readStr(valStart) ?: break
+                        if (url.isNotBlank()) out.add(url.trim())
+                        pos = next
+                    }
+                    "announce-list" -> {
+                        if (valStart >= data.size || data[valStart] != 'l'.code.toByte()) {
+                            pos = skipValue(valStart)
+                            if (pos < 0) break
+                        } else {
+                            var p = valStart + 1
+                            while (p < data.size && data[p] != 'e'.code.toByte()) {
+                                if (data[p] == 'l'.code.toByte()) {
+                                    p++
+                                    while (p < data.size && data[p] != 'e'.code.toByte()) {
+                                        val str = readStr(p)
+                                        if (str != null) {
+                                            if (str.first.isNotBlank()) out.add(str.first.trim())
+                                            p = str.second
+                                        } else {
+                                            p = skipValue(p)
+                                            if (p < 0) return out.toList()
+                                        }
+                                    }
+                                    if (p < data.size) p++
+                                } else {
+                                    val str = readStr(p)
+                                    if (str != null) {
+                                        if (str.first.isNotBlank()) out.add(str.first.trim())
+                                        p = str.second
+                                    } else {
+                                        p = skipValue(p)
+                                        if (p < 0) return out.toList()
+                                    }
+                                }
+                            }
+                            pos = if (p < data.size) p + 1 else break
+                        }
+                    }
+                    else -> {
+                        pos = skipValue(valStart)
+                        if (pos < 0) break
+                    }
+                }
+            }
+            return out.toList()
         }
 
         fun mimeTypeForFileName(name: String): String = when (name.substringAfterLast('.', "").lowercase(Locale.US)) {

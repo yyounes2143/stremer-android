@@ -3,6 +3,7 @@ package com.streamer.android.data.torrent
 import android.content.Context
 import android.net.ConnectivityManager
 import android.util.Log
+import com.streamer.android.data.probe.NetworkProfileHelper
 import com.streamer.android.webtor.webtorengine.Webtorengine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -36,6 +37,7 @@ class EmbeddedTorrServerManager(
     @Volatile private var jniUnavailableReason: String? = null
     @Volatile private var lastHealthyStatus: TorrServerStatus? = null
     @Volatile private var lastHealthyAtMs: Long = 0L
+    @Volatile private var lastSyncedDnsCsv: String? = null
 
     fun isProcessAlive(): Boolean {
         if (jniUnavailableReason != null) return false
@@ -59,17 +61,17 @@ class EmbeddedTorrServerManager(
             )
         }
 
-        // Ultra-fast 0ms path: JNI server already running & recently confirmed healthy
+        // Ultra-fast 0ms path: JNI server already running & recently confirmed healthy (skip /echo & DNS JNI!)
         if (isProcessAlive()) {
-            syncAndroidDnsToGo()
             val cached = lastHealthyStatus
-            if (cached != null && cached.isAvailable && (System.currentTimeMillis() - lastHealthyAtMs) < 45_000L) {
+            if (cached != null && cached.isAvailable && (System.currentTimeMillis() - lastHealthyAtMs) < HEALTH_CACHE_TTL_MS) {
                 if (!applyAutoTune || tunedOnce.get()) {
                     return@withContext cached
                 }
             }
             val quickProbe = torrServerClient.probeServer(baseUrl)
             if (quickProbe.isAvailable) {
+                syncAndroidDnsToGo(force = false)
                 val tuned = ensureAutoTunedIfNeeded(applyAutoTune)
                 val ready = quickProbe.copy(tunedForInstantStart = tuned)
                 lastHealthyStatus = ready
@@ -91,6 +93,7 @@ class EmbeddedTorrServerManager(
             if (isProcessAlive()) {
                 val recheck = torrServerClient.probeServer(baseUrl)
                 if (recheck.isAvailable) {
+                    syncAndroidDnsToGo(force = false)
                     val tuned = ensureAutoTunedIfNeeded(applyAutoTune)
                     val ready = recheck.copy(tunedForInstantStart = tuned)
                     lastHealthyStatus = ready
@@ -103,7 +106,7 @@ class EmbeddedTorrServerManager(
             val dataDir = File(context.cacheDir, "webtor_core_embedded").apply { mkdirs() }
 
             val startFailure = try {
-                syncAndroidDnsToGo()
+                syncAndroidDnsToGo(force = true)
                 Log.i(TAG, "Starting embedded Webtor-Core JNI engine on $baseUrl (cache=${dataDir.absolutePath})")
                 Webtorengine.startServer(port.toLong(), dataDir.absolutePath)
                 null
@@ -158,7 +161,7 @@ class EmbeddedTorrServerManager(
         }
     }
 
-    private fun syncAndroidDnsToGo() {
+    private fun syncAndroidDnsToGo(force: Boolean) {
         runCatching {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 ?: return
@@ -169,7 +172,11 @@ class EmbeddedTorrServerManager(
                 .filter { it.isNotBlank() && !it.startsWith("127.") && it != "::1" }
                 .distinct()
             if (dnsList.isNotEmpty()) {
-                Webtorengine.setDNSServers(dnsList.joinToString(","))
+                val csv = dnsList.joinToString(",")
+                if (force || csv != lastSyncedDnsCsv) {
+                    Webtorengine.setDNSServers(csv)
+                    lastSyncedDnsCsv = csv
+                }
             }
         }
     }
@@ -177,7 +184,8 @@ class EmbeddedTorrServerManager(
     private suspend fun ensureAutoTunedIfNeeded(applyAutoTune: Boolean): Boolean {
         if (!applyAutoTune) return tunedOnce.get()
         if (tunedOnce.get()) return true
-        val autoProfile = TorrentResourceAutoTuner.resolve(context)
+        val networkProfile = NetworkProfileHelper.resolveProfile(context, "ADAPTIVE")
+        val autoProfile = TorrentResourceAutoTuner.resolve(context, networkProfile)
         val ok = runCatching {
             torrServerClient.applyFastStreamSettings(
                 rawBaseUrl = baseUrl,
@@ -193,6 +201,7 @@ class EmbeddedTorrServerManager(
         tunedOnce.set(false)
         lastHealthyStatus = null
         lastHealthyAtMs = 0L
+        lastSyncedDnsCsv = null
         if (jniUnavailableReason != null) return
         try {
             Webtorengine.stopServer()
@@ -218,5 +227,6 @@ class EmbeddedTorrServerManager(
     companion object {
         private const val TAG = "EmbeddedWebtorCore"
         const val DEFAULT_EMBEDDED_PORT = 8095
+        private const val HEALTH_CACHE_TTL_MS = 45_000L
     }
 }

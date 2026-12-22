@@ -1,9 +1,9 @@
 package com.streamer.android.data.download
 
 import android.util.Log
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
 import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -12,7 +12,10 @@ import java.net.SocketException
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -58,9 +61,15 @@ interface ProgressiveSourceProvider {
 class ProgressiveDownloadProxyServer {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
-    private val executor = Executors.newCachedThreadPool { r ->
-        Thread(r, "ProgWatchProxy").apply { isDaemon = true }
-    }
+    private var acceptThread: Thread? = null
+    private val executor = ThreadPoolExecutor(
+        2,
+        12,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        { r -> Thread(r, "ProgWatchProxy").apply { isDaemon = true } }
+    )
     private val sources = ConcurrentHashMap<String, ProgressiveSourceProvider>()
     private val seekGenByDownload = ConcurrentHashMap<String, AtomicLong>()
     private val lock = Any()
@@ -91,7 +100,10 @@ class ProgressiveDownloadProxyServer {
             serverSocket = ss
             port = ss.localPort
             running.set(true)
-            executor.submit { acceptLoop(ss) }
+            acceptThread = Thread({ acceptLoop(ss) }, "ProgWatchProxy-Accept").apply {
+                isDaemon = true
+                start()
+            }
             Log.i(TAG, "ProgressiveDownloadProxyServer listening on 127.0.0.1:$port")
         }
     }
@@ -101,6 +113,7 @@ class ProgressiveDownloadProxyServer {
             running.set(false)
             runCatching { serverSocket?.close() }
             serverSocket = null
+            acceptThread = null
             sources.clear()
             seekGenByDownload.clear()
         }
@@ -116,7 +129,14 @@ class ProgressiveDownloadProxyServer {
                 if (running.get()) Log.w(TAG, "Accept error: ${t.message}")
                 continue
             }
-            executor.submit { handleClient(client) }
+            try {
+                executor.execute { handleClient(client) }
+            } catch (_: RejectedExecutionException) {
+                runCatching {
+                    writeSimpleError(client.getOutputStream(), 503, "Proxy Busy")
+                }
+                runCatching { client.close() }
+            }
         }
     }
 
@@ -127,12 +147,11 @@ class ProgressiveDownloadProxyServer {
                 s.soTimeout = 30_000
                 s.sendBufferSize = 256 * 1024
             }
-            val input = BufferedInputStream(s.getInputStream(), 8192)
+            val reader = BufferedReader(InputStreamReader(s.getInputStream(), StandardCharsets.ISO_8859_1), 8192)
             val out = s.getOutputStream()
 
             while (running.get() && !s.isClosed) {
-                val requestText = readHttpRequestHeaders(input) ?: break
-                val lines = requestText.split("\r\n")
+                val lines = readHttpRequestLines(reader) ?: break
                 val reqLine = lines.firstOrNull().orEmpty().split(" ")
                 val method = reqLine.getOrNull(0).orEmpty().uppercase(Locale.US)
                 val rawPath = reqLine.getOrNull(1).orEmpty().substringBefore('?')
@@ -312,23 +331,20 @@ class ProgressiveDownloadProxyServer {
         }
     }
 
-    private fun readHttpRequestHeaders(input: BufferedInputStream): String? {
-        val baos = ByteArrayOutputStream(512)
-        var last4 = 0
-        var count = 0
-        while (count < 16_384) {
-            val b = try {
-                input.read()
+    private fun readHttpRequestLines(reader: BufferedReader): List<String>? {
+        val lines = ArrayList<String>(12)
+        var totalChars = 0
+        while (totalChars < 16_384 && lines.size < 128) {
+            val line = try {
+                reader.readLine()
             } catch (_: Throwable) {
                 return null
+            } ?: return null
+            if (line.isEmpty()) {
+                return if (lines.isEmpty()) null else lines
             }
-            if (b == -1) return null
-            baos.write(b)
-            count++
-            last4 = (last4 shl 8) or (b and 0xFF)
-            if (last4 == 0x0D0A0D0A) {
-                return baos.toString(StandardCharsets.UTF_8.name())
-            }
+            lines.add(line)
+            totalChars += line.length + 2
         }
         return null
     }

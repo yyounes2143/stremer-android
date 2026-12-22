@@ -70,49 +70,120 @@ object TorrentFileCacheStore {
     private const val MAX_DISK_FILES = 500
     private const val MAX_DISK_BYTES = 32L * 1024L * 1024L
     private const val MAX_RAM_PAYLOADS = 28
+    private const val MAX_RAM_BYTES = 16L * 1024L * 1024L
+    private const val MAX_SUMMARY_ENTRIES = 128
     private const val MAX_SINGLE_TORRENT_BYTES = 12 * 1024 * 1024
+    private const val MTIME_TOUCH_INTERVAL_MS = 5L * 60L * 1000L
+
+    private data class DiskEntryMeta(
+        val sizeBytes: Long,
+        val lastModifiedMs: Long
+    )
 
     @Volatile
     private var cacheDir: File? = null
+    @Volatile
+    private var initializedDirPath: String? = null
 
+    private val initLock = Any()
     private val diskIndex = ConcurrentHashMap.newKeySet<String>()
-    private val summaryCache = ConcurrentHashMap<String, CachedTorrentRecord>()
-    private val ramBytesCache = object : LinkedHashMap<String, ByteArray>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
-            return size > MAX_RAM_PAYLOADS
+    private val summaryLock = Any()
+    private val summaryCache = object : LinkedHashMap<String, CachedTorrentRecord>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTorrentRecord>?): Boolean {
+            return size > MAX_SUMMARY_ENTRIES
         }
     }
     private val ramLock = Any()
+    private var currentRamBytes: Long = 0L
+    private val ramBytesCache = LinkedHashMap<String, ByteArray>(32, 0.75f, true)
     private val diskLock = Any()
+    private val diskMeta = HashMap<String, DiskEntryMeta>()
+    private var trackedDiskBytes: Long = 0L
 
     fun initialize(rootCacheDir: File) {
-        val dir = File(rootCacheDir, CACHE_SUBDIR).apply { mkdirs() }
-        cacheDir = dir
-        refreshDiskIndex(dir)
+        val dir = File(rootCacheDir, CACHE_SUBDIR)
+        val path = dir.absolutePath
+        if (initializedDirPath == path && cacheDir != null) return
+        synchronized(initLock) {
+            if (initializedDirPath == path && cacheDir != null) return
+            dir.mkdirs()
+            cacheDir = dir
+            refreshDiskIndex(dir)
+            initializedDirPath = path
+        }
     }
 
     internal fun resetForTesting(tempDir: File? = null) {
-        synchronized(ramLock) { ramBytesCache.clear() }
-        summaryCache.clear()
-        diskIndex.clear()
-        if (tempDir != null) {
-            initialize(tempDir)
-        } else {
+        synchronized(initLock) {
+            synchronized(ramLock) {
+                ramBytesCache.clear()
+                currentRamBytes = 0L
+            }
+            synchronized(summaryLock) { summaryCache.clear() }
+            synchronized(diskLock) {
+                diskMeta.clear()
+                trackedDiskBytes = 0L
+            }
+            diskIndex.clear()
+            initializedDirPath = null
             cacheDir = null
+            if (tempDir != null) {
+                val dir = File(tempDir, CACHE_SUBDIR).apply { mkdirs() }
+                cacheDir = dir
+                refreshDiskIndex(dir)
+                initializedDirPath = dir.absolutePath
+            }
         }
     }
 
     private fun refreshDiskIndex(dir: File) {
         runCatching {
-            diskIndex.clear()
-            dir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.endsWith(".torrent") && f.length() in 32L..MAX_SINGLE_TORRENT_BYTES.toLong()) {
-                    val h = f.name.removeSuffix(".torrent").lowercase(Locale.US)
-                    if (isValidHexHash(h)) {
-                        diskIndex.add(h)
+            val files = dir.listFiles().orEmpty()
+            synchronized(diskLock) {
+                diskIndex.clear()
+                diskMeta.clear()
+                var total = 0L
+                for (f in files) {
+                    if (f.isFile && f.name.endsWith(".torrent")) {
+                        val len = f.length()
+                        if (len in 32L..MAX_SINGLE_TORRENT_BYTES.toLong()) {
+                            val h = f.name.removeSuffix(".torrent").lowercase(Locale.US)
+                            if (isValidHexHash(h)) {
+                                diskIndex.add(h)
+                                diskMeta[h] = DiskEntryMeta(sizeBytes = len, lastModifiedMs = f.lastModified())
+                                total += len
+                            }
+                        }
                     }
                 }
+                trackedDiskBytes = total
             }
+        }
+    }
+
+    private fun putRamBytesLocked(hash: String, bytes: ByteArray) {
+        val prev = ramBytesCache.remove(hash)
+        if (prev != null) {
+            currentRamBytes -= prev.size.toLong()
+        }
+        val incoming = bytes.size.toLong()
+        if (incoming > MAX_RAM_BYTES) return
+        val it = ramBytesCache.entries.iterator()
+        while (it.hasNext() && (currentRamBytes + incoming > MAX_RAM_BYTES || ramBytesCache.size >= MAX_RAM_PAYLOADS)) {
+            val entry = it.next()
+            currentRamBytes -= entry.value.size.toLong()
+            it.remove()
+        }
+        if (currentRamBytes + incoming <= MAX_RAM_BYTES) {
+            ramBytesCache[hash] = bytes
+            currentRamBytes += incoming
+        }
+    }
+
+    private fun removeRamBytesLocked(hash: String) {
+        val prev = ramBytesCache.remove(hash)
+        if (prev != null) {
+            currentRamBytes -= prev.size.toLong()
         }
     }
 
@@ -128,7 +199,9 @@ object TorrentFileCacheStore {
 
     fun hasCachedTorrent(infoHash: String?): Boolean {
         val h = normalizeHash(infoHash) ?: return false
-        if (summaryCache.containsKey(h)) return true
+        synchronized(summaryLock) {
+            if (summaryCache.containsKey(h)) return true
+        }
         synchronized(ramLock) {
             if (ramBytesCache.containsKey(h)) return true
         }
@@ -136,6 +209,9 @@ object TorrentFileCacheStore {
             val f = fileForHash(h)
             if (f != null && f.exists() && f.length() >= 32L) return true
             diskIndex.remove(h)
+            synchronized(diskLock) {
+                diskMeta.remove(h)?.let { trackedDiskBytes = (trackedDiskBytes - it.sizeBytes).coerceAtLeast(0L) }
+            }
         }
         return false
     }
@@ -156,33 +232,115 @@ object TorrentFileCacheStore {
         synchronized(ramLock) {
             ramBytesCache[h]?.let { return it }
         }
-        val f = getCachedFile(h) ?: return null
+        val f = fileForHash(h) ?: return null
+        if (!f.exists()) {
+            diskIndex.remove(h)
+            synchronized(diskLock) {
+                diskMeta.remove(h)?.let { trackedDiskBytes = (trackedDiskBytes - it.sizeBytes).coerceAtLeast(0L) }
+            }
+            return null
+        }
         val bytes = runCatching { f.readBytes() }.getOrNull() ?: return null
         if (bytes.size < 32 || bytes.size > MAX_SINGLE_TORRENT_BYTES) {
             runCatching { f.delete() }
             diskIndex.remove(h)
+            synchronized(diskLock) {
+                diskMeta.remove(h)?.let { trackedDiskBytes = (trackedDiskBytes - it.sizeBytes).coerceAtLeast(0L) }
+            }
             return null
         }
-        // Touch mtime for LRU ordering
-        runCatching { f.setLastModified(System.currentTimeMillis()) }
+        diskIndex.add(h)
+        // Throttle mtime touch so repeated cold-RAM reads don't thrash inode writes
+        val now = System.currentTimeMillis()
+        val prevMtime = synchronized(diskLock) { diskMeta[h]?.lastModifiedMs ?: f.lastModified() }
+        if (now - prevMtime > MTIME_TOUCH_INTERVAL_MS) {
+            runCatching { f.setLastModified(now) }
+            synchronized(diskLock) {
+                val prev = diskMeta[h]
+                val oldSize = prev?.sizeBytes ?: 0L
+                diskMeta[h] = DiskEntryMeta(sizeBytes = bytes.size.toLong(), lastModifiedMs = now)
+                if (prev == null) trackedDiskBytes += bytes.size.toLong()
+                else trackedDiskBytes += (bytes.size.toLong() - oldSize)
+            }
+        }
         synchronized(ramLock) {
-            ramBytesCache[h] = bytes
+            putRamBytesLocked(h, bytes)
         }
         return bytes
     }
 
     fun getCachedSummary(infoHash: String?): CachedTorrentRecord? {
         val h = normalizeHash(infoHash) ?: return null
-        summaryCache[h]?.let { return it }
+        synchronized(summaryLock) {
+            summaryCache[h]?.let { return it }
+        }
         val bytes = getCachedBytes(h) ?: return null
         val parsed = BencodeTorrentParser.parseFullTorrentFile(bytes, expectedInfoHashHex = h) ?: return null
+        val cachedAt = synchronized(diskLock) { diskMeta[h]?.lastModifiedMs }
+            ?.takeIf { it > 0L }
+            ?: System.currentTimeMillis()
         val record = buildRecord(
             infoHash = h,
             parsed = parsed,
             sourceTier = TorrentFetchTier.CACHE,
-            cachedAtMs = getCachedFile(h)?.lastModified()?.takeIf { it > 0L } ?: System.currentTimeMillis()
+            cachedAtMs = cachedAt
         )
-        summaryCache[h] = record
+        synchronized(summaryLock) {
+            summaryCache[h] = record
+        }
+        return record
+    }
+
+    /**
+     * Persists bytes that have ALREADY been parsed & cryptographically verified against [infoHash],
+     * avoiding a duplicate `BencodeTorrentParser.parseFullTorrentFile` + SHA-1 pass.
+     */
+    fun putPreVerifiedTorrentBytes(
+        infoHash: String,
+        rawBytes: ByteArray,
+        parsedMeta: BencodeTorrentParser.ParsedTorrentMeta,
+        sourceTier: TorrentFetchTier
+    ): CachedTorrentRecord? {
+        val h = normalizeHash(infoHash) ?: return null
+        if (rawBytes.size < 32 || rawBytes.size > MAX_SINGLE_TORRENT_BYTES) return null
+
+        synchronized(ramLock) {
+            putRamBytesLocked(h, rawBytes)
+        }
+
+        val now = System.currentTimeMillis()
+        val dir = cacheDir
+        if (dir != null) {
+            synchronized(diskLock) {
+                runCatching {
+                    if (!dir.exists()) dir.mkdirs()
+                    val target = File(dir, "$h.torrent")
+                    val tmp = File(dir, "$h.torrent.tmp")
+                    tmp.writeBytes(rawBytes)
+                    if (!tmp.renameTo(target)) {
+                        target.writeBytes(rawBytes)
+                        tmp.delete()
+                    }
+                    target.setLastModified(now)
+                    diskIndex.add(h)
+                    val prev = diskMeta.put(h, DiskEntryMeta(sizeBytes = rawBytes.size.toLong(), lastModifiedMs = now))
+                    trackedDiskBytes += rawBytes.size.toLong() - (prev?.sizeBytes ?: 0L)
+                    evictLruIfNeededLocked()
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed persisting .torrent cache for $h: ${err.message}")
+                }
+            }
+        }
+
+        val record = buildRecord(
+            infoHash = h,
+            parsed = parsedMeta,
+            sourceTier = sourceTier,
+            cachedAtMs = now
+        )
+        synchronized(summaryLock) {
+            summaryCache[h] = record
+        }
         return record
     }
 
@@ -200,40 +358,7 @@ object TorrentFileCacheStore {
 
         val parsed = BencodeTorrentParser.parseFullTorrentFile(rawBytes, expectedInfoHashHex = h)
             ?: return null
-
-        synchronized(ramLock) {
-            ramBytesCache[h] = rawBytes
-        }
-
-        val dir = cacheDir
-        if (dir != null) {
-            synchronized(diskLock) {
-                runCatching {
-                    if (!dir.exists()) dir.mkdirs()
-                    val target = File(dir, "$h.torrent")
-                    val tmp = File(dir, "$h.torrent.tmp")
-                    tmp.writeBytes(rawBytes)
-                    if (!tmp.renameTo(target)) {
-                        target.writeBytes(rawBytes)
-                        tmp.delete()
-                    }
-                    target.setLastModified(System.currentTimeMillis())
-                    diskIndex.add(h)
-                    evictLruIfNeededLocked(dir)
-                }.onFailure { err ->
-                    Log.w(TAG, "Failed persisting .torrent cache for $h: ${err.message}")
-                }
-            }
-        }
-
-        val record = buildRecord(
-            infoHash = h,
-            parsed = parsed,
-            sourceTier = sourceTier,
-            cachedAtMs = System.currentTimeMillis()
-        )
-        summaryCache[h] = record
-        return record
+        return putPreVerifiedTorrentBytes(h, rawBytes, parsed, sourceTier)
     }
 
     /**
@@ -271,6 +396,8 @@ object TorrentFileCacheStore {
     /**
      * Extracts and persists a standard `.torrent` file from a live `libtorrent4j` `TorrentInfo`
      * once peer `ut_metadata` finishes, so every subsequent play/download/pack inspect starts at 0ms.
+     * Uses a single bulk C++ -> JVM copy (`create_torrent` + `Vectors.byte_vector2bytes`) instead of
+     * millions of byte-by-byte SWIG JNI calls.
      */
     fun saveFromLibtorrentInfo(
         infoHash: String,
@@ -280,10 +407,29 @@ object TorrentFileCacheStore {
     ): CachedTorrentRecord? {
         val h = normalizeHash(infoHash) ?: return null
         if (!torrentInfo.isValid) return null
+
+        // Primary fast path: single bulk C++ -> JVM copy via verified libtorrent4j 2.1.0-39 SWIG API
+        val bulkBytes = runCatching {
+            val atp = org.libtorrent4j.swig.add_torrent_params()
+            atp.set_ti(torrentInfo.swig())
+            val healthyTrackers = VerifiedPublicTrackers.filterHealthyTrackers(extraTrackers).take(24)
+            if (healthyTrackers.isNotEmpty()) {
+                atp.setTrackers(org.libtorrent4j.swig.string_vector(healthyTrackers))
+            }
+            val vec = org.libtorrent4j.swig.libtorrent.write_torrent_file_buf_ex(atp)
+            val raw = org.libtorrent4j.Vectors.byte_vector2bytes(vec)
+            if (raw != null && raw.size in 32..MAX_SINGLE_TORRENT_BYTES) raw else null
+        }.getOrNull()
+
+        if (bulkBytes != null) {
+            putVerifiedTorrentBytes(h, bulkBytes, sourceTier)?.let { return it }
+        }
+
+        // Bounded fallback only for tiny info sections (< 256 KB) if write_torrent_file_buf_ex fails
         return runCatching {
             val span = torrentInfo.swig().get_info_section()
             val spanSize = span.size()
-            if (spanSize in 32L..MAX_SINGLE_TORRENT_BYTES.toLong()) {
+            if (spanSize in 32L..(256L * 1024L)) {
                 val len = spanSize.toInt()
                 val infoBytes = ByteArray(len)
                 for (i in 0 until len) {
@@ -298,15 +444,18 @@ object TorrentFileCacheStore {
     }
 
     fun getAllCachedHashes(): Set<String> {
-        val out = HashSet<String>(diskIndex.size + summaryCache.size)
+        val out = HashSet<String>(diskIndex.size + 16)
         out.addAll(diskIndex)
-        out.addAll(summaryCache.keys)
+        synchronized(summaryLock) { out.addAll(summaryCache.keys) }
         return out
     }
 
     fun clearMemoryIndex() {
-        synchronized(ramLock) { ramBytesCache.clear() }
-        summaryCache.clear()
+        synchronized(ramLock) {
+            ramBytesCache.clear()
+            currentRamBytes = 0L
+        }
+        synchronized(summaryLock) { summaryCache.clear() }
     }
 
     private fun buildRecord(
@@ -343,23 +492,25 @@ object TorrentFileCacheStore {
         out.write(bytes)
     }
 
-    private fun evictLruIfNeededLocked(dir: File) {
-        val files = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".torrent") } ?: return
-        var totalBytes = files.sumOf { it.length() }
-        var totalCount = files.size
+    private fun evictLruIfNeededLocked() {
+        val dir = cacheDir ?: return
+        var totalCount = diskMeta.size
+        var totalBytes = trackedDiskBytes
         if (totalCount <= MAX_DISK_FILES && totalBytes <= MAX_DISK_BYTES) return
 
-        val oldestFirst = files.sortedBy { it.lastModified() }
-        for (f in oldestFirst) {
+        val oldestFirst = diskMeta.entries.sortedBy { it.value.lastModifiedMs }
+        for ((h, meta) in oldestFirst) {
             if (totalCount <= MAX_DISK_FILES - 20 && totalBytes <= (MAX_DISK_BYTES * 80 / 100)) break
-            val len = f.length()
-            val h = f.name.removeSuffix(".torrent").lowercase(Locale.US)
-            if (f.delete()) {
+            val f = File(dir, "$h.torrent")
+            if (!f.exists() || f.delete()) {
+                diskMeta.remove(h)
                 diskIndex.remove(h)
-                summaryCache.remove(h)
+                synchronized(summaryLock) { summaryCache.remove(h) }
+                synchronized(ramLock) { removeRamBytesLocked(h) }
                 totalCount--
-                totalBytes -= len
+                totalBytes = (totalBytes - meta.sizeBytes).coerceAtLeast(0L)
             }
         }
+        trackedDiskBytes = totalBytes
     }
 }

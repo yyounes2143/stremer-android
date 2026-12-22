@@ -46,10 +46,65 @@ class DiscoverSearchEngine(
 
     private val discoverCache = ConcurrentHashMap<String, CacheEntry<DiscoverPageResult>>()
     private val searchCache = ConcurrentHashMap<String, CacheEntry<List<MediaItem>>>()
+    private val suggestionsCache = ConcurrentHashMap<String, CacheEntry<List<MediaItem>>>()
+    private val justWatchSearchCache = ConcurrentHashMap<String, CacheEntry<List<MediaItem>>>()
+    private val imdbSuggestCache = ConcurrentHashMap<String, CacheEntry<List<MediaItem>>>()
+    private val parsedManifestCache = ConcurrentHashMap<String, StremioManifest>()
 
     fun clearCaches() {
         discoverCache.clear()
         searchCache.clear()
+        suggestionsCache.clear()
+        justWatchSearchCache.clear()
+        imdbSuggestCache.clear()
+        parsedManifestCache.clear()
+    }
+
+    private fun getOrParseManifest(addon: InstalledAddonEntity): StremioManifest? {
+        val raw = addon.manifestJson
+        val key = "${addon.baseUrl}|${raw.length}|${raw.hashCode()}"
+        parsedManifestCache[key]?.let { return it }
+        val parsed = runCatching {
+            json.decodeFromString<StremioManifest>(raw)
+        }.getOrNull() ?: return null
+        parsedManifestCache.putBounded(key, parsed, 48)
+        return parsed
+    }
+
+    private suspend fun cachedJustWatchSearch(
+        query: String,
+        typeFilter: String?,
+        timeoutMs: Long
+    ): List<MediaItem> {
+        val key = "${query.lowercase(Locale.US)}|${typeFilter ?: "all"}"
+        justWatchSearchCache[key]?.takeIf { !isExpired(it.timestampMs, SUGGESTIONS_CACHE_TTL_MS) }?.let {
+            return it.value
+        }
+        val items = withTimeoutOrNull(timeoutMs) {
+            justWatchClient.search(query, typeFilter, limit = 24)
+        }.orEmpty()
+        if (items.isNotEmpty()) {
+            justWatchSearchCache.putBounded(key, CacheEntry(System.currentTimeMillis(), items), 32)
+        }
+        return items
+    }
+
+    private suspend fun cachedImdbSuggestions(
+        query: String,
+        typeFilter: String?,
+        timeoutMs: Long
+    ): List<MediaItem> {
+        val key = "${query.lowercase(Locale.US)}|${typeFilter ?: "all"}"
+        imdbSuggestCache[key]?.takeIf { !isExpired(it.timestampMs, SUGGESTIONS_CACHE_TTL_MS) }?.let {
+            return it.value
+        }
+        val items = withTimeoutOrNull(timeoutMs) {
+            stremioClient.fetchImdbSuggestions(query, typeFilter).getOrElse { emptyList() }
+        }.orEmpty()
+        if (items.isNotEmpty()) {
+            imdbSuggestCache.putBounded(key, CacheEntry(System.currentTimeMillis(), items), 32)
+        }
+        return items
     }
 
     // -------------------------------------------------------------------------
@@ -63,6 +118,11 @@ class DiscoverSearchEngine(
         val clean = query.trim()
         if (clean.length < 2) return@withContext emptyList()
 
+        val cacheKey = "${clean.lowercase(Locale.US)}|${typeFilter ?: "all"}"
+        suggestionsCache[cacheKey]?.takeIf { !isExpired(it.timestampMs, SUGGESTIONS_CACHE_TTL_MS) }?.let {
+            return@withContext it.value
+        }
+
         val isArabic = ArabicSearchResolver.containsArabic(clean)
         val localAliases = if (isArabic) ArabicSearchResolver.matchLocalAliases(clean, typeFilter) else emptyList()
         val labelMap = LinkedHashMap<String, String>()
@@ -73,26 +133,20 @@ class DiscoverSearchEngine(
         val buckets = coroutineScope {
             val jobs = mutableListOf<kotlinx.coroutines.Deferred<List<MediaItem>>>()
 
-            // Primary (~30ms): JustWatch native multilingual search (Arabic + English + Turkish + Korean)
+            // Primary (~30ms): JustWatch native multilingual search (populates shared 24-item cache for streamSearch!)
             jobs += async {
-                withTimeoutOrNull(2_400L) {
-                    justWatchClient.search(clean, typeFilter, limit = 8)
-                }.orEmpty()
+                cachedJustWatchSearch(clean, typeFilter, timeoutMs = 2_400L)
             }
 
             // Parallel (~150ms): IMDb Suggest (English direct OR instant local Arabic alias match)
             if (!isArabic) {
                 jobs += async {
-                    withTimeoutOrNull(2_000L) {
-                        stremioClient.fetchImdbSuggestions(clean, typeFilter).getOrElse { emptyList() }
-                    }.orEmpty()
+                    cachedImdbSuggestions(clean, typeFilter, timeoutMs = 2_000L)
                 }
             } else {
                 localAliases.take(2).forEach { alias ->
                     jobs += async {
-                        withTimeoutOrNull(2_000L) {
-                            stremioClient.fetchImdbSuggestions(alias.englishTitle, typeFilter).getOrElse { emptyList() }
-                        }.orEmpty()
+                        cachedImdbSuggestions(alias.englishTitle, typeFilter, timeoutMs = 2_000L)
                     }
                 }
             }
@@ -100,11 +154,15 @@ class DiscoverSearchEngine(
         }
 
         val primaryMatch = localAliases.firstOrNull()?.englishTitle ?: clean
-        mergeAndRankSearchItems(
+        val ranked = mergeAndRankSearchItems(
             primaryQuery = primaryMatch,
             arabicLabels = labelMap,
             buckets = buckets
         ).take(8)
+        if (ranked.isNotEmpty()) {
+            suggestionsCache.putBounded(cacheKey, CacheEntry(System.currentTimeMillis(), ranked), 32)
+        }
+        ranked
     }
 
     // -------------------------------------------------------------------------
@@ -158,11 +216,9 @@ class DiscoverSearchEngine(
         coroutineScope {
             val wave1Jobs = mutableListOf<kotlinx.coroutines.Job>()
 
-            // 1A) JustWatch native multilingual GraphQL search (~35ms — handles Arabic & English natively!)
+            // 1A) JustWatch native multilingual GraphQL search (~35ms — reuses 60s autocomplete cache!)
             wave1Jobs += launch {
-                val jwItems = withTimeoutOrNull(3_200L) {
-                    justWatchClient.search(clean, typeFilter, limit = 24)
-                }.orEmpty()
+                val jwItems = cachedJustWatchSearch(clean, typeFilter, timeoutMs = 3_200L)
                 if (jwItems.isNotEmpty()) {
                     if (isArabic) {
                         synchronized(mergedLock) {
@@ -193,9 +249,7 @@ class DiscoverSearchEngine(
                 val localTerms = synchronized(mergedLock) { resolvedEnglishList.toList() }
                 localTerms.take(2).forEach { enTerm ->
                     wave1Jobs += launch {
-                        val imdbItems = withTimeoutOrNull(2_400L) {
-                            stremioClient.fetchImdbSuggestions(enTerm, typeFilter).getOrElse { emptyList() }
-                        }.orEmpty()
+                        val imdbItems = cachedImdbSuggestions(enTerm, typeFilter, timeoutMs = 2_400L)
                         if (imdbItems.isNotEmpty()) {
                             val snap = ingestAndSnapshot(imdbItems, enTerm)
                             send(
@@ -240,33 +294,33 @@ class DiscoverSearchEngine(
                                 )
                             )
                         }
-                        newTerms.take(2).forEach { enTerm ->
-                            val imdbItems = withTimeoutOrNull(2_200L) {
-                                stremioClient.fetchImdbSuggestions(enTerm, typeFilter).getOrElse { emptyList() }
-                            }.orEmpty()
-                            if (imdbItems.isNotEmpty()) {
-                                val snap = ingestAndSnapshot(
-                                    imdbItems,
-                                    synchronized(mergedLock) { resolvedEnglishList.firstOrNull() ?: clean }
-                                )
-                                send(
-                                    ProgressiveSearchUpdate(
-                                        query = clean,
-                                        items = snap,
-                                        isComplete = false,
-                                        resolvedArabicQueries = synchronized(mergedLock) { resolvedEnglishList.distinct() }
-                                    )
-                                )
+                        // Fetch up to 2 newly bridged English titles in parallel instead of serially!
+                        val extraImdbJobs = newTerms.take(2).map { enTerm ->
+                            async {
+                                cachedImdbSuggestions(enTerm, typeFilter, timeoutMs = 2_200L)
                             }
+                        }
+                        val mergedExtraImdb = extraImdbJobs.awaitAll().flatten()
+                        if (mergedExtraImdb.isNotEmpty()) {
+                            val snap = ingestAndSnapshot(
+                                mergedExtraImdb,
+                                synchronized(mergedLock) { resolvedEnglishList.firstOrNull() ?: clean }
+                            )
+                            send(
+                                ProgressiveSearchUpdate(
+                                    query = clean,
+                                    items = snap,
+                                    isComplete = false,
+                                    resolvedArabicQueries = synchronized(mergedLock) { resolvedEnglishList.distinct() }
+                                )
+                            )
                         }
                     }
                 }
             } else {
                 // 1B) English/Latin: IMDb Suggest + Cinemeta Movie & Series in parallel
                 wave1Jobs += launch {
-                    val imdbItems = withTimeoutOrNull(2_500L) {
-                        stremioClient.fetchImdbSuggestions(clean, typeFilter).getOrElse { emptyList() }
-                    }.orEmpty()
+                    val imdbItems = cachedImdbSuggestions(clean, typeFilter, timeoutMs = 2_500L)
                     if (imdbItems.isNotEmpty()) {
                         val snap = ingestAndSnapshot(imdbItems, clean)
                         send(ProgressiveSearchUpdate(query = clean, items = snap, isComplete = false))
@@ -321,9 +375,7 @@ class DiscoverSearchEngine(
         val extraCatalogs = enabledAddons
             .filterNot { it.addonId == "com.linvo.cinemeta" || it.baseUrl.contains("cinemeta", ignoreCase = true) }
             .flatMap { addon ->
-                val manifest = runCatching {
-                    json.decodeFromString<StremioManifest>(addon.manifestJson)
-                }.getOrNull() ?: return@flatMap emptyList()
+                val manifest = getOrParseManifest(addon) ?: return@flatMap emptyList()
 
                 manifest.catalogs
                     .filter { cat -> cat.supportsSearch && (typeFilter == null || cat.type == typeFilter) }
@@ -602,5 +654,6 @@ class DiscoverSearchEngine(
         private const val KITSU_BASE_URL = "https://anime-kitsu.strem.fun"
         private const val DISCOVER_CACHE_TTL_MS = 10 * 60 * 1000L // 10 minutes
         private const val SEARCH_CACHE_TTL_MS = 5 * 60 * 1000L    // 5 minutes
+        private const val SUGGESTIONS_CACHE_TTL_MS = 60 * 1000L   // 60 seconds
     }
 }

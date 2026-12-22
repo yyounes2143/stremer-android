@@ -50,6 +50,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -150,6 +151,7 @@ class MainActivity : ComponentActivity() {
                 StreamerTheme {
                     StreamerRootApp(
                         repository = repository,
+                        currentPrefs = prefs,
                         useNavRail = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact,
                         pendingStremioLink = pendingLink,
                         onConsumedStremioLink = { pendingAddonLink.value = null }
@@ -175,6 +177,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private val BTIH_REGEX = Regex("btih:([a-fA-F0-9]{40})")
+
 private data class TopLevelNavItem(
     val label: String,
     val selectedIcon: ImageVector,
@@ -186,6 +190,7 @@ private data class TopLevelNavItem(
 @Composable
 private fun StreamerRootApp(
     repository: com.streamer.android.data.repository.StreamerRepository,
+    currentPrefs: UserPreferences,
     useNavRail: Boolean,
     pendingStremioLink: String?,
     onConsumedStremioLink: () -> Unit
@@ -225,7 +230,6 @@ private fun StreamerRootApp(
     val coroutineScope = rememberCoroutineScope()
 
     val storagePromptState by repository.storagePromptState.collectAsStateWithLifecycle()
-    val currentPrefs by repository.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
 
     // Check download folder write permission on fresh launch / update
     LaunchedEffect(Unit) {
@@ -293,13 +297,15 @@ private fun StreamerRootApp(
     }
 
     val downloadsTabLabel = if (strings.isArabic) "التنزيلات" else "Downloads"
-    val topLevelItems = listOf(
-        TopLevelNavItem(strings.navHome, Icons.Filled.Home, Icons.Outlined.Home, HomeRoute, "nav_home"),
-        TopLevelNavItem(strings.navDiscover, Icons.Filled.Search, Icons.Outlined.Search, DiscoverRoute, "nav_discover"),
-        TopLevelNavItem(strings.navLibrary, Icons.Filled.Bookmarks, Icons.Outlined.Bookmarks, LibraryRoute, "nav_library"),
-        TopLevelNavItem(downloadsTabLabel, Icons.Filled.Download, Icons.Outlined.Download, DownloadsRoute, "nav_downloads"),
-        TopLevelNavItem(strings.navSettings, Icons.Filled.Settings, Icons.Outlined.Settings, SettingsRoute, "nav_settings")
-    )
+    val topLevelItems = remember(strings, downloadsTabLabel) {
+        listOf(
+            TopLevelNavItem(strings.navHome, Icons.Filled.Home, Icons.Outlined.Home, HomeRoute, "nav_home"),
+            TopLevelNavItem(strings.navDiscover, Icons.Filled.Search, Icons.Outlined.Search, DiscoverRoute, "nav_discover"),
+            TopLevelNavItem(strings.navLibrary, Icons.Filled.Bookmarks, Icons.Outlined.Bookmarks, LibraryRoute, "nav_library"),
+            TopLevelNavItem(downloadsTabLabel, Icons.Filled.Download, Icons.Outlined.Download, DownloadsRoute, "nav_downloads"),
+            TopLevelNavItem(strings.navSettings, Icons.Filled.Settings, Icons.Outlined.Settings, SettingsRoute, "nav_settings")
+        )
+    }
 
     val showTopLevelChrome = currentDest?.let { dest ->
         dest.hasRoute<HomeRoute>() ||
@@ -449,7 +455,7 @@ private fun StreamerRootApp(
                             onResumeHistory = { entry ->
                                 val isMagnet = entry.streamUrl.startsWith("magnet:", ignoreCase = true)
                                 val hashFromMagnet = if (isMagnet) {
-                                    Regex("btih:([a-fA-F0-9]{40})").find(entry.streamUrl)?.groupValues?.getOrNull(1)
+                                    BTIH_REGEX.find(entry.streamUrl)?.groupValues?.getOrNull(1)
                                 } else null
                                 repository.startPlaybackSession(
                                     com.streamer.android.data.model.PlaybackSession(
@@ -499,7 +505,7 @@ private fun StreamerRootApp(
                             onResumeHistory = { entry ->
                                 val isMagnet = entry.streamUrl.startsWith("magnet:", ignoreCase = true)
                                 val hashFromMagnet = if (isMagnet) {
-                                    Regex("btih:([a-fA-F0-9]{40})").find(entry.streamUrl)?.groupValues?.getOrNull(1)
+                                    BTIH_REGEX.find(entry.streamUrl)?.groupValues?.getOrNull(1)
                                 } else null
                                 repository.startPlaybackSession(
                                     com.streamer.android.data.model.PlaybackSession(

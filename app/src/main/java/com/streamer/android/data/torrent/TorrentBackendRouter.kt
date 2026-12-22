@@ -58,6 +58,7 @@ class TorrentBackendRouter(
 
     @Volatile private var activeRouterJob: Job? = null
     @Volatile private var mirrorJob: Job? = null
+    @Volatile private var idleCleanupJob: Job? = null
     @Volatile private var activeTorrServeHash: String? = null
     @Volatile private var activeTorrServeUrl: String? = null
     @Volatile private var activeRequestKey: String? = null
@@ -117,7 +118,7 @@ class TorrentBackendRouter(
      * Ensures the appropriate torrent backend is ready while strictly honoring user mode locks:
      * - BUILTIN_ONLY: strictly prewarms libtorrent4j ONLY and stops Webtor-Core if running.
      * - EMBEDDED_TORRSERVE: strictly starts Webtor-Core ONLY and shuts down idle libtorrent4j.
-     * - AUTO: starts Webtor-Core v2.0 first, falling back to prewarming libtorrent4j if unavailable.
+     * - AUTO: prewarms ONLY the primary preferred backend (never boots both engines simultaneously!).
      */
     suspend fun ensureEmbeddedOrExternalReady(applyAutoTune: Boolean = true): TorrServerStatus {
         val mode = runCatching { engineModeProvider() }.getOrDefault(TorrentEngineMode.BUILTIN_ONLY)
@@ -151,9 +152,19 @@ class TorrentBackendRouter(
             }
 
             TorrentEngineMode.AUTO -> {
-                // Prewarm Rasterbar 2.0 DHT in background for instant cold-magnet starts,
-                // while also ensuring Webtor-Core v3.0 is ready for 0ms cached .torrent plays!
-                (builtinBackend as? TorrentStreamingEngine)?.prewarmSession()
+                // Single-engine prewarm: boot ONLY the primary default engine (libtorrent Rasterbar 2.0 for
+                // cold magnets). Webtor-Core v3.0 starts lazily ONLY when a cached `.torrent` is played
+                // or if Rasterbar is unavailable — eliminating dual-engine RAM/UDP boot!
+                if (runCatching { builtinBackend.isAvailable() }.getOrDefault(true)) {
+                    (builtinBackend as? TorrentStreamingEngine)?.prewarmSession()
+                    val status = TorrServerStatus(
+                        isAvailable = embeddedTorrServer?.isProcessAlive() == true,
+                        baseUrl = embeddedTorrServer?.baseUrl ?: TorrServerClient.DEFAULT_TORRSERVE_URL,
+                        errorMessage = "سيُستخدم محرك Rasterbar 2.0 تلقائياً (Webtor يعمل عند الحاجة)."
+                    )
+                    _torrServerStatus.value = status
+                    return status
+                }
                 val embedded = embeddedTorrServer?.ensureRunning(applyAutoTune = applyAutoTune)
                 if (embedded != null) {
                     _torrServerStatus.value = embedded
@@ -454,10 +465,8 @@ class TorrentBackendRouter(
         displayName: String,
         onPackDiscovered: ((String, List<TorrentPackFile>) -> Unit)?
     ): Boolean {
-        builtinBackend.stopStreamSync()
-        // Strictly kill any idle libtorrent4j DHT/UDP session (e.g. left over from Tier-2 peer `.torrent` rescue)
-        // so Webtor-Core / TorrServe NEVER fights a second BitTorrent engine over NAT/UDP sockets!
-        (builtinBackend as? TorrentStreamingEngine)?.shutdownIfIdle()
+        idleCleanupJob?.cancel()
+        idleCleanupJob = null
         _activeEngineId.value = engineId
 
         val uploadUnsupported = torrServerClient.isUploadKnownUnsupported(baseUrl, serverVersion)
@@ -492,7 +501,7 @@ class TorrentBackendRouter(
         )
 
         // Upload verified `.torrent` directly via `/torrent/upload` only when server supports it;
-        // skips wasted 404 round-trips on Webtor-Core v1.0 immediately!
+        // skips wasted 404 round-trips on Webtor-Core v1.0/v2.0 immediately while keeping v3.0 upload active!
         val addResult = torrServerClient.addTorrentPreferringFileWithMode(
             rawBaseUrl = baseUrl,
             magnetOrHash = richMagnet,
@@ -520,7 +529,7 @@ class TorrentBackendRouter(
         // When resolving a pure magnet link, wait cleanly for DHT/tracker/HTTPS mirror metadata
         // while streaming live peer/seed counts to the UI (exits immediately the millisecond metadata arrives).
         val needsLiveMagnetMeta = latestInfo.files.isEmpty() && !(added.usedTorrentUpload && cachedTargetVideo != null)
-        val maxMetaTicks = if (needsLiveMagnetMeta) 100 else 0 // 100 * 250ms = 25s max for pure magnets
+        val maxMetaTicks = if (needsLiveMagnetMeta) 100 else 0 // 6*100ms + 94*250ms = ~24.1s max for pure magnets
         while (latestInfo.files.isEmpty() && waitTicks < maxMetaTicks && scope.isActive) {
             delay(if (waitTicks < 6) 100L else 250L)
             torrServerClient.getTorrentStats(baseUrl, effectiveHash)?.let { latestInfo = it }
@@ -566,10 +575,13 @@ class TorrentBackendRouter(
             ?: cachedTargetVideo?.length
             ?: latestInfo.torrentSize
 
-        // For external TorrServer MatriX (and future v2 Webtor-Core), trigger bounded head+tail RAM preload
-        // (max 280ms headstart) before emitting Ready. Skip completely on embedded Webtor-Core v1.0 where
-        // `&preload` spawns a competing blocking reader fighting `&play`!
-        val shouldTriggerPreload = engineId != BACKEND_EMBEDDED_TORRSERVE || !uploadUnsupported
+        // For external TorrServer MatriX only, trigger bounded head+tail RAM preload (max 280ms headstart)
+        // and cancel explicitly on timeout so no orphan request races `&play`.
+        // Skip completely on ALL embedded Webtor-Core versions (`1.0`/`2.0`/`3.0`+): Webtor-Core v3.0 already
+        // auto-pins Piece 0 + Piece 1 + Tail on offset-0 `/stream` open (go-webtor-engine/engine.go:815-825).
+        val isEmbeddedWebtor = engineId == BACKEND_EMBEDDED_TORRSERVE &&
+            (uploadUnsupported || torrServerClient.isEmbeddedWebtorCore(serverVersion))
+        val shouldTriggerPreload = !isEmbeddedWebtor
         if (shouldTriggerPreload) {
             val preloadDeferred = scope.async {
                 runCatching {
@@ -582,8 +594,11 @@ class TorrentBackendRouter(
                     )
                 }
             }
-            withTimeoutOrNull(PRELOAD_HEADSTART_MS) {
+            val finished = withTimeoutOrNull(PRELOAD_HEADSTART_MS) {
                 preloadDeferred.await()
+            }
+            if (finished == null) {
+                preloadDeferred.cancel()
             }
         }
 
@@ -605,6 +620,14 @@ class TorrentBackendRouter(
             progressPercent = computePreloadPercent(latestInfo)
         )
         _state.value = initialReady
+
+        // Release any idle libtorrent4j DHT/UDP session asynchronously AFTER emitting Ready
+        // so synchronous DHT save + C++ teardown never delays stream startup!
+        idleCleanupJob = scope.launch {
+            if (_activeEngineId.value == engineId && activeTorrServeHash == effectiveHash) {
+                (builtinBackend as? TorrentStreamingEngine)?.shutdownIfIdle()
+            }
+        }
 
         mirrorJob?.cancel()
         mirrorJob = scope.launch {
@@ -668,13 +691,8 @@ class TorrentBackendRouter(
         displayName: String,
         onPackDiscovered: ((String, List<TorrentPackFile>) -> Unit)?
     ) {
-        dropTorrServeActiveIfAny()
-        // Release any idle embedded Webtor-Core JNI session so libtorrent4j owns 100% of UDP/NAT sockets!
-        embeddedTorrServer?.let { emb ->
-            if (emb.isProcessAlive()) {
-                runCatching { emb.stopSafely() }
-            }
-        }
+        idleCleanupJob?.cancel()
+        idleCleanupJob = null
         _activeEngineId.value = builtinBackend.id
 
         mirrorJob?.cancel()
@@ -692,6 +710,16 @@ class TorrentBackendRouter(
             displayName = displayName,
             onPackDiscovered = onPackDiscovered
         )
+
+        // Release any idle embedded Webtor-Core JNI session asynchronously off the startup critical path
+        // (stopActiveBackendInternal already dropped any active torrent hash).
+        embeddedTorrServer?.let { emb ->
+            idleCleanupJob = scope.launch {
+                if (_activeEngineId.value == builtinBackend.id && activeTorrServeHash == null && emb.isProcessAlive()) {
+                    runCatching { emb.stopSafely() }
+                }
+            }
+        }
     }
 
     fun stopAndCleanup() {
@@ -716,6 +744,8 @@ class TorrentBackendRouter(
 
     private suspend fun stopActiveBackendInternal(clearRequestKey: Boolean) {
         if (clearRequestKey) activeRequestKey = null
+        idleCleanupJob?.cancel()
+        idleCleanupJob = null
         mirrorJob?.cancelAndJoin()
         mirrorJob = null
         dropTorrServeActiveIfAny()

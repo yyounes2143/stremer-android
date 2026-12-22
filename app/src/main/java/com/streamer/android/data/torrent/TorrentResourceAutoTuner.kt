@@ -57,9 +57,14 @@ data class TorrentAutoResourceProfile(
 object TorrentResourceAutoTuner {
 
     private const val MB = 1024L * 1024L
+    private const val MIN_RING_CACHE_BYTES = 16L * MB
+    private const val MAX_RING_CACHE_BYTES = 96L * MB
+    @Volatile
+    private var cachedTotalRamGb: Double? = null
 
     fun detectTotalRamGb(context: Context): Double {
-        return runCatching {
+        cachedTotalRamGb?.let { if (it > 0.0) return it }
+        val resolved = runCatching {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                 ?: return@runCatching 6.0
             val mi = ActivityManager.MemoryInfo()
@@ -70,6 +75,17 @@ object TorrentResourceAutoTuner {
                 6.0
             }
         }.getOrDefault(6.0)
+        cachedTotalRamGb = resolved
+        return resolved
+    }
+
+    private fun clampRingCacheToHeap(desiredBytes: Long, maxHeapBytes: Long): Long {
+        val heapBudget = if (maxHeapBytes > 0L) {
+            (maxHeapBytes / 6L).coerceIn(MIN_RING_CACHE_BYTES, MAX_RING_CACHE_BYTES)
+        } else {
+            MAX_RING_CACHE_BYTES
+        }
+        return desiredBytes.coerceIn(MIN_RING_CACHE_BYTES, heapBudget)
     }
 
     fun resolve(
@@ -89,7 +105,8 @@ object TorrentResourceAutoTuner {
     fun resolveForRamGb(
         totalRamGb: Double,
         isTurboActive: Boolean = true,
-        isMetered: Boolean = false
+        isMetered: Boolean = false,
+        maxHeapBytes: Long = Runtime.getRuntime().maxMemory()
     ): TorrentAutoResourceProfile {
         val base = when {
             totalRamGb <= 4.5 -> TorrentAutoResourceProfile(
@@ -101,7 +118,7 @@ object TorrentResourceAutoTuner {
                 rasterbarStreamConnectionSpeed = 180,
                 rasterbarStreamDiskQueueBytes = (12L * MB).toInt(),
                 rasterbarStreamOutQueue = 3000,
-                rasterbarStreamRingCacheBytes = 64L * MB,
+                rasterbarStreamRingCacheBytes = clampRingCacheToHeap(32L * MB, maxHeapBytes),
                 rasterbarBulkConnections = 220,
                 rasterbarBulkConnectionSpeed = 220,
                 rasterbarBulkDiskQueueBytes = (16L * MB).toInt(),
@@ -121,7 +138,7 @@ object TorrentResourceAutoTuner {
                 rasterbarStreamConnectionSpeed = 220,
                 rasterbarStreamDiskQueueBytes = (16L * MB).toInt(),
                 rasterbarStreamOutQueue = 3500,
-                rasterbarStreamRingCacheBytes = 128L * MB,
+                rasterbarStreamRingCacheBytes = clampRingCacheToHeap(64L * MB, maxHeapBytes),
                 rasterbarBulkConnections = 380,
                 rasterbarBulkConnectionSpeed = 280,
                 rasterbarBulkDiskQueueBytes = (24L * MB).toInt(),
@@ -141,7 +158,7 @@ object TorrentResourceAutoTuner {
                 rasterbarStreamConnectionSpeed = 260,
                 rasterbarStreamDiskQueueBytes = (24L * MB).toInt(),
                 rasterbarStreamOutQueue = 4000,
-                rasterbarStreamRingCacheBytes = 192L * MB,
+                rasterbarStreamRingCacheBytes = clampRingCacheToHeap(96L * MB, maxHeapBytes),
                 rasterbarBulkConnections = 480,
                 rasterbarBulkConnectionSpeed = 320,
                 rasterbarBulkDiskQueueBytes = (32L * MB).toInt(),
@@ -155,12 +172,19 @@ object TorrentResourceAutoTuner {
 
         if (isTurboActive) return base
 
-        // Data Saver / slow metered cellular: preserve smooth playback while reducing radio/battery overhead
+        // Data Saver / slow metered cellular: preserve smooth playback while reducing RAM, radio & battery overhead
         val connScale = if (isMetered) 0.60 else 0.55
+        val scaledWebtorCacheMb = ((base.webtorCacheBytes / MB) * 0.65).toLong().coerceAtLeast(64L)
+        val scaledRingBytes = clampRingCacheToHeap(
+            (base.rasterbarStreamRingCacheBytes / 2L).coerceAtLeast(MIN_RING_CACHE_BYTES),
+            maxHeapBytes
+        )
         return base.copy(
+            webtorCacheBytes = scaledWebtorCacheMb * MB,
             webtorConnectionsLimit = (base.webtorConnectionsLimit * connScale).toInt().coerceIn(80, 160),
             rasterbarStreamConnections = (base.rasterbarStreamConnections * connScale).toInt().coerceIn(100, 200),
             rasterbarStreamConnectionSpeed = (base.rasterbarStreamConnectionSpeed * 0.55).toInt().coerceIn(60, 140),
+            rasterbarStreamRingCacheBytes = scaledRingBytes,
             rasterbarBulkConnections = (base.rasterbarBulkConnections * connScale).toInt().coerceIn(120, 240),
             rasterbarBulkConnectionSpeed = (base.rasterbarBulkConnectionSpeed * 0.55).toInt().coerceIn(70, 160),
             aioThreads = base.aioThreads.coerceAtMost(4),

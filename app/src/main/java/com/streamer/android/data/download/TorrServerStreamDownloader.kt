@@ -212,7 +212,10 @@ class TorrServerStreamDownloader(
                                     }
                                     bos.flush()
                                 }
-                                fos.fd.sync()
+                                val isDone = effectiveTotal <= 0L || downloaded >= effectiveTotal
+                                if (isDone && isActive) {
+                                    fos.fd.sync()
+                                }
                             }
                             effectiveTotal <= 0L || downloaded >= effectiveTotal
                         }

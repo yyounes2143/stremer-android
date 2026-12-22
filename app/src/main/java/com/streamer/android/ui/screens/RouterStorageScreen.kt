@@ -775,6 +775,29 @@ private fun RouterFileBrowserTab(
             }
 
             else -> {
+                val videoPathsWithSubs = remember(state.items) {
+                    val subtitleFiles = state.items.filter { it.isSubtitle }
+                    if (subtitleFiles.isEmpty()) {
+                        emptySet()
+                    } else {
+                        val videoFiles = state.items.filter { it.isVideo }
+                        val singleVideo = videoFiles.size == 1
+                        val subBases = subtitleFiles.map { it.baseNameWithoutExtension.lowercase(java.util.Locale.US) }
+                        buildSet(videoFiles.size) {
+                            for (video in videoFiles) {
+                                val vBase = video.baseNameWithoutExtension.lowercase(java.util.Locale.US)
+                                val hasMatch = singleVideo || subBases.any { subBase ->
+                                    subBase == vBase ||
+                                        subBase.startsWith("$vBase.") ||
+                                        subBase.startsWith("$vBase ") ||
+                                        subBase.startsWith("${vBase}_") ||
+                                        subBase.startsWith("$vBase-")
+                                }
+                                if (hasMatch) add(video.fullPath)
+                            }
+                        }
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
@@ -786,9 +809,7 @@ private fun RouterFileBrowserTab(
                         items = displayedItems,
                         key = { "${it.isDirectory}:${it.fullPath}" }
                     ) { item ->
-                        val hasSidecarSub = remember(item.fullPath, state.items) {
-                            item.isVideo && RouterPathUtils.findMatchingSubtitles(item, state.items).isNotEmpty()
-                        }
+                        val hasSidecarSub = item.isVideo && item.fullPath in videoPathsWithSubs
                         val progress = remember(item.fullPath, state.watchProgressByMediaId, state.protocol, configHost) {
                             if (item.isVideo) {
                                 state.watchProgressByMediaId[item.stableMediaId(state.protocol, configHost)]

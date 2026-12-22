@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -117,7 +116,7 @@ fun HomeScreen(
             .testTag("home_screen"),
         contentPadding = PaddingValues(bottom = 28.dp)
     ) {
-        item(key = "home_hero") {
+        item(key = "home_hero", contentType = "hero") {
             val successState = uiState as? HomeCatalogUiState.Success
             Box {
                 HeroBannerSection(
@@ -218,14 +217,19 @@ fun HomeScreen(
 
         // 1) Continue Watching
         if (continueItems.isNotEmpty()) {
-            item(key = "home_continue_watching") {
+            item(key = "home_continue_watching", contentType = "continue_watching") {
+                val uniqueContinueItems = remember(continueItems) { continueItems.distinctBy { it.key } }
                 Spacer(modifier = Modifier.height(22.dp))
                 SectionHeader(title = strings.continueWatching, subtitle = strings.continueWatchingSub)
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(continueItems, key = { it.key }) { item ->
+                    items(
+                        items = uniqueContinueItems,
+                        key = { it.key },
+                        contentType = { "continue_card" }
+                    ) { item ->
                         val previewEntry = item.toWatchHistoryPreview()
                         ContinueWatchingCard(
                             entry = previewEntry,
@@ -262,7 +266,7 @@ fun HomeScreen(
         }
 
         // 2) Collapsible Library New Episodes Section (Only Unwatched New Episodes of Followed Series & Anime)
-        item(key = "home_library_updates") {
+        item(key = "home_library_updates", contentType = "library_updates") {
             Spacer(modifier = Modifier.height(18.dp))
             CollapsibleLibraryNewEpisodesSection(
                 isArabic = isAr,
@@ -280,7 +284,7 @@ fun HomeScreen(
         }
 
         // 3) Collapsible Last 24h Anime Episodes Section + "View More" -> 60-day searchable release archive
-        item(key = "home_today_anime") {
+        item(key = "home_today_anime", contentType = "today_anime") {
             Spacer(modifier = Modifier.height(18.dp))
             CollapsibleTodayAnimeSection(
                 isArabic = isAr,
@@ -296,7 +300,7 @@ fun HomeScreen(
 
         when (val state = uiState) {
             is HomeCatalogUiState.Loading -> {
-                item(key = "home_loading") {
+                item(key = "home_loading", contentType = "loading") {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -319,7 +323,7 @@ fun HomeScreen(
             }
 
             is HomeCatalogUiState.Error -> {
-                item(key = "home_error") {
+                item(key = "home_error", contentType = "error") {
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -361,10 +365,12 @@ fun HomeScreen(
             }
 
             is HomeCatalogUiState.Success -> {
-                itemsIndexed(
-                    items = state.sections,
-                    key = { secIdx, section -> "sec_${secIdx}_${section.id}" }
-                ) { _, section ->
+                val uniqueSections = state.sections.distinctBy { "${it.addonName}:${it.type}:${it.id}" }
+                items(
+                    items = uniqueSections,
+                    key = { section -> "sec_${section.addonName}_${section.type}_${section.id}" },
+                    contentType = { "catalog_section" }
+                ) { section ->
                     Spacer(modifier = Modifier.height(24.dp))
                     val localizedTitle = if (strings.isArabic) {
                         when {
@@ -381,14 +387,18 @@ fun HomeScreen(
                         title = localizedTitle,
                         subtitle = section.addonName
                     )
+                    val uniqueItems = remember(section.items) {
+                        section.items.distinctBy { "${it.sourceAddonUrl}:${it.type}:${it.id}" }
+                    }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        itemsIndexed(
-                            items = section.items,
-                            key = { idx, item -> "home_${section.id}_${idx}_${item.type}_${item.id}" }
-                        ) { _, item ->
+                        items(
+                            items = uniqueItems,
+                            key = { item -> "home_${section.addonName}_${section.id}_${item.sourceAddonUrl}_${item.type}_${item.id}" },
+                            contentType = { "poster_card" }
+                        ) { item ->
                             MediaPosterCard(
                                 item = item,
                                 onClick = { onMediaClick(item) }
@@ -676,15 +686,19 @@ private fun CollapsibleLibraryNewEpisodesSection(
                     }
 
                     else -> {
+                        val uniqueUpdates = remember(updates) {
+                            updates.distinctBy { "${it.sourceAddonUrl}:${it.mediaId}:${it.episodeCode}" }
+                        }
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.testTag("home_library_updates_row")
                         ) {
-                            itemsIndexed(
-                                items = updates,
-                                key = { idx, ep -> "lib_ep_${idx}_${ep.mediaId}_${ep.episodeCode}" }
-                            ) { _, ep ->
+                            items(
+                                items = uniqueUpdates,
+                                key = { ep -> "lib_ep_${ep.sourceAddonUrl}_${ep.mediaId}_${ep.episodeCode}" },
+                                contentType = { "episode_release_card" }
+                            ) { ep ->
                                 EpisodeReleaseUpdateCard(
                                     item = ep,
                                     onClick = { onEpisodeCardClick(ep) }
@@ -796,15 +810,19 @@ private fun CollapsibleTodayAnimeSection(
                 }
 
                 else -> {
+                    val uniqueEpisodes = remember(episodes) {
+                        episodes.distinctBy { "${it.sourceAddonUrl}:${it.mediaId}:${it.episode}" }
+                    }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.testTag("home_today_anime_row")
                     ) {
-                        itemsIndexed(
-                            items = episodes,
-                            key = { idx, ep -> "today_anime_${idx}_${ep.mediaId}_${ep.episode}" }
-                        ) { _, ep ->
+                        items(
+                            items = uniqueEpisodes,
+                            key = { ep -> "today_anime_${ep.sourceAddonUrl}_${ep.mediaId}_${ep.episode}" },
+                            contentType = { "episode_release_card" }
+                        ) { ep ->
                             EpisodeReleaseUpdateCard(
                                 item = ep,
                                 onClick = { onEpisodeCardClick(ep) }
@@ -812,7 +830,7 @@ private fun CollapsibleTodayAnimeSection(
                         }
 
                         // Trailing "View More (Up to 2 Months)" card at the end of the 24h carousel
-                        item(key = "today_anime_view_more_card") {
+                        item(key = "today_anime_view_more_card", contentType = "view_more_card") {
                             Surface(
                                 onClick = onViewMore,
                                 color = animePurple.copy(alpha = 0.14f),

@@ -1,3 +1,5 @@
+import java.io.FileInputStream
+import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -16,30 +18,50 @@ android {
         applicationId = "com.aistudio.streamer.ynkzpv"
         minSdk = 26
         targetSdk = 36
-        versionCode = 510
-        versionName = "5.1.0"
+        versionCode = 520
+        versionName = "5.2.0"
     }
 
+    val customDebugKeystore = file("${rootDir}/debug.keystore")
+    val hasCustomDebugKeystore = customDebugKeystore.exists()
+
     signingConfigs {
-        create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        if (hasCustomDebugKeystore) {
+            create("debugConfig") {
+                storeFile = customDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
     }
 
     buildTypes {
+        val activeSigningConfig = if (hasCustomDebugKeystore) {
+            signingConfigs.getByName("debugConfig")
+        } else {
+            signingConfigs.getByName("debug")
+        }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debugConfig")
+            signingConfig = activeSigningConfig
         }
         debug {
-            signingConfig = signingConfigs.getByName("debugConfig")
+            signingConfig = activeSigningConfig
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = true
         }
     }
 
@@ -92,6 +114,7 @@ dependencies {
     implementation(libs.androidx.material3.window.size)
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.androidx.navigation.compose)
+    implementation(libs.androidx.profileinstaller)
 
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
@@ -136,13 +159,17 @@ dependencies {
 
 val copySignedApkToRepo by tasks.registering {
     doLast {
-        val builtApk = layout.buildDirectory.file("outputs/apk/debug/app-debug.apk").get().asFile
-        if (!builtApk.exists()) {
-            throw GradleException("Built APK not found at: ${builtApk.absolutePath}")
+        val apkDir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
+        val builtApk = listOf("app-universal-debug.apk", "app-debug.apk")
+            .map { File(apkDir, it) }
+            .firstOrNull { it.exists() }
+        if (builtApk == null) {
+            println("FULL_APK_EXPORT_SKIPPED: no debug APK found in ${apkDir.absolutePath}")
+            return@doLast
         }
-        val versionTag = "v5.1.0"
+        val versionTag = "v5.2.0"
 
-        // Export full uncompressed signed APK directly into app-apk-full/ for direct download
+        // Export full signed APK directly into app-apk-full/ for direct download
         val fullDir = rootProject.file("app-apk-full")
         fullDir.mkdirs()
         fullDir.listFiles()?.forEach { it.delete() }
@@ -151,7 +178,13 @@ val copySignedApkToRepo by tasks.registering {
 
         val fullApkMb = String.format(Locale.US, "%.2f", builtApk.length() / (1024.0 * 1024.0))
         val md = MessageDigest.getInstance("SHA-256")
-        val digest = md.digest(builtApk.readBytes()).joinToString("") { b -> "%02x".format(b) }
+        val buffer = ByteArray(64 * 1024)
+        DigestInputStream(FileInputStream(builtApk), md).use { stream ->
+            while (stream.read(buffer) != -1) {
+                // Stream APK bytes through SHA-256 without loading the entire file into heap
+            }
+        }
+        val digest = md.digest().joinToString("") { b -> "%02x".format(b) }
         println("FULL_APK_EXPORT_READY: app-apk-full/Streamer-${versionTag}-signed.apk (${fullApkMb} MB) | SHA256: $digest")
     }
 }
@@ -159,5 +192,3 @@ val copySignedApkToRepo by tasks.registering {
 tasks.matching { it.name == "assembleDebug" || it.name == "packageDebug" }.configureEach {
     finalizedBy(copySignedApkToRepo)
 }
-
-

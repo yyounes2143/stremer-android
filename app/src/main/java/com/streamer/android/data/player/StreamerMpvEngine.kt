@@ -97,6 +97,9 @@ class StreamerMpvSurfaceView(
     private var currentDecoderMode: DecoderMode = DecoderMode.AUTO
     private var lastSubtitlePrefs: UserPreferences? = null
     private var lastSubtitleDelayMs: Long = 0L
+    @Volatile private var lastObservedTrackCount: Int = -1
+    @Volatile private var lastObservedChapterCount: Int = -1
+    @Volatile private var lastCodecTelemetryAtMs: Long = 0L
 
     init {
         holder.addCallback(this)
@@ -116,12 +119,24 @@ class StreamerMpvSurfaceView(
         lastSubtitlePrefs = prefs
 
         return runCatching {
-            val fontsDir = ensureBundledArabicFonts(context)
+            val fontsDir = File(context.filesDir, "mpv_fonts")
             val shaderCacheDir = File(context.cacheDir, "mpv_shaders").apply { mkdirs() }
             val configDir = File(context.filesDir, "mpv_config").apply { mkdirs() }
-            // Keep config-dir/subfont.ttf & config-dir/fonts/ synced with an Arabic+Latin TrueType font
-            // BEFORE MPVLib.init() so libass ALWAYS has full Arabic glyph coverage (zero tofu boxes!).
-            syncMpvConfigFonts(context, configDir, prefs.subtitleFontId)
+            // Fast-path: if StreamerApp.onCreate() already extracted bundled fonts, skip all disk I/O in <1ms.
+            // Otherwise kick off extraction off the UI thread so MpvPlayerScreen never ANRs copying 6.9 MB.
+            if (isBundledFontsReadyFast(fontsDir) && isSubfontFallbackReadyFast(configDir, prefs.subtitleFontId)) {
+                fontsExtractedOnce.set(true)
+            } else {
+                val appCtx = context.applicationContext
+                val fontId = prefs.subtitleFontId
+                Thread({
+                    ensureBundledArabicFonts(appCtx)
+                    syncMpvConfigFonts(appCtx, configDir, fontId)
+                }, "mpv-font-sync").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
 
             MPVLib.create(context.applicationContext)
 
@@ -254,7 +269,7 @@ class StreamerMpvSurfaceView(
             MPVLib.setOptionString("sub-auto", "no")
             MPVLib.setOptionString("sub-codepage", SUB_CODEPAGE_ARABIC)
             MPVLib.setOptionString("sub-fix-timing", "yes")
-            MPVLib.setOptionString("embeddedfonts", "yes")
+            MPVLib.setOptionString("embeddedfonts", if (isLocalOffline) "yes" else "no")
             MPVLib.setOptionString("sub-font-provider", SUB_FONT_PROVIDER_ANDROID)
             MPVLib.setOptionString("sub-fonts-dir", fontsDir.absolutePath)
             runCatching { MPVLib.setOptionString("osd-fonts-dir", fontsDir.absolutePath) }
@@ -292,7 +307,7 @@ class StreamerMpvSurfaceView(
     }
 
     private fun observeMpvProperties() {
-        MPVLib.observeProperty("time-pos", MPVLib.mpvFormat.MPV_FORMAT_DOUBLE)
+        MPVLib.observeProperty("time-pos", MPVLib.mpvFormat.MPV_FORMAT_INT64)
         MPVLib.observeProperty("duration", MPVLib.mpvFormat.MPV_FORMAT_DOUBLE)
         MPVLib.observeProperty("demuxer-cache-time", MPVLib.mpvFormat.MPV_FORMAT_INT64)
         MPVLib.observeProperty("pause", MPVLib.mpvFormat.MPV_FORMAT_FLAG)
@@ -366,9 +381,9 @@ class StreamerMpvSurfaceView(
             val isLocalFile = isLocalPath(path)
             val isRouterNas = isRouterNasUrl(path)
             val isLoopbackTorrent = isLoopbackStreamUrl(path) && !isLocalFile && !isRouterNas
-            // Always keep embeddedfonts=yes so anime MKV ASS signs retain their embedded fonts
-            // both online and offline, while unstyled SRT/ASS tracks use our full Arabic+Latin TTFs.
-            runCatching { MPVLib.setPropertyString("embeddedfonts", "yes") }
+            // Enable embedded fonts only for local disk playback so 20-60MB MKV font attachments
+            // never block Frame 1 over HTTP/TorrServer/P2P streams; bundled Arabic TTFs handle unstyled tracks.
+            runCatching { MPVLib.setPropertyString("embeddedfonts", if (isLocalFile) "yes" else "no") }
             runCatching {
                 MPVLib.setPropertyString(
                     "demuxer",
@@ -548,7 +563,7 @@ class StreamerMpvSurfaceView(
         if (destroyed.get() || !initialized.get()) return
         runCatching {
             MPVLib.setPropertyInt("aid", trackId)
-            refreshTrackList()
+            applySelectedAudioInMemory(trackId)
         }
     }
 
@@ -557,7 +572,7 @@ class StreamerMpvSurfaceView(
         runCatching {
             MPVLib.setPropertyBoolean("sub-visibility", true)
             MPVLib.setPropertyInt("sid", trackId)
-            refreshTrackList()
+            applySelectedSubInMemory(trackId)
         }
     }
 
@@ -566,8 +581,7 @@ class StreamerMpvSurfaceView(
         runCatching {
             MPVLib.setPropertyString("sid", "no")
             MPVLib.setPropertyBoolean("sub-visibility", false)
-            _state.update { it.copy(selectedSubId = null) }
-            refreshTrackList()
+            applySelectedSubInMemory(null)
         }
     }
 
@@ -585,7 +599,7 @@ class StreamerMpvSurfaceView(
             MPVLib.setPropertyBoolean("sub-visibility", true)
             MPVLib.command("sub-add", localPath, "select", title, langCode.ifBlank { "ar" })
             lastSubtitlePrefs?.let { applySubtitleStyle(it, lastSubtitleDelayMs) }
-            refreshTrackList()
+            refreshTrackList(force = true)
         }.onFailure { err ->
             Log.w(TAG, "sub-add failed for $localPath: ${err.message}")
         }
@@ -608,8 +622,15 @@ class StreamerMpvSurfaceView(
         runCatching {
             val fontName = resolveSubFontName(prefs.subtitleFontId)
             if (prevFontId != null && prevFontId != prefs.subtitleFontId) {
-                val configDir = File(context.filesDir, "mpv_config").apply { mkdirs() }
-                syncMpvConfigFonts(context, configDir, prefs.subtitleFontId)
+                val appCtx = context.applicationContext
+                val newFontId = prefs.subtitleFontId
+                val configDir = File(appCtx.filesDir, "mpv_config")
+                Thread({
+                    syncMpvConfigFonts(appCtx, configDir, newFontId)
+                }, "mpv-subfont-swap").apply {
+                    isDaemon = true
+                    start()
+                }
             }
             val textColorHex = when (prefs.subtitleColorIndex) {
                 1 -> "#FFFFE066"
@@ -742,8 +763,8 @@ class StreamerMpvSurfaceView(
                 val ms = (value * 1000L).coerceAtLeast(0L)
                 _state.update { it.copy(bufferedMs = ms) }
             }
-            "track-list/count" -> refreshTrackList()
-            "chapter-list/count" -> refreshChapters()
+            "track-list/count" -> refreshTrackList(force = false)
+            "chapter-list/count" -> refreshChapters(force = false)
         }
     }
 
@@ -759,21 +780,13 @@ class StreamerMpvSurfaceView(
     override fun eventProperty(property: String, value: String) {
         if (destroyed.get()) return
         when (property) {
-            "sid" -> {
-                val id = value.toIntOrNull()
-                _state.update { it.copy(selectedSubId = id) }
-                refreshTrackList()
-            }
-            "aid" -> {
-                val id = value.toIntOrNull()
-                _state.update { it.copy(selectedAudioId = id) }
-                refreshTrackList()
-            }
+            "sid" -> applySelectedSubInMemory(value.toIntOrNull())
+            "aid" -> applySelectedAudioInMemory(value.toIntOrNull())
             "hwdec-current" -> {
                 _state.update { it.copy(hwdecCurrent = value) }
-                refreshCodecTelemetry()
+                refreshCodecTelemetry(force = false)
             }
-            "video-params/codec" -> refreshCodecTelemetry()
+            "video-params/codec" -> refreshCodecTelemetry(force = false)
         }
     }
 
@@ -803,6 +816,8 @@ class StreamerMpvSurfaceView(
         if (destroyed.get()) return
         when (eventId) {
             MPVLib.mpvEventId.MPV_EVENT_FILE_LOADED -> {
+                lastObservedTrackCount = -1
+                lastObservedChapterCount = -1
                 val durMs = getDurationMs()
                 _state.update {
                     it.copy(
@@ -812,9 +827,9 @@ class StreamerMpvSurfaceView(
                         errorMessage = null
                     )
                 }
-                refreshTrackList()
-                refreshChapters()
-                refreshCodecTelemetry()
+                refreshTrackList(force = true)
+                refreshChapters(force = true)
+                refreshCodecTelemetry(force = true)
             }
             MPVLib.mpvEventId.MPV_EVENT_PLAYBACK_RESTART -> {
                 val durMs = getDurationMs()
@@ -825,7 +840,7 @@ class StreamerMpvSurfaceView(
                         durationMs = if (durMs > 0L) durMs else it.durationMs
                     )
                 }
-                refreshCodecTelemetry()
+                refreshCodecTelemetry(force = false)
             }
             MPVLib.mpvEventId.MPV_EVENT_END_FILE -> {
                 val dur = _state.value.durationMs
@@ -844,10 +859,40 @@ class StreamerMpvSurfaceView(
         }
     }
 
-    private fun refreshTrackList() {
+    private fun applySelectedAudioInMemory(audioId: Int?) {
+        _state.update { cur ->
+            val updated = if (cur.audioTracks.isEmpty()) {
+                cur.audioTracks
+            } else {
+                cur.audioTracks.map { tr ->
+                    val want = tr.id == audioId
+                    if (tr.isSelected == want) tr else tr.copy(isSelected = want)
+                }
+            }
+            cur.copy(audioTracks = updated, selectedAudioId = audioId)
+        }
+    }
+
+    private fun applySelectedSubInMemory(subId: Int?) {
+        _state.update { cur ->
+            val updated = if (cur.subtitleTracks.isEmpty()) {
+                cur.subtitleTracks
+            } else {
+                cur.subtitleTracks.map { tr ->
+                    val want = tr.id == subId
+                    if (tr.isSelected == want) tr else tr.copy(isSelected = want)
+                }
+            }
+            cur.copy(subtitleTracks = updated, selectedSubId = subId)
+        }
+    }
+
+    private fun refreshTrackList(force: Boolean = false) {
         if (destroyed.get() || !initialized.get()) return
         runCatching {
             val count = MPVLib.getPropertyInt("track-list/count") ?: 0
+            if (!force && count == lastObservedTrackCount) return
+            lastObservedTrackCount = count
             val audios = mutableListOf<MpvTrackInfo>()
             val subs = mutableListOf<MpvTrackInfo>()
             var selAid: Int? = null
@@ -891,11 +936,13 @@ class StreamerMpvSurfaceView(
         }
     }
 
-    private fun refreshChapters() {
+    private fun refreshChapters(force: Boolean = false) {
         if (destroyed.get() || !initialized.get()) return
         runCatching {
             val count = MPVLib.getPropertyInt("chapter-list/count") ?: 0
             if (count <= 0) return
+            if (!force && count == lastObservedChapterCount) return
+            lastObservedChapterCount = count
             val list = mutableListOf<MediaChapter>()
             for (i in 0 until count) {
                 val startSec = MPVLib.getPropertyDouble("chapter-list/$i/time") ?: continue
@@ -917,8 +964,11 @@ class StreamerMpvSurfaceView(
         }
     }
 
-    private fun refreshCodecTelemetry() {
+    private fun refreshCodecTelemetry(force: Boolean = false) {
         if (destroyed.get() || !initialized.get()) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastCodecTelemetryAtMs < 200L) return
+        lastCodecTelemetryAtMs = now
         runCatching {
             val vCodecRaw = MPVLib.getPropertyString("video-params/codec").orEmpty().lowercase(Locale.US)
             val pixFmt = MPVLib.getPropertyString("video-params/pixelformat").orEmpty().lowercase(Locale.US)
@@ -1003,6 +1053,7 @@ class StreamerMpvSurfaceView(
         const val BUNDLED_FONTS_SCHEMA_VERSION: String = "v4_full_arabic_glyphs_24_fonts_2026"
 
         private val fontsExtractedOnce = AtomicBoolean(false)
+        private val fontsExtractLock = Any()
         @Volatile private var lastSyncedSubfontId: Int = -1
 
         fun isLocalPath(path: String): Boolean {
@@ -1044,61 +1095,85 @@ class StreamerMpvSurfaceView(
             runCatching { File(dir, ".fonts_schema_version").writeText(BUNDLED_FONTS_SCHEMA_VERSION) }
         }
 
+        private fun isBundledFontsReadyFast(dir: File): Boolean {
+            if (fontsExtractedOnce.get()) return true
+            return isFontSchemaUpToDate(dir) &&
+                File(dir, "cairo.ttf").length() > 0L &&
+                File(dir, "noto_sans_arabic.ttf").length() > 0L
+        }
+
+        private fun isSubfontFallbackReadyFast(configDir: File, fontId: Int): Boolean {
+            val targetResId = resolveSubfontFallbackResId(fontId)
+            if (lastSyncedSubfontId == targetResId && File(configDir, "subfont.ttf").length() > 0L) {
+                return true
+            }
+            val meta = File(configDir, ".subfont_meta")
+            val expected = "$BUNDLED_FONTS_SCHEMA_VERSION:$targetResId"
+            return File(configDir, "subfont.ttf").length() > 0L &&
+                meta.exists() &&
+                runCatching { meta.readText().trim() }.getOrNull() == expected
+        }
+
         fun ensureBundledArabicFonts(context: Context): File {
             val dir = File(context.filesDir, "mpv_fonts")
-            val schemaOk = isFontSchemaUpToDate(dir)
-            if (fontsExtractedOnce.get() && schemaOk && dir.exists() && dir.listFiles()?.isNotEmpty() == true) {
+            if (isBundledFontsReadyFast(dir)) {
+                fontsExtractedOnce.set(true)
                 return dir
             }
-            dir.mkdirs()
-            val forceOverwrite = !schemaOk
-            BUNDLED_FONT_RES.forEach { (resId, fileName) ->
-                val out = File(dir, fileName)
-                if (forceOverwrite || !out.exists() || out.length() == 0L) {
-                    runCatching {
-                        context.resources.openRawResource(resId).use { input ->
-                            out.outputStream().use { output -> input.copyTo(output) }
+            synchronized(fontsExtractLock) {
+                if (isBundledFontsReadyFast(dir)) {
+                    fontsExtractedOnce.set(true)
+                    return dir
+                }
+                dir.mkdirs()
+                val forceOverwrite = !isFontSchemaUpToDate(dir)
+                BUNDLED_FONT_RES.forEach { (resId, fileName) ->
+                    val out = File(dir, fileName)
+                    if (forceOverwrite || !out.exists() || out.length() == 0L) {
+                        runCatching {
+                            context.resources.openRawResource(resId).use { input ->
+                                out.outputStream().use { output -> input.copyTo(output) }
+                            }
                         }
                     }
                 }
+                markFontSchemaUpToDate(dir)
+                fontsExtractedOnce.set(true)
             }
-            markFontSchemaUpToDate(dir)
-            fontsExtractedOnce.set(true)
             return dir
         }
 
         /**
-         * Ensures `<config-dir>/subfont.ttf` AND `<config-dir>/fonts/` TTF files exist and match a
-         * complete Arabic+Latin TrueType font so `libass` NEVER draws missing-glyph tofu boxes (`□□□`).
-         * Uses a schema version stamp so upgrading from older APKs forcefully overwrites stale cached TTFs!
+         * Syncs ONLY the single selected `<config-dir>/subfont.ttf` fallback (no longer duplicates
+         * all 24 TTFs into `<config-dir>/fonts/`, since `sub-fonts-dir` points straight to `mpv_fonts/`).
+         * Cleans up any legacy duplicate `<config-dir>/fonts/` directory left by older builds.
          */
         fun syncMpvConfigFonts(context: Context, configDir: File, fontId: Int) {
             configDir.mkdirs()
-            val schemaOk = isFontSchemaUpToDate(configDir)
-            val forceOverwrite = !schemaOk
-            val configFontsDir = File(configDir, "fonts").apply { mkdirs() }
-            BUNDLED_FONT_RES.forEach { (resId, fileName) ->
-                val out = File(configFontsDir, fileName)
-                if (forceOverwrite || !out.exists() || out.length() == 0L) {
-                    runCatching {
-                        context.resources.openRawResource(resId).use { input ->
-                            out.outputStream().use { output -> input.copyTo(output) }
-                        }
-                    }
-                }
+            val legacyDupDir = File(configDir, "fonts")
+            if (legacyDupDir.exists()) {
+                runCatching { legacyDupDir.deleteRecursively() }
             }
-            val subfontFile = File(configDir, "subfont.ttf")
-            val targetResId = resolveSubfontFallbackResId(fontId)
-            if (forceOverwrite || !subfontFile.exists() || subfontFile.length() == 0L || lastSyncedSubfontId != targetResId) {
+            if (isSubfontFallbackReadyFast(configDir, fontId)) {
+                lastSyncedSubfontId = resolveSubfontFallbackResId(fontId)
+                return
+            }
+            synchronized(fontsExtractLock) {
+                val targetResId = resolveSubfontFallbackResId(fontId)
+                val expectedMeta = "$BUNDLED_FONTS_SCHEMA_VERSION:$targetResId"
+                val subfontFile = File(configDir, "subfont.ttf")
+                val metaFile = File(configDir, ".subfont_meta")
+                if (isSubfontFallbackReadyFast(configDir, fontId)) {
+                    lastSyncedSubfontId = targetResId
+                    return
+                }
                 runCatching {
                     context.resources.openRawResource(targetResId).use { input ->
                         subfontFile.outputStream().use { output -> input.copyTo(output) }
                     }
+                    metaFile.writeText(expectedMeta)
                     lastSyncedSubfontId = targetResId
                 }
-            }
-            if (forceOverwrite) {
-                markFontSchemaUpToDate(configDir)
             }
         }
 

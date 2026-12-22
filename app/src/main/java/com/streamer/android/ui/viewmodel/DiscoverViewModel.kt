@@ -144,9 +144,15 @@ class DiscoverViewModel(private val repository: StreamerRepository) : ViewModel(
         }
 
         // 2) Progressive two-wave smart search (~280ms debounce)
+        val pendingSuggestion = suggestionJob
         val gen = searchGeneration.incrementAndGet()
         searchJob = viewModelScope.launch {
             delay(280)
+            // Briefly await the 180ms autocomplete call (capped at 220ms) so streamSmartSearch hits
+            // the shared 60s JustWatch/IMDb cache instead of firing duplicate parallel HTTP requests!
+            if (pendingSuggestion != null && pendingSuggestion.isActive) {
+                kotlinx.coroutines.withTimeoutOrNull(220L) { pendingSuggestion.join() }
+            }
             executeProgressiveSearch(
                 queryText = trimmed,
                 typeFilter = activeSearchTypeFilter(),

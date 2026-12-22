@@ -179,6 +179,7 @@ class RouterStorageClient {
 
     private val preferredSmbProfileByHost = ConcurrentHashMap<String, SmbDialectProfile>()
     private val preferredFtpModeByHost = ConcurrentHashMap<String, FtpTransportMode>()
+    private val bcSecurityProvider: BCSecurityProvider by lazy { BCSecurityProvider() }
 
     private val lanTrustAllSslContext: SSLContext by lazy {
         val trustAll = arrayOf<TrustManager>(
@@ -195,7 +196,7 @@ class RouterStorageClient {
 
     private fun buildSmbConfig(profile: SmbDialectProfile, streaming: Boolean): SmbConfig {
         val builder = SmbConfig.builder()
-            .withSecurityProvider(BCSecurityProvider())
+            .withSecurityProvider(bcSecurityProvider)
             .withReadBufferSize(if (streaming) SMB_IO_BUFFER_BYTES else SMB_CONTROL_BUFFER_BYTES)
             .withWriteBufferSize(if (streaming) SMB_IO_BUFFER_BYTES else SMB_CONTROL_BUFFER_BYTES)
             .withTransactBufferSize(SMB_TRANSACT_BUFFER_BYTES)
@@ -247,7 +248,7 @@ class RouterStorageClient {
             preferredSmbProfileByHost[config.sanitizedHost] ?: SmbDialectProfile.PURE_SMB2_3
         }
         val builder = SmbConfig.builder()
-            .withSecurityProvider(BCSecurityProvider())
+            .withSecurityProvider(bcSecurityProvider)
             .withReadBufferSize(SMB_IO_BUFFER_BYTES)
             .withWriteBufferSize(SMB_WRITE_BUFFER_BYTES)
             .withTransactBufferSize(SMB_TRANSACT_BUFFER_BYTES)
@@ -993,6 +994,7 @@ class RouterStorageClient {
 
     companion object {
         const val SMB_IO_BUFFER_BYTES = 512 * 1024 // 512 KB sweet-spot for ASUSWRT embedded Samba (fast first-byte + full Wi-Fi saturation)
+        const val MAX_SMB_READ_SLICE_PER_LOCK = 256 * 1024 // 256 KB cap per lock hold so tail probes interleave promptly
         const val SMB_WRITE_BUFFER_BYTES = 1024 * 1024 // 1 MB write window for full LAN write throughput
         const val SMB_CONTROL_BUFFER_BYTES = 128 * 1024 // 128 KB safe control/listing buffer
         const val SMB_TRANSACT_BUFFER_BYTES = 64 * 1024 // 64 KB safe for ASUSWRT embedded Samba IPC$/transact
@@ -1133,7 +1135,11 @@ private class SmbRandomAccessFile(
     override fun readAt(fileOffset: Long, buffer: ByteArray, offset: Int, length: Int): Int {
         if (closed) return -1
         if (fileOffset >= fileSize) return -1
-        val clampedLen = minOf(length.toLong(), fileSize - fileOffset).toInt()
+        val clampedLen = minOf(
+            length.toLong(),
+            fileSize - fileOffset,
+            RouterStorageClient.MAX_SMB_READ_SLICE_PER_LOCK.toLong()
+        ).toInt()
         if (clampedLen <= 0) return -1
 
         synchronized(lock) {

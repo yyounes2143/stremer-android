@@ -197,6 +197,8 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private var libraryUpdatesJob: Job? = null
+    @Volatile private var lastTodayAnimeStartedAtMs: Long = 0L
+    @Volatile private var todayAnimeInFlight: Boolean = false
 
     init {
         loadHome()
@@ -230,7 +232,7 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
                     }
                     // Also refresh today's anime badges / completed-episode filter when library or history changes
                     launch {
-                        loadTodayAnime(favorites, history)
+                        loadTodayAnime(favorites, history, force = false)
                     }
                 }
         }
@@ -256,13 +258,24 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
 
     private suspend fun loadTodayAnime(
         favorites: List<com.streamer.android.data.local.FavoriteEntity>,
-        history: List<WatchHistoryEntity>
+        history: List<WatchHistoryEntity>,
+        force: Boolean = false
     ) {
+        val now = System.currentTimeMillis()
+        if (!force && (todayAnimeInFlight || (now - lastTodayAnimeStartedAtMs) < 5_000L)) {
+            return
+        }
+        todayAnimeInFlight = true
+        lastTodayAnimeStartedAtMs = now
         _isLoadingTodayAnime.value = true
-        val schedule = repository.loadTodayAnimeSchedule(favorites = favorites, history = history)
-        _todayAnimeSchedule.value = schedule
-        _todayAnimeEpisodes.value = schedule.airedToday
-        _isLoadingTodayAnime.value = false
+        try {
+            val schedule = repository.loadTodayAnimeSchedule(favorites = favorites, history = history)
+            _todayAnimeSchedule.value = schedule
+            _todayAnimeEpisodes.value = schedule.airedToday
+        } finally {
+            todayAnimeInFlight = false
+            _isLoadingTodayAnime.value = false
+        }
     }
 
     fun setLibraryUpdateFilter(filter: LibraryUpdateFilter) {
@@ -281,7 +294,7 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
         viewModelScope.launch {
             val favs = repository.favoritesFlow.first()
             val hist = repository.watchHistoryFlow.first()
-            loadTodayAnime(favs, hist)
+            loadTodayAnime(favs, hist, force = true)
         }
     }
 
@@ -294,7 +307,7 @@ class HomeViewModel(private val repository: StreamerRepository) : ViewModel() {
             launch {
                 val favs = repository.favoritesFlow.first()
                 val hist = repository.watchHistoryFlow.first()
-                loadTodayAnime(favs, hist)
+                loadTodayAnime(favs, hist, force = isUserRefresh)
             }
             if (isUserRefresh) {
                 refreshLibraryUpdates()

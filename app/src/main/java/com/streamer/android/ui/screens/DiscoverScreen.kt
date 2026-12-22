@@ -19,9 +19,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -452,6 +452,9 @@ fun DiscoverScreen(
                     }
 
                     else -> {
+                        val uniqueSearchResults = remember(searchResults) {
+                            searchResults.distinctBy { "${it.sourceAddonUrl}:${it.type}:${it.id}" }
+                        }
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(columnCount),
                             contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
@@ -461,10 +464,11 @@ fun DiscoverScreen(
                                 .fillMaxSize()
                                 .testTag("search_results_grid")
                         ) {
-                            itemsIndexed(
-                                items = searchResults,
-                                key = { index, item -> "search_${index}_${item.type}_${item.id}" }
-                            ) { _, item ->
+                            items(
+                                items = uniqueSearchResults,
+                                key = { item -> "search_${item.sourceAddonUrl}_${item.type}_${item.id}" },
+                                contentType = { "discover_poster_card" }
+                            ) { item ->
                                 DiscoverGridPosterCard(
                                     item = item,
                                     isAr = isAr,
@@ -511,6 +515,9 @@ fun DiscoverScreen(
 
                     else -> {
                         val showTypeBadge = filterState.contentType == DiscoverContentType.ALL
+                        val uniqueDiscoverItems = remember(discoverItems) {
+                            discoverItems.distinctBy { "${it.sourceAddonUrl}:${it.type}:${it.id}" }
+                        }
                         LazyVerticalGrid(
                             columns = GridCells.Fixed(columnCount),
                             state = gridState,
@@ -521,10 +528,11 @@ fun DiscoverScreen(
                                 .fillMaxSize()
                                 .testTag("discover_results_grid")
                         ) {
-                            itemsIndexed(
-                                items = discoverItems,
-                                key = { index, item -> "disc_${index}_${item.type}_${item.id}" }
-                            ) { _, item ->
+                            items(
+                                items = uniqueDiscoverItems,
+                                key = { item -> "disc_${item.sourceAddonUrl}_${item.type}_${item.id}" },
+                                contentType = { "discover_poster_card" }
+                            ) { item ->
                                 DiscoverGridPosterCard(
                                     item = item,
                                     isAr = isAr,
@@ -539,7 +547,8 @@ fun DiscoverScreen(
                             if (isDiscoverLoadingMore) {
                                 item(
                                     key = "discover_load_more_spinner",
-                                    span = { GridItemSpan(maxLineSpan) }
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    contentType = "load_more_spinner"
                                 ) {
                                     Box(
                                         modifier = Modifier
@@ -571,7 +580,15 @@ private fun QuickSearchChipsStrip(
     onClearRecent: () -> Unit
 ) {
     val defaultTerms = if (isAr) QUICK_SEARCH_CHIPS_AR else QUICK_SEARCH_CHIPS_EN
-    val hasRecent = recentSearches.isNotEmpty()
+    val uniqueRecent = remember(recentSearches) {
+        recentSearches.take(5).distinctBy { it.lowercase() }
+    }
+    val quickTerms = remember(defaultTerms, recentSearches) {
+        defaultTerms.filterNot { term ->
+            recentSearches.any { it.equals(term, ignoreCase = true) }
+        }.distinctBy { it.lowercase() }.take(6)
+    }
+    val hasRecent = uniqueRecent.isNotEmpty()
 
     LazyRow(
         modifier = Modifier
@@ -581,10 +598,11 @@ private fun QuickSearchChipsStrip(
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (hasRecent) {
-            itemsIndexed(
-                items = recentSearches.take(5),
-                key = { idx, term -> "recent_${idx}_$term" }
-            ) { _, term ->
+            items(
+                items = uniqueRecent,
+                key = { term -> "recent_${term.lowercase()}" },
+                contentType = { "recent_chip" }
+            ) { term ->
                 Surface(
                     onClick = { onChipClick(term) },
                     shape = CircleShape,
@@ -611,7 +629,7 @@ private fun QuickSearchChipsStrip(
                     }
                 }
             }
-            item(key = "clear_recent_chip") {
+            item(key = "clear_recent_chip", contentType = "clear_chip") {
                 Surface(
                     onClick = onClearRecent,
                     shape = CircleShape,
@@ -634,12 +652,11 @@ private fun QuickSearchChipsStrip(
             }
         }
 
-        itemsIndexed(
-            items = defaultTerms.filterNot { term ->
-                recentSearches.any { it.equals(term, ignoreCase = true) }
-            }.take(6),
-            key = { idx, term -> "quick_${idx}_$term" }
-        ) { _, term ->
+        items(
+            items = quickTerms,
+            key = { term -> "quick_${term.lowercase()}" },
+            contentType = { "quick_chip" }
+        ) { term ->
             Surface(
                 onClick = { onChipClick(term) },
                 shape = CircleShape,
@@ -679,7 +696,11 @@ private fun DiscoverSkeletonGrid(columns: Int) {
         userScrollEnabled = false,
         modifier = Modifier.fillMaxSize()
     ) {
-        items(count = columns * 4, key = { "skel_$it" }) {
+        items(
+            count = columns * 4,
+            key = { "skel_$it" },
+            contentType = { "skeleton_card" }
+        ) {
             DiscoverPosterSkeletonCard()
         }
     }

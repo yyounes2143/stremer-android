@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -108,12 +107,15 @@ import com.streamer.android.ui.viewmodel.StreamsViewModel
 import com.streamer.android.ui.viewmodel.TorrentFileUiState
 import kotlinx.coroutines.delay
 
+private val WHITESPACE_SPLIT_REGEX = Regex("\\s+")
+private val HDR_DYNAMIC_RANGES = setOf("HDR", "HDR10", "HDR10+", "DV", "DV/HDR")
+
 /**
  * Spacious v4.0.0 Streams Screen:
  * - Everything lives in ONE scrollable LazyColumn so stream cards start immediately at the top!
  * - Search & Filters panel is collapsible (collapsed by default) via the TopAppBar Tune button.
  * - Speed Check ("فحص الأسرع ⚡") is strictly MANUAL via the TopAppBar button — never runs automatically.
- * - Embedded subtitle inspection UI has been completely removed for a clean, fast Stremio-style list.
+ * - Embedded subtitle inspection UI is strictly manual via explicit user tap.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -205,6 +207,13 @@ fun StreamsScreen(
         }
     }
 
+    val sortSpeedResults = if (sortMode == StreamsSortMode.FASTEST || sortMode == StreamsSortMode.QUALITY) {
+        speedResults
+    } else {
+        emptyMap()
+    }
+    val filterTorrentFileStates = if (onlyCachedTorrent) torrentFileStates else emptyMap()
+
     val baseFilteredStreams by remember(
         streams,
         searchQuery,
@@ -216,11 +225,15 @@ fun StreamsScreen(
         onlySeasonPacks,
         selectedAddon,
         sortMode,
-        speedResults,
-        torrentFileStates
+        sortSpeedResults,
+        filterTorrentFileStates
     ) {
         derivedStateOf {
-            val tokens = searchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotBlank() }
+            val tokens = if (searchQuery.isBlank()) {
+                emptyList()
+            } else {
+                searchQuery.trim().lowercase().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+            }
             val filtered = streams.filter { stream ->
                 val matchesSearch = tokens.isEmpty() || tokens.all { token ->
                     stream.searchableText.contains(token)
@@ -232,12 +245,12 @@ fun StreamsScreen(
                 val matchesRange = when (selectedRange) {
                     null -> true
                     "SDR" -> stream.dynamicRangeTag.equals("SDR", ignoreCase = true)
-                    "HDR/DV" -> stream.dynamicRangeTag in listOf("HDR", "HDR10", "HDR10+", "DV", "DV/HDR")
+                    "HDR/DV" -> stream.dynamicRangeTag in HDR_DYNAMIC_RANGES
                     else -> true
                 }
                 val matchesDebrid = !onlyDebrid || stream.isDebridCached
                 val matchesCachedTorrent = !onlyCachedTorrent || (
-                    stream.resolvedInfoHash?.let { torrentFileStates[it] is TorrentFileUiState.Ready } == true
+                    stream.resolvedInfoHash?.let { filterTorrentFileStates[it] is TorrentFileUiState.Ready } == true
                     )
                 val matchesPack = !onlySeasonPacks || stream.isSeasonPack || stream.isVerifiedSeasonPack
                 val matchesAddon = selectedAddon == null || stream.addonName == selectedAddon
@@ -248,8 +261,8 @@ fun StreamsScreen(
 
             when (sortMode) {
                 StreamsSortMode.FASTEST -> filtered.sortedWith(
-                    compareByDescending<ResolvedStream> { speedResults[it.id] != null }
-                        .thenByDescending { speedResults[it.id]?.topsisScore ?: -1.0 }
+                    compareByDescending<ResolvedStream> { sortSpeedResults[it.id] != null }
+                        .thenByDescending { sortSpeedResults[it.id]?.topsisScore ?: -1.0 }
                         .thenByDescending { it.isDebridCached }
                         .thenByDescending { it.seeders }
                         .thenByDescending { streamsQualityRank(it.qualityBadge) }
@@ -262,7 +275,7 @@ fun StreamsScreen(
                 )
                 StreamsSortMode.QUALITY -> filtered.sortedWith(
                     compareByDescending<ResolvedStream> { streamsQualityRank(it.qualityBadge) }
-                        .thenByDescending { speedResults[it.id]?.topsisScore ?: it.seeders.toDouble() }
+                        .thenByDescending { sortSpeedResults[it.id]?.topsisScore ?: it.seeders.toDouble() }
                 )
                 StreamsSortMode.SMALLEST -> filtered.sortedBy {
                     it.sizeBytes.takeIf { s -> s > 0L } ?: Long.MAX_VALUE
@@ -280,14 +293,15 @@ fun StreamsScreen(
         }
     }
 
-    val filteredStreams by remember(baseFilteredStreams, onlyArabicEmbeddedSubs, subtitleProbeStates) {
+    val activeArabicProbeStates = if (onlyArabicEmbeddedSubs) subtitleProbeStates else emptyMap()
+    val filteredStreams by remember(baseFilteredStreams, onlyArabicEmbeddedSubs, activeArabicProbeStates) {
         derivedStateOf {
             if (!onlyArabicEmbeddedSubs) {
                 baseFilteredStreams
             } else {
                 StreamsViewModel.filterAndRankArabicEmbeddedStreams(
                     baseOrderedStreams = baseFilteredStreams,
-                    probeStates = subtitleProbeStates
+                    probeStates = activeArabicProbeStates
                 )
             }
         }
@@ -680,7 +694,7 @@ fun StreamsScreen(
                         // Quick Filter Chips Row (including Ready .torrent & Embedded Arabic Subtitles chips)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                             if (hasTorrentLinks) {
-                                item {
+                                item(key = "filter_chip_cached_torrent", contentType = "filter_chip") {
                                     FilterChip(
                                         selected = onlyCachedTorrent,
                                         onClick = { viewModel.toggleOnlyCachedTorrent() },
@@ -705,7 +719,7 @@ fun StreamsScreen(
                                     )
                                 }
                             }
-                            item {
+                            item(key = "filter_chip_arabic_subs", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = onlyArabicEmbeddedSubs,
                                     onClick = {
@@ -741,7 +755,7 @@ fun StreamsScreen(
                                 )
                             }
                             if (viewModel.mediaType == "series" && !viewModel.seasonPackMode) {
-                                item {
+                                item(key = "filter_chip_season_packs", contentType = "filter_chip") {
                                     FilterChip(
                                         selected = onlySeasonPacks,
                                         onClick = { viewModel.toggleOnlySeasonPacks() },
@@ -765,7 +779,7 @@ fun StreamsScreen(
                                     )
                                 }
                             }
-                            item {
+                            item(key = "filter_chip_4k", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = selectedQuality == "4K",
                                     onClick = { viewModel.toggleQuality("4K") },
@@ -773,7 +787,7 @@ fun StreamsScreen(
                                     modifier = Modifier.testTag("filter_chip_4k")
                                 )
                             }
-                            item {
+                            item(key = "filter_chip_1080p", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = selectedQuality == "1080p",
                                     onClick = { viewModel.toggleQuality("1080p") },
@@ -781,7 +795,7 @@ fun StreamsScreen(
                                     modifier = Modifier.testTag("filter_chip_1080p")
                                 )
                             }
-                            item {
+                            item(key = "filter_chip_720p", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = selectedQuality == "720p",
                                     onClick = { viewModel.toggleQuality("720p") },
@@ -789,7 +803,7 @@ fun StreamsScreen(
                                     modifier = Modifier.testTag("filter_chip_720p")
                                 )
                             }
-                            item {
+                            item(key = "filter_chip_hevc", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = selectedCodec == "HEVC",
                                     onClick = { viewModel.toggleCodec("HEVC") },
@@ -797,7 +811,7 @@ fun StreamsScreen(
                                     modifier = Modifier.testTag("filter_chip_hevc")
                                 )
                             }
-                            item {
+                            item(key = "filter_chip_h264", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = selectedCodec == "H.264",
                                     onClick = { viewModel.toggleCodec("H.264") },
@@ -805,7 +819,7 @@ fun StreamsScreen(
                                     modifier = Modifier.testTag("filter_chip_h264")
                                 )
                             }
-                            item {
+                            item(key = "filter_chip_sdr", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = selectedRange == "SDR",
                                     onClick = { viewModel.toggleRange("SDR") },
@@ -813,7 +827,7 @@ fun StreamsScreen(
                                     modifier = Modifier.testTag("filter_chip_sdr")
                                 )
                             }
-                            item {
+                            item(key = "filter_chip_hdr", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = selectedRange == "HDR/DV",
                                     onClick = { viewModel.toggleRange("HDR/DV") },
@@ -821,7 +835,7 @@ fun StreamsScreen(
                                     modifier = Modifier.testTag("filter_chip_hdr")
                                 )
                             }
-                            item {
+                            item(key = "filter_chip_debrid", contentType = "filter_chip") {
                                 FilterChip(
                                     selected = onlyDebrid,
                                     onClick = { viewModel.toggleOnlyDebrid() },
@@ -836,7 +850,7 @@ fun StreamsScreen(
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            item {
+                            item(key = "sort_icon", contentType = "sort_icon") {
                                 Icon(
                                     imageVector = Icons.Filled.Sort,
                                     contentDescription = null,
@@ -844,7 +858,7 @@ fun StreamsScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            item {
+                            item(key = "sort_modes_row", contentType = "sort_modes") {
                                 val sortLabels = listOf(
                                     StreamsSortMode.SEEDERS to (if (isAr) "الأكثر سيدرز" else "Seeders"),
                                     StreamsSortMode.FASTEST to (if (isAr) "الأسرع ⚡" else "Fastest ⚡"),
@@ -869,7 +883,11 @@ fun StreamsScreen(
                                 }
                             }
                             if (availableAddons.size > 1) {
-                                items(availableAddons) { addonName ->
+                                items(
+                                    items = availableAddons,
+                                    key = { addonName -> "addon_$addonName" },
+                                    contentType = { "addon_chip" }
+                                ) { addonName ->
                                     FilterChip(
                                         selected = selectedAddon == addonName,
                                         onClick = { viewModel.toggleAddon(addonName) },
@@ -1043,7 +1061,7 @@ fun StreamsScreen(
                     ) {
                         // Optional inline toast banner
                         statusBanner?.let { banner ->
-                            item(key = "status_banner") {
+                            item(key = "status_banner", contentType = "status_banner") {
                                 Surface(
                                     color = EmeraldContainer,
                                     shape = RoundedCornerShape(12.dp),
@@ -1062,7 +1080,7 @@ fun StreamsScreen(
 
                         // Full Season Packs Mode Hero Banner
                         if (viewModel.seasonPackMode && viewModel.season != null) {
-                            item(key = "season_pack_hero") {
+                            item(key = "season_pack_hero", contentType = "season_pack_hero") {
                                 SeasonPackModeHeroBanner(
                                     seasonNumber = viewModel.season,
                                     packCount = streams.size,
@@ -1073,7 +1091,7 @@ fun StreamsScreen(
 
                         // Live progressive Arabic embedded subtitle scan progress strip
                         if (onlyArabicEmbeddedSubs || batchArabicScanState.isScanning) {
-                            item(key = "batch_arabic_scan_progress") {
+                            item(key = "batch_arabic_scan_progress", contentType = "progress_strip") {
                                 BatchArabicScanProgressStrip(
                                     scanState = batchArabicScanState,
                                     visibleArabicCount = verifiedArabicCount,
@@ -1098,7 +1116,7 @@ fun StreamsScreen(
 
                         // Non-blocking progressive multi-addon loading pill
                         if (isLoadingMoreSources && pendingAddonCount > 0) {
-                            item(key = "progressive_sources_strip") {
+                            item(key = "progressive_sources_strip", contentType = "progress_strip") {
                                 ProgressiveSourcesLoadingStrip(
                                     pendingAddonCount = pendingAddonCount,
                                     isAr = isAr
@@ -1108,7 +1126,7 @@ fun StreamsScreen(
 
                         // Batch `.torrent` acquisition live progress strip
                         if (batchTorrentFetchState.isRunning) {
-                            item(key = "batch_torrent_fetch_progress") {
+                            item(key = "batch_torrent_fetch_progress", contentType = "progress_strip") {
                                 BatchTorrentFetchProgressStrip(
                                     state = batchTorrentFetchState,
                                     isAr = isAr,
@@ -1119,7 +1137,7 @@ fun StreamsScreen(
 
                         // Slim progress strip ONLY while user-triggered manual speed test is running
                         if (speedTestProgress.isRunning) {
-                            item(key = "manual_speed_progress") {
+                            item(key = "manual_speed_progress", contentType = "progress_strip") {
                                 ManualSpeedProgressStrip(
                                     progress = speedTestProgress,
                                     isAr = isAr,
@@ -1134,7 +1152,7 @@ fun StreamsScreen(
                             val bestAllowedByArabicFilter = !onlyArabicEmbeddedSubs ||
                                 (subtitleProbeStates[bestStream.id] as? SubtitleProbeUiState.Loaded)?.tracks?.hasArabicSubtitle == true
                             if (bestAllowedByArabicFilter) {
-                                item(key = "fastest_spotlight") {
+                                item(key = "fastest_spotlight", contentType = "fastest_spotlight") {
                                     FastestReadySpotlightCard(
                                         stream = bestStream,
                                         probeResult = bestProbe,
@@ -1158,7 +1176,7 @@ fun StreamsScreen(
                             val prefAllowedByArabicFilter = !onlyArabicEmbeddedSubs ||
                                 (subtitleProbeStates[prefStream.id] as? SubtitleProbeUiState.Loaded)?.tracks?.hasArabicSubtitle == true
                             if (prefAllowedByArabicFilter) {
-                                item(key = "preferred_source_hero") {
+                                item(key = "preferred_source_hero", contentType = "preferred_source_hero") {
                                     val prefTorrentState = prefStream.resolvedInfoHash
                                         ?.let { torrentFileStates[it] }
                                         ?: TorrentFileUiState.Idle
@@ -1189,7 +1207,7 @@ fun StreamsScreen(
 
                         // Compact count + active filter clear line
                         if (hasActiveFilters || speedResults.isNotEmpty()) {
-                            item(key = "results_count_row") {
+                            item(key = "results_count_row", contentType = "results_count") {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1220,10 +1238,12 @@ fun StreamsScreen(
                         }
 
                         // Stream Cards
-                        itemsIndexed(
-                            items = filteredStreams,
-                            key = { idx, s -> "stream_${idx}_${s.id}" }
-                        ) { _, stream ->
+                        val uniqueFilteredStreams = filteredStreams.distinctBy { it.id }
+                        items(
+                            items = uniqueFilteredStreams,
+                            key = { s -> "stream_${s.id}" },
+                            contentType = { "stream_card" }
+                        ) { stream ->
                             val isPinned = preferredSource != null && (
                                 (!stream.infoHash.isNullOrBlank() && stream.infoHash.equals(preferredSource?.infoHash, ignoreCase = true)) ||
                                     (!stream.bingeGroup.isNullOrBlank() && stream.bingeGroup.equals(preferredSource?.bingeGroup, ignoreCase = true))
@@ -1272,7 +1292,9 @@ fun StreamsScreen(
                             )
                         }
 
-                        item { Spacer(modifier = Modifier.height(12.dp)) }
+                        item(key = "streams_bottom_spacer", contentType = "spacer") {
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
                     }
                 }
             }
